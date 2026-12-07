@@ -14,4 +14,4 @@ echo "  GTK $(dpkg-query -W -f '${Version}' libgtk-4-1), libadwaita $(dpkg-query
 echo "  $(ffmpeg -version | head -1)"
 echo
 echo "Run the tests with:   tests/run.sh"
-echo "Try the window in the desktop (port 6080):   ./combine.videos.new.py tests/media"
+echo "Try the window in the desktop (port 6080):   ./vid-combine.py tests/media"

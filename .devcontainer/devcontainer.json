@@ -34,7 +34,7 @@
             ],
             "settings": {
                 // The script is a Python file with a .py name, but it starts as a shell script.
-                "files.associations": { "combine.videos.new.py": "python" }
+                "files.associations": { "vid-combine.py": "python" }
             }
         }
     }

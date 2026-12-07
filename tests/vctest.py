@@ -6,7 +6,7 @@ from importlib.machinery import SourceFileLoader
 
 TESTS = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(TESTS)
-SCRIPT = os.path.join(ROOT, "combine.videos.new.py")
+SCRIPT = os.path.join(ROOT, "vid-combine.py")
 MEDIA = os.environ.get("VC_TEST_MEDIA", os.path.join(TESTS, "media"))
 WORK = os.environ.get("VC_TEST_WORK", os.path.join(TESTS, ".work"))
 

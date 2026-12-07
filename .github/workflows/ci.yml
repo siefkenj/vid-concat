@@ -61,15 +61,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Compile
-        run: python -W error -m py_compile combine.videos.new.py
+        run: python -W error -m py_compile vid-combine.py
       - name: Launcher and options
         env:
           VIDCOMBINE_NO_DIALOGS: "1"
         run: |
-          sh combine.videos.new.py --version
-          sh combine.videos.new.py --help > /dev/null
+          sh vid-combine.py --version
+          sh vid-combine.py --help > /dev/null
           # unknown options are refused
-          if sh combine.videos.new.py --bogus; then exit 1; fi
+          if sh vid-combine.py --bogus; then exit 1; fi
           # no PyGObject here: a clear message and exit code 1, not a traceback
-          sh combine.videos.new.py 2>&1 | tee out.txt
+          sh vid-combine.py 2>&1 | tee out.txt
           grep -q PyGObject out.txt

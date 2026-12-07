@@ -1,8 +1,8 @@
 #!/bin/sh
 # Combine Videos: join video clips and still images into one video with ffmpeg.
 #
-#   combine.videos.new.py [FILES or FOLDERS...]   open the window (files are optional)
-#   combine.videos.new.py --help                  all options
+#   vid-combine.py [FILES or FOLDERS...]   open the window (files are optional)
+#   vid-combine.py --help                  all options
 #
 # To use it from Nautilus, symlink it into ~/.local/share/nautilus/scripts/.
 #

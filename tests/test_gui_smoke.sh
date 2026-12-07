@@ -5,7 +5,7 @@
 
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
-script="$here/../combine.videos.new.py"
+script="$here/../vid-combine.py"
 media="${VC_TEST_MEDIA:-$here/media}"
 work="${VC_TEST_WORK:-$here/.work}/gui"
 rm -rf "$work" && mkdir -p "$work/cache"

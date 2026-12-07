@@ -5,7 +5,7 @@
 
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
-script="$here/../combine.videos.new.py"
+script="$here/../vid-combine.py"
 work="${VC_TEST_WORK:-$here/.work}/cli"
 rm -rf "$work" && mkdir -p "$work"
 export VIDCOMBINE_NO_DIALOGS=1

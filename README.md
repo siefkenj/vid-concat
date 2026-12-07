@@ -31,21 +31,21 @@ sudo apt install ffmpeg python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 \
     libgtk-4-media-gstreamer gstreamer1.0-plugins-good gstreamer1.0-libav
 ```
 
-Run `./combine.videos.new.py --check` to see what your ffmpeg supports.
+Run `./vid-combine.py --check` to see what your ffmpeg supports.
 
 ## Use
 
 ```sh
-./combine.videos.new.py [FILES or FOLDERS...]      # combine
-./combine.videos.new.py --split VIDEO...           # split
+./vid-combine.py [FILES or FOLDERS...]      # combine
+./vid-combine.py --split VIDEO...           # split
 ```
 
 To use it from Files, link it into the scripts folder. A link whose name contains "split" opens
 the split window instead:
 
 ```sh
-ln -s "$PWD/combine.videos.new.py" ~/.local/share/nautilus/scripts/"Combine videos"
-ln -s "$PWD/combine.videos.new.py" ~/.local/share/nautilus/scripts/"Split video"
+ln -s "$PWD/vid-combine.py" ~/.local/share/nautilus/scripts/"Combine videos"
+ln -s "$PWD/vid-combine.py" ~/.local/share/nautilus/scripts/"Split video"
 ```
 
 When started from Files, the app closes once the video is saved.
@@ -80,5 +80,5 @@ CI (`.github/workflows/ci.yml`) runs:
 
 `.devcontainer/` has the same Ubuntu 24.04 setup as CI. In VS Code, choose **Reopen in
 Container**. It makes the test media when it is created. To try the window by hand, open the
-desktop on forwarded port 6080 (password `vscode`), then run `./combine.videos.new.py tests/media`
+desktop on forwarded port 6080 (password `vscode`), then run `./vid-combine.py tests/media`
 in a terminal.
