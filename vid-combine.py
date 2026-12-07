@@ -543,7 +543,20 @@ class Caps:
         self.version = ""
         self.encoders = set()
         self.filters = set()
+        self.pix_fmts = {}  # encoder -> the pixel formats it takes (only for the encoders that can keep HDR)
         self.problems = []  # (kind, message, details)
+
+    @property
+    def can_tonemap(self):
+        """ whether HDR can be turned into SDR (zscale needs ffmpeg built with zimg) """
+        return {"zscale", "tonemap"} <= self.filters
+
+    def hdr_encoder(self, ext):
+        """ the encoder that can keep HDR (10 bits a sample) in a file of this type, or None """
+        for enc in HDR_ENCODERS[".webm" if ext == ".webm" else ""]:
+            if HDR_PIX_FMT in self.pix_fmts.get(enc, ()):
+                return enc
+        return None
 
     @property
     def stab_method(self):
@@ -582,6 +595,10 @@ class Caps:
                 self.encoders = set(re.findall(r"^\s*[VAS][\w.]{5}\s+(\S+)", out.decode("utf-8", "replace"), re.M))
                 out, _ = job.run([self.ffmpeg, "-hide_banner", "-filters"], timeout=20)
                 self.filters = set(re.findall(r"^\s*[\w.|]{2,3}\s+(\w+)\s+\S+->\S+", out.decode("utf-8", "replace"), re.M))
+                for enc in {e for encs in HDR_ENCODERS.values() for e in encs} & self.encoders:
+                    out, _ = job.run([self.ffmpeg, "-hide_banner", "-h", "encoder=" + enc], timeout=20)
+                    m = re.search(r"Supported pixel formats:(.*)", out.decode("utf-8", "replace"))
+                    self.pix_fmts[enc] = set(m.group(1).split()) if m else set()
             except UserError as e:
                 self.problems.append(("error", "Couldn't ask ffmpeg what it supports: {}".format(e), e.details))
         if self.ffmpeg and not self.problems:
@@ -603,7 +620,10 @@ class Caps:
                  "version: " + (self.version or "unknown"),
                  "video encoder: " + (self.h264_encoder or "none"),
                  "webm encoder: " + ("libvpx-vp9" if "libvpx-vp9" in self.encoders else "none"),
-                 "stabilization: " + stab.get(self.stab_method, "not available")]
+                 "stabilization: " + stab.get(self.stab_method, "not available"),
+                 "HDR to SDR: " + ("zscale + tonemap" if self.can_tonemap else "not available (no zscale)"),
+                 "keeping HDR: " + (", ".join("{} ({})".format(ENCODER_NAMES[e], e) for e in filter(
+                     None, (self.hdr_encoder(".mkv"), self.hdr_encoder(".webm")))) or "not available (no 10-bit encoder)")]
         return "\n".join(lines)
 
 
@@ -649,6 +669,138 @@ def get_fps(vid_info):
     return None
 
 
+# ---------------------------------------------------------------- HDR
+
+HDR_TRANSFERS = {"smpte2084": "PQ", "arib-std-b67": "HLG"}  # ffprobe's color_transfer -> the HDR kind
+HDR_PIX_FMT = "yuv420p10le"
+# the encoders that can keep HDR, best first: HEVC is what HDR players and TVs expect; 10-bit H.264 plays
+# in mpv and VLC but rarely on TVs or in browsers
+HDR_ENCODERS = {"": ("libx265", "libx264"), ".webm": ("libvpx-vp9",)}
+ENCODER_NAMES = {"libx265": "HEVC", "libx264": "H.264", "libvpx-vp9": "VP9"}
+# the order x265's master-display wants: G(x,y)B(x,y)R(x,y)WP(x,y)L(max,min)
+MASTERING_KEYS = ("green_x", "green_y", "blue_x", "blue_y", "red_x", "red_y", "white_point_x", "white_point_y",
+                  "max_luminance", "min_luminance")
+ZSCALE_PRIMARIES = {"bt2020", "bt709", "smpte432"}
+ZSCALE_MATRICES = {"bt2020nc", "bt2020c", "bt709"}
+
+
+def color_info(video):
+    """ the colour facts of a video stream: whether it is HDR (PQ or HLG; None for SDR), and what an HDR
+    stream needs for converting it to SDR or keeping it: its primaries, matrix and range, and its
+    mastering display and light level (MaxCLL, MaxFALL) when the file records them """
+    transfer = video.get('color_transfer') or ""
+    info = {'hdr': HDR_TRANSFERS.get(transfer), 'transfer': transfer,
+            'primaries': video.get('color_primaries') or "", 'matrix': video.get('color_space') or "",
+            'range': video.get('color_range') or "", 'mastering': None, 'cll': None}
+    for sd in video.get('side_data_list', []):
+        kind = sd.get('side_data_type', '')
+        try:
+            if kind == "Mastering display metadata":
+                info['mastering'] = tuple(Fraction(sd[k]) for k in MASTERING_KEYS)
+            elif kind == "Content light level metadata" and int(sd['max_content']) > 0:
+                info['cll'] = (int(sd['max_content']), int(sd['max_average']))
+        except (KeyError, ValueError, ZeroDivisionError):
+            pass
+    return info
+
+
+def hdr_kind(color):
+    """ what has to match for HDR clips to be kept together: the HDR kind and the primaries """
+    return color.get('hdr'), color.get('primaries') or "bt2020"
+
+
+def hdr_plan(caps, colors, keep, ext):
+    """ (out, note): what happens to HDR in an output made from clips with these colours (color_info).
+    HDR is kept only when every clip is HDR of the same kind, so all of them look right side by side;
+    then `out` is the output's colour, with the encoder to keep it. Otherwise `out` is None: the output is
+    SDR and the HDR clips are converted. The note says which and why, for showing it. """
+    hdr = [c for c in colors if c.get('hdr')]
+    if not hdr:
+        return None, ""
+    kinds = {hdr_kind(c) for c in hdr}
+    names = " and ".join(sorted({c['hdr'] for c in hdr}))
+    enc = caps.hdr_encoder(ext)
+    if len(hdr) == len(colors) and len(kinds) == 1 and keep and enc:
+        first = hdr[0]
+        mastering = {c['mastering'] for c in hdr}
+        cll = [c['cll'] for c in hdr]
+        out = {'hdr': first['hdr'], 'transfer': first['transfer'], 'primaries': hdr_kind(first)[1],
+               'matrix': first['matrix'] if first['matrix'] in ZSCALE_MATRICES else "bt2020nc",
+               # the mastering display only when every clip has the same one; the brightest light level
+               'mastering': mastering.pop() if len(mastering) == 1 else None,
+               'cll': (max(c[0] for c in cll), max(c[1] for c in cll)) if all(cll) else None,
+               'encoder': enc}
+        return out, "Kept as HDR ({}, 10-bit {}): every clip is HDR.".format(first['hdr'], ENCODER_NAMES[enc])
+    if len(hdr) < len(colors):
+        why = "{} of {} clips are HDR, so all of them are made SDR to match".format(len(hdr), len(colors))
+    elif len(kinds) > 1:
+        why = "the clips are different kinds of HDR ({}), so all of them are made SDR".format(names) \
+            if len({c['hdr'] for c in hdr}) > 1 else "the HDR clips have different colour spaces"
+    elif not keep:
+        why = "HDR ({}) is made SDR, because keeping it is off".format(names)
+    else:
+        why = "HDR ({}) is made SDR: this ffmpeg has no 10-bit encoder for {} files".format(names, ext)
+    if not caps.can_tonemap:
+        return None, why[0].upper() + why[1:] + "; but this ffmpeg can't convert HDR (no zscale filter), " \
+            "so the HDR clips will look washed out."
+    return None, why[0].upper() + why[1:] + "."
+
+
+def hdr_peak(color):
+    """ the brightest the video gets, in nits: from its metadata, or the usual 1000 """
+    if color.get('cll'):
+        return color['cll'][0]
+    if color.get('mastering') and color['mastering'][8] > 0:
+        return float(color['mastering'][8])
+    return 1000.0
+
+
+def sdr_filter(color, rgb=False):
+    """ ffmpeg filters that turn HDR (PQ or HLG) into SDR BT.709: to linear light (100 nits = 1), the
+    highlights brought down into SDR's range by a curve that leaves the mid-tones as they were graded
+    (mobius), then back to BT.709. Gives yuv420p, or 8-bit RGB with rgb (for pictures). """
+    prim = color.get('primaries') if color.get('primaries') in ZSCALE_PRIMARIES else "bt2020"
+    matrix = color.get('matrix') if color.get('matrix') in ZSCALE_MATRICES else "bt2020nc"
+    rng = "full" if color.get('range') == "pc" else "limited"
+    peak = max(1.0, hdr_peak(color) / 100)
+    return ("zscale=tin={}:min={}:pin={}:rin={}:t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,"
+            "tonemap=tonemap=mobius:desat=0:peak={:g},zscale=t=bt709:m=bt709:r={},format={}").format(
+        color['transfer'], matrix, prim, rng, peak, "full" if rgb else "limited", "gbrp" if rgb else "yuv420p")
+
+
+def needs_sdr(caps, color, hdr_out):
+    """ whether a clip with this colour is converted to SDR for an output kept as hdr_out (None: SDR) """
+    return bool(color and color.get('hdr') and not hdr_out and caps.can_tonemap)
+
+
+def x265_mastering(m):
+    """ x265's master-display: chromaticities in 1/50000, luminance in 1/10000 nits """
+    v = [round(x * 50000) for x in m[:8]] + [round(m[8] * 10000), round(m[9] * 10000)]
+    return "G({},{})B({},{})R({},{})WP({},{})L({},{})".format(*v)
+
+
+def hdr_video_args(s):
+    """ encoder options that keep HDR: 10 bits a sample, the colour tags, and (HEVC) the mastering display
+    and light level, which HDR players use to fit the picture to the screen """
+    h = s.hdr
+    enc = h['encoder']
+    if enc == "libvpx-vp9":
+        v = ["-c:v", "libvpx-vp9", "-crf", str(min(63, s.crf + 12)), "-b:v", "0", "-row-mt", "1",
+             "-deadline", "good", "-cpu-used", "3", "-profile:v", "2"]
+    elif enc == "libx265":
+        # x265's CRF gives about the same quality as x264's a few steps lower
+        params = ["log-level=error"]
+        if h['mastering']:
+            params.append("master-display=" + x265_mastering(h['mastering']))
+        if h['cll']:
+            params.append("max-cll={},{}".format(*h['cll']))
+        v = ["-c:v", "libx265", "-preset", s.preset, "-crf", str(min(51, s.crf + 4)), "-x265-params", ":".join(params)]
+    else:
+        v = ["-c:v", "libx264", "-preset", s.preset, "-crf", str(s.crf)]
+    return v + ["-pix_fmt", HDR_PIX_FMT, "-color_primaries", h['primaries'], "-color_trc", h['transfer'],
+                "-colorspace", h['matrix'], "-color_range", "tv"]
+
+
 def parse_probe(info):
     """ turn ffprobe's json into the few facts we need """
     video, audio = get_streams(info.get('streams', []))
@@ -688,6 +840,7 @@ def parse_probe(info):
         'fps': fps, 'duration': duration, 'is_image': is_image,
         'video_index': video['index'], 'audio_index': audio.get('index'),
         'vcodec': video.get('codec_name', '?'),
+        'color': color_info(video),
     }
 
 
@@ -882,14 +1035,16 @@ class Clip:
         self.audio_index = None
         self.rotation = 0
         self.vcodec = ""
+        self.color = {}  # color_info: whether it is HDR, and its colour space
         # edits
         self.crop = None  # (x, y, w, h) in pixels of the upright frame
         self.trim_in = 0.0
         self.trim_out = None
         self.image_duration = 3.0
         self.muted = False
-        self.rotate = 0  # degrees clockwise: 0, 90, 180 or 270
+        self.rotate = 0  # degrees clockwise, any angle in [0, 360)
         self.hflip = False  # then mirrored left-right (any other mix of turns and mirrors comes to this)
+        self.mirror_v = False  # only for showing it: the mirror is shown as top-bottom (see view_turn)
         self.stab = dict(DEFAULT_STAB)
         # background work
         self.stab_state = 'off'  # off | analyzing | ready | error
@@ -919,18 +1074,46 @@ class Clip:
     def orient(self):
         return (self.rotate, self.hflip)
 
-    # the picture as you see it: after turning it by self.rotate (the crop is measured on this)
+    # the picture as you see it: after turning it by self.rotate (the crop is measured on this). Turned
+    # by an angle that isn't a quarter turn, it is the box around the picture, in square pixels.
     @property
     def vw(self):
-        return self.height if self.rotate % 180 else self.width
+        return self.view_size[0]
 
     @property
     def vh(self):
-        return self.width if self.rotate % 180 else self.height
+        return self.view_size[1]
+
+    @property
+    def view_size(self):
+        q, fine = turn_parts(self.rotate)
+        if fine:
+            return rotated_size(square_width(self.width, self.sar), self.height, self.rotate)
+        return (self.height, self.width) if q % 2 else (self.width, self.height)
 
     @property
     def vsar(self):
-        return 1 / self.sar if self.rotate % 180 else self.sar
+        q, fine = turn_parts(self.rotate)
+        return 1 if fine else 1 / self.sar if q % 2 else self.sar
+
+    @property
+    def view_turn(self):
+        """ the orientation as the editor shows it: (angle, mirrored left-right, mirrored top-bottom), the
+        picture mirrored first and then turned by the angle (clockwise, -180 to 180) """
+        v = self.mirror_v
+        h = self.hflip != v
+        r = self.rotate
+        angle = r if not h and not v else -r if h and not v else 180 - r if v and not h else r - 180
+        angle = round((angle + 180) % 360 - 180, 3)
+        return (180 if angle == -180 else angle), h, v
+
+    @staticmethod
+    def stored_turn(angle, h, v):
+        """ (rotate, hflip) for a view_turn: mirroring both ways is a half turn, top-bottom is left-right
+        and a half turn, and a mirror before a turn is the same as the opposite turn before the mirror """
+        r, hflip = (angle + 180, False) if h and v else (-angle, True) if h else (180 - angle, True) if v \
+            else (angle, False)
+        return round(r % 360, 3) % 360, hflip
 
     @property
     def has_audio(self):
@@ -960,6 +1143,11 @@ class Clip:
     def stab_on(self):
         return self.stab['enabled'] and not self.is_image
 
+    @property
+    def hdr(self):
+        """ "PQ" or "HLG" for an HDR video, None for SDR """
+        return self.color.get('hdr')
+
     def listen(self, fn):
         self._listeners.append(fn)
 
@@ -985,11 +1173,68 @@ def rotate_filter(degrees):
     return {90: "transpose=clock", 180: "hflip,vflip", 270: "transpose=cclock"}.get(degrees % 360)
 
 
+def turn_parts(rotate):
+    """ a turn of `rotate` degrees clockwise as (quarter turns 0-3, the rest: -45 to 45 degrees) """
+    q = int(round(rotate / 90.0))
+    return q % 4, round(rotate - 90 * q, 3)
+
+
+def fine_radians(fine):
+    """ the angle as the rotate filter is given it, so sizes worked out here match its own """
+    return float("{:.8f}".format(math.radians(fine)))
+
+
+def square_width(width, sar):
+    """ the width once the pixels are made square, as the filter before a turn by any angle does """
+    return int(math.ceil(width * float(sar) / 2)) * 2
+
+
+def rotated_size(w, h, rotate):
+    """ the size of a w x h picture turned by `rotate` degrees; for an angle that isn't a quarter turn,
+    of the box around it (even, like the rotate filter is told to make it) """
+    q, fine = turn_parts(rotate)
+    if q % 2:
+        w, h = h, w
+    if not fine:
+        return w, h
+    a = abs(fine_radians(fine))
+    c, s = math.cos(a), math.sin(a)
+    return int(math.ceil((w * c + h * s) / 2)) * 2, int(math.ceil((w * s + h * c) / 2)) * 2
+
+
+def straight_crop(w, h, rotate):
+    """ for a w x h picture turned by an angle that isn't a quarter turn: the largest rectangle of its
+    shape that is all picture, without the corners of the box around it, as (x, y, w, h) in that box """
+    q, fine = turn_parts(rotate)
+    if not fine:
+        return None
+    bw, bh = rotated_size(w, h, rotate)
+    if q % 2:
+        w, h = h, w
+    a = abs(fine_radians(fine))
+    c, s = math.cos(a), math.sin(a)
+    A, B = w / 2, h / 2
+    k = min(A / (A * c + B * s), B / (A * s + B * c))
+    cw = min(bw, max(MIN_CROP, int(w * k) - 2))  # a pixel in from each edge, clear of the blended border
+    ch = min(bh, max(MIN_CROP, int(h * k) - 2))
+    return ((bw - cw) // 2, (bh - ch) // 2, cw, ch)
+
+
 def orient_filter(orient):
-    """ ffmpeg filters for a clip's (rotate, hflip): turn clockwise, then mirror left-right; or None """
+    """ ffmpeg filters for a clip's (rotate, hflip): turn clockwise (quarter turns exactly, then any rest
+    with square pixels, filling the corners with black), then mirror left-right; or None """
     rotate, hflip = orient
-    f = [x for x in (rotate_filter(rotate), "hflip" if hflip else None) if x]
-    return ",".join(f) or None
+    q, fine = turn_parts(rotate)
+    f = []
+    if fine:
+        f.append("scale=ceil(iw*sar/2)*2:ih,setsar=1")
+    f.append(rotate_filter(q * 90))
+    if fine:
+        a = fine_radians(fine)
+        f.append("rotate=a={0}:ow=ceil(rotw({1})/2)*2:oh=ceil(roth({1})/2)*2:fillcolor=black".format(a, abs(a)))
+    if hflip:
+        f.append("hflip")
+    return ",".join(x for x in f if x) or None
 
 
 def mirror_rect(rect, w, h, horizontal):
@@ -1079,13 +1324,14 @@ def proxy_spec(caps, clip):
     analysis = stab_analysis_spec(clip) if method == "vidstab" else None
     st = clip.stab
     start, length = clip_range(clip)
-    key = hashlib.sha1("p2|{}|{}|{}|{}|{}|{}|{}|{}|{}".format(
+    sdr = sdr_filter(clip.color) if needs_sdr(caps, clip.color, None) else None
+    key = hashlib.sha1("p3|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}".format(
         file_identity(clip.path), method, analysis and analysis['key'], st['smoothing'], st['zoom_mode'],
-        st['zoom'], st['edges'], secs(start), "end" if length is None else secs(length)).encode()).hexdigest()
+        st['zoom'], st['edges'], secs(start), "end" if length is None else secs(length), sdr).encode()).hexdigest()
     w, h = proxy_size(clip)
     return {'key': key, 'method': method, 'analysis': analysis, 'stab': dict(st), 'path': clip.path,
             'video_index': clip.video_index, 'audio_index': clip.audio_index, 'start': start, 'length': length,
-            'duration': clip.effective_duration, 'width': w, 'height': h,
+            'duration': clip.effective_duration, 'width': w, 'height': h, 'sdr': sdr,
             'out': os.path.join(session_dir("proxy"), key + ".mp4")}
 
 
@@ -1093,8 +1339,9 @@ def render_proxy(caps, spec, job, on_progress):
     if os.path.exists(spec['out']):
         return spec['out']
     trf = spec['analysis'] and spec['analysis']['trf']
-    vf = ",".join(["setpts=PTS-STARTPTS", stab_filter(spec['method'], spec['stab'], trf),
-                   "scale={}:{},setsar=1,format=yuv420p".format(spec['width'], spec['height'])])
+    # HDR is made SDR first: the stabilizers only work in 8 bits, too few for HDR without banding
+    vf = ",".join(filter(None, ["setpts=PTS-STARTPTS", spec['sdr'], stab_filter(spec['method'], spec['stab'], trf),
+                                "scale={}:{},setsar=1,format=yuv420p".format(spec['width'], spec['height'])]))
     tmp = spec['out'] + ".{}.tmp.mp4".format(os.getpid())
     cmd = ([caps.ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-progress", "pipe:1", "-nostats"]
            + seek_args(spec['start'], spec['length'])
@@ -1114,10 +1361,13 @@ def render_proxy(caps, spec, job, on_progress):
 # ---------------------------------------------------------------- frames
 
 def extract_rgb(caps, path, stream_index, t, w, h, job, accurate=True, background=False, crop=None,
-                orient=(0, False)):
+                orient=(0, False), color=None):
     """ one frame (turned and mirrored per `orient`, then cropped to (x, y, w, h)) as raw RGB bytes
-    of exactly w x h pixels """
+    of exactly w x h pixels. An HDR frame (per `color`, the video's color_info) is made SDR, as it
+    would look washed out shown as it is. """
     vf = "scale={}:{}:flags=area".format(w, h)
+    if needs_sdr(caps, color, None):
+        vf += "," + sdr_filter(color, rgb=True)  # after the scale, so only the small picture is converted
     if crop:
         vf = "crop={2}:{3}:{0}:{1}:exact=1,".format(*crop) + vf
     if orient_filter(orient):
@@ -1153,18 +1403,64 @@ def frame_size(w, h, max_side):
     return max(2, int(w * scale)), max(2, int(h * scale))
 
 
+def _plain_line(px, ref, tol, spare):
+    """ is the line of RGB bytes `px` all (but `spare` pixels) within `tol` of the colour `ref`? """
+    for c in range(3):
+        near = bytes(range(max(0, ref[c] - tol), min(255, ref[c] + tol) + 1))
+        if len(px[c::3].translate(None, near)) > spare:  # what is left is the bytes too far from it
+            return False
+    return True
+
+
+def _line_colour(px):
+    """ the median colour of a line of RGB bytes """
+    return tuple(sorted(px[c::3])[len(px) // 6] for c in range(3))
+
+
+def find_borders(data, w, h, tol=24, spare=0.004):
+    """ the bars of one even colour around a frame of RGB bytes, as (left, right, top, bottom) in
+    pixels: each side's own colour (black bars, a white frame, a coloured matte), allowing for noise.
+    None for a frame that is all one colour (a fade, a blank frame): it says nothing about the bars. """
+    stride = w * 3
+    row = lambda y: data[y * stride:(y + 1) * stride]
+    col = lambda x: b"".join(data[y * stride + x * 3:y * stride + x * 3 + 3] for y in range(h))
+    sides = {}
+    for side, line, n, length in (("top", row, h, w), ("bottom", lambda i: row(h - 1 - i), h, w),
+                                  ("left", col, w, h), ("right", lambda i: col(w - 1 - i), w, h)):
+        ref = _line_colour(line(0))
+        k = 0
+        while k < n and _plain_line(line(k), ref, tol, int(length * spare)):
+            k += 1
+        if k == n:
+            return None
+        sides[side] = k
+    return sides["left"], sides["right"], sides["top"], sides["bottom"]
+
+
 def detect_crop(caps, clip, job):
-    """ ask ffmpeg's cropdetect for the black borders around the picture """
-    t0 = max(0.0, clip.duration / 2 - 5)
-    vf = ",".join(f for f in (orient_filter(clip.orient), "cropdetect=limit=24:round=2:reset=0") if f)
-    cmd = [caps.ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "info", "-ss", secs(t0), "-i", clip.path,
-           "-map", "0:{}".format(clip.video_index), "-t", "10", "-vf", vf, "-f", "null", "-"]
-    _, err = job.run(cmd, timeout=120, background=True)
-    found = re.findall(r"crop=(\d+):(\d+):(\d+):(\d+)", err)
+    """ the borders of one even colour (any colour) around the picture: looked for in a few frames
+    across the kept part, and only what is a border in all of them. (x, y, w, h), or None. """
+    if clip.is_image:
+        times = [0]
+    else:
+        start = clip.trim_in
+        end = clip.trim_out if clip.trim_out is not None else clip.duration
+        times = [start + (end - start) * f for f in (0.1, 0.3, 0.5, 0.7, 0.9)]
+    w, h = clip.vw, clip.vh
+    found = []
+    for t in times:
+        job.check()
+        data = extract_rgb(caps, clip.path, clip.video_index, t, w, h, job, accurate=False, background=True,
+                           orient=clip.orient, color=clip.color)
+        b = find_borders(data, w, h)
+        if b:
+            found.append(b)
     if not found:
         return None
-    w, h, x, y = (int(v) for v in found[-1])
-    return (x, y, w, h)
+    left, right, top, bottom = (min(f[i] for f in found) for i in range(4))
+    if w - left - right < MIN_CROP or h - top - bottom < MIN_CROP:
+        return None
+    return (left, top, w - left - right, h - top - bottom)
 
 
 # ---------------------------------------------------------------- the ffmpeg command
@@ -1173,6 +1469,7 @@ class RenderSettings:
     def __init__(self, width, height, fps, mute_all=False, crf=20, preset="medium", ext=".mkv"):
         self.width, self.height, self.fps = width, height, fps
         self.mute_all, self.crf, self.preset, self.ext = mute_all, crf, preset, ext
+        self.hdr = None  # the output's colour when HDR is kept (hdr_plan), None for SDR
 
 
 def default_settings(clips):
@@ -1203,8 +1500,12 @@ def codec_args(caps, s):
         if "libvpx-vp9" not in caps.encoders or "libopus" not in caps.encoders:
             raise UserError("This ffmpeg can't write .webm files (libvpx-vp9 or libopus is missing). "
                             "Use .mkv or .mp4 instead.")
+        if s.hdr:
+            return hdr_video_args(s), ["-c:a", "libopus", "-b:a", "128k"]
         return (["-c:v", "libvpx-vp9", "-crf", str(min(63, s.crf + 12)), "-b:v", "0", "-row-mt", "1",
                  "-deadline", "good", "-cpu-used", "3"], ["-c:a", "libopus", "-b:a", "128k"])
+    if s.hdr:
+        return hdr_video_args(s), ["-c:a", "aac", "-b:a", "160k"]
     enc = caps.h264_encoder
     if enc == "libx264":
         v = ["-c:v", "libx264", "-preset", s.preset, "-crf", str(s.crf)]
@@ -1229,8 +1530,11 @@ def output_frame(s, preview):
 
 def part_spec(caps, c, s, parts_dir, preview=False):
     """ how to encode one clip into its part of the output. Each clip is its own small ffmpeg job,
-    so progress shows clip by clip and an unchanged clip's part can be reused next time. """
+    so progress shows clip by clip and an unchanged clip's part can be reused next time. A preview is
+    always SDR; otherwise HDR is kept as s.hdr says, or the clip is made SDR. """
     W, H = output_frame(s, preview)
+    hdr_out = None if preview else s.hdr
+    sdr = sdr_filter(c.color) if needs_sdr(caps, c.color, hdr_out) else None
     fps = "{}/{}".format(s.fps.numerator, s.fps.denominator)
     method = caps.stab_method if c.stab_on else None
     analysis = stab_analysis_spec(c) if method == "vidstab" else None
@@ -1245,6 +1549,9 @@ def part_spec(caps, c, s, parts_dir, preview=False):
     else:
         v.append("setpts=PTS-STARTPTS")
         if method:
+            if sdr:  # the stabilizers only work in 8 bits, too few for HDR without banding: SDR first
+                v.append(sdr)
+                sdr = None
             v.append(stab_filter(method, c.stab, analysis and analysis['trf']))
     if orient_filter(c.orient):
         v.append(orient_filter(c.orient))
@@ -1253,9 +1560,11 @@ def part_spec(caps, c, s, parts_dir, preview=False):
         v.append("crop={}:{}:{}:{}:exact=1".format(w, h, x, y))
     # Make square pixels, scale to fit in the frame, letterbox to the exact size.
     v.append("scale=ceil(iw*sar/2)*2:ceil(ih/2)*2,setsar=1,"
-             "scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2,"
-             "pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps},format=yuv420p,setpts=PTS-STARTPTS"
-             .format(w=W, h=H, fps=fps))
+             "scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2".format(w=W, h=H))
+    if sdr:
+        v.append(sdr)  # at the output size: converting fewer pixels is quicker
+    v.append("pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps},format={pix},setpts=PTS-STARTPTS"
+             .format(w=W, h=H, fps=fps, pix=HDR_PIX_FMT if hdr_out else "yuv420p"))
     graph = ["[0:{}]{}[v]".format(c.video_index, ",".join(v))]
     maps = ["-map", "[v]"]
     if s.mute_all:
@@ -1305,6 +1614,8 @@ def join_command(caps, s, list_file, out, preview=False):
         cmd += ["-map", "0:a"] + aargs + ["-af", "aresample=async=1"]
     if (".mp4" if preview else s.ext) in (".mp4", ".mov", ".m4v"):
         cmd += ["-movflags", "+faststart"]
+        if not preview and s.hdr and s.hdr['encoder'] == "libx265":
+            cmd += ["-tag:v", "hvc1"]  # how Apple's players want HEVC marked
     return cmd + ["-map_metadata", "-1", "-map_chapters", "-1", out]
 
 
@@ -1480,7 +1791,17 @@ CSS = """
 .vc-banner.error { background-color: alpha(#e01b24, 0.18); }
 .vc-banner.warning { background-color: alpha(#e5a50a, 0.25); }
 .vc-banner.info { background-color: alpha(#3584e4, 0.15); }
-.section-title { font-weight: bold; margin-top: 12px; }
+.section-head { margin-top: 12px; }
+.section-head.divided { margin-top: 6px; }
+.section-title { font-weight: bold; }
+.help-badge { min-width: 18px; min-height: 18px; border-radius: 50%; border: 1px solid alpha(currentColor, 0.4);
+              font-size: smaller; font-weight: bold; opacity: 0.7; }
+.help-badge:hover { opacity: 1; }
+spinbutton.crop-spin { background-color: @theme_base_color; box-shadow: inset 0 0 0 1px alpha(currentColor, 0.15); }
+scrolledwindow.scroll-shade > undershoot.top {
+  background: linear-gradient(to bottom, alpha(black, 0.16), alpha(black, 0)); }
+scrolledwindow.scroll-shade > undershoot.bottom {
+  background: linear-gradient(to top, alpha(black, 0.16), alpha(black, 0)); }
 .crop-kept { border: 1px dashed alpha(currentColor, 0.45); border-radius: 4px; padding: 6px; }
 .hint { font-size: smaller; opacity: 0.7; }
 .frameview { background-color: #1e1e1e; }
@@ -1548,6 +1869,16 @@ def label(text="", xalign=0.0, css=None, wrap=False, **kw):
     for c in (css or "").split():
         lbl.add_css_class(c)
     return lbl
+
+
+def reset_button(tooltip):
+    """ a "Reset" button with an undo arrow, for a section heading """
+    b = Gtk.Button(tooltip_text=tooltip)
+    content = Gtk.Box(spacing=6)
+    content.append(Gtk.Image(icon_name="edit-undo-symbolic"))
+    content.append(Gtk.Label(label="Reset"))
+    b.set_child(content)
+    return b
 
 
 def icon_button(icon, tooltip, cb=None, flat=True):
@@ -1755,6 +2086,8 @@ class FrameView(Gtk.Widget):
         self.texture = None
         self.paintable = None
         self.paintable_orient = (0, False)  # textures arrive turned and mirrored; a playing video is done here
+        self.paintable_natural = None  # (w, h) of the video before turning, in square pixels
+        self.on_drag_end = None
         self._paintable_ids = []
         self.message = "Loading…"
         self.crop = None
@@ -1766,6 +2099,7 @@ class FrameView(Gtk.Widget):
         self.pointer = None
         self.drag = None
         self.active = None  # edge the arrow keys move
+        self.focus_edge = None  # edge whose number box (beside the picture) has the focus
         self.key_loupe_until = 0
         self.nearest = hasattr(Gtk.Snapshot, "append_scaled_texture")
 
@@ -1808,6 +2142,14 @@ class FrameView(Gtk.Widget):
 
     def set_crop(self, crop):
         self.crop = tuple(crop) if crop else None
+        self.queue_draw()
+
+    def set_focus_edge(self, edge, leaving=None):
+        """ magnify `edge` ('n', 's', 'e', 'w') while its number box has the focus; None stops, unless
+        `leaving` is given and another box has taken the focus since """
+        if edge is None and leaving is not None and self.focus_edge != leaving:
+            return
+        self.focus_edge = edge
         self.queue_draw()
 
     def set_message(self, text):
@@ -1931,6 +2273,8 @@ class FrameView(Gtk.Widget):
             self.active = None  # a click inside: the arrow keys move the whole crop
         self.drag = None
         self.queue_draw()
+        if self.on_drag_end:
+            self.on_drag_end()
 
     def _ratio_corner(self, anchor, pt):
         """ a rectangle with the locked ratio from anchor towards pt, inside the frame """
@@ -2030,22 +2374,31 @@ class FrameView(Gtk.Widget):
             h = self.drag["handle"]
         elif self.drag is None and self.hover and self.pointer and self._near_edge(self.hover, *self.pointer, L):
             h = self.hover
+        elif self.focus_edge:
+            h = self.focus_edge
         elif self.active and time.monotonic() < self.key_loupe_until:
             h = self.active
         if not h:
             return None
         x, y, w, hh = self.crop
-        px, py = self.to_src(*self.pointer, L) if self.pointer else (x + w / 2, y + hh / 2)
+        # a number box beside the picture: look at the middle of its edge, wherever the pointer is
+        typed = h == self.focus_edge and not self.drag and h != self.hover
+        px, py = self.to_src(*self.pointer, L) if self.pointer and not typed else (x + w / 2, y + hh / 2)
         fx = x if "w" in h else x + w if "e" in h else min(max(px, x), x + w)
         fy = y if "n" in h else y + hh if "s" in h else min(max(py, y), y + hh)
-        return fx, fy, h
+        return fx, fy, h, typed
 
     def _draw_image(self, snap, rect, nearest=False):
         # a playing video wins once it has a frame; until then keep showing the still
         if self.paintable is not None and self.paintable.get_intrinsic_width() > 0:
             w, h = rect.get_width(), rect.get_height()
             turn, mirror = self.paintable_orient
-            pw, ph = (h, w) if turn % 180 else (w, h)
+            q, fine = turn_parts(turn)
+            if fine and self.paintable_natural and self.src_w:
+                k = w / self.src_w  # the box around the turned picture fills rect
+                pw, ph = self.paintable_natural[0] * k, self.paintable_natural[1] * k
+            else:
+                pw, ph = (h, w) if q % 2 else (w, h)
             snap.save()
             snap.translate(P(rect.get_x() + w / 2, rect.get_y() + h / 2))
             if mirror:
@@ -2098,6 +2451,7 @@ class FrameView(Gtk.Widget):
             snap.push_clip(R(x0, y0, x1 - x0, y1 - y0))
             self._draw_image(snap, R(ox, oy, iw, ih))
             snap.pop()
+        self.output_caption = None
         if self.crop and self.output_size:
             self._draw_output_frame(snap, x0, y0, x1, y1)
         if self.message:  # at the bottom, clear of the crop size label at the top
@@ -2110,7 +2464,7 @@ class FrameView(Gtk.Widget):
                 gy = y0 + (y1 - y0) * i / 3
                 snap.append_color(C("rgba(255,255,255,0.3)"), R(gx, y0, 1, y1 - y0))
                 snap.append_color(C("rgba(255,255,255,0.3)"), R(x0, gy, x1 - x0, 1))
-        self._outline(snap, x0, y0, x1, y1, highlight=self.active or self.hover)
+        self._outline(snap, x0, y0, x1, y1, highlight=(self.focus_edge if not self.hover else None) or self.active or self.hover)
         if self.editable:
             for hx, hy in ((x0, y0), (x1, y0), (x0, y1), (x1, y1), ((x0 + x1) / 2, y0), ((x0 + x1) / 2, y1),
                            (x0, (y0 + y1) / 2), (x1, (y0 + y1) / 2)):
@@ -2118,6 +2472,9 @@ class FrameView(Gtk.Widget):
                 snap.append_color(C("white"), R(hx - 3, hy - 3, 6, 6))
         label_text = "{} × {}  at  {}, {}".format(self.crop[2], self.crop[3], self.crop[0], self.crop[1])
         self._text(snap, x0 + 6, max(y0 + 6, 6) if y0 + 30 < y1 else y1 + 6, label_text)
+        if self.output_caption:
+            cx, cy, caption = self.output_caption
+            self._text(snap, cx, cy, caption, bg="rgba(53,132,228,0.85)")
         focus = self._focus_point(L)
         if focus:
             self._draw_loupe(snap, L, *focus)
@@ -2151,8 +2508,8 @@ class FrameView(Gtk.Widget):
             cx, cy = (fx0 + fx1 - tw) / 2, min(fy1 - th - 8, self.get_height() - th - 6)
         else:
             cx, cy = max(fx0 + 8, 6), (y0 + y1 - th) / 2
-        if cy > 0:
-            self._text(snap, cx, cy, caption, bg="rgba(53,132,228,0.85)")
+        if cy > 0:  # drawn last, over the crop's handles
+            self.output_caption = (cx, cy, caption)
 
     def _outline(self, snap, x0, y0, x1, y1, highlight=None):
         dark, light, hi = C("rgba(0,0,0,0.8)"), C("white"), C("#ffd400")
@@ -2161,15 +2518,21 @@ class FrameView(Gtk.Widget):
             snap.append_color(dark, R(rx - 1, ry - 1, rw + 2, rh + 2))
             snap.append_color(hi if highlight and edge in highlight else light, R(rx, ry, rw, rh))
 
-    def _draw_loupe(self, snap, L, fx, fy, handle):
+    def _draw_loupe(self, snap, L, fx, fy, handle, typed=False):
         W, H = self.get_width(), self.get_height()
         S = min(self.LOUPE, W / 2 - 24, H / 2 - 24)
         if S < 80:
             return
         wx, wy = self.to_widget(fx, fy, L)
-        # put the magnifier in the corner away from where you are working
-        lx = 12 if wx > W / 2 else W - S - 12
-        ly = 12 if wy > H / 2 else H - S - 12
+        if typed:
+            # the number is typed beside the picture, so nothing here is in the way: lay the magnifier
+            # right over the edge it shows, as a magnifying glass would be
+            lx = min(max(wx - S / 2, 12), W - S - 12)
+            ly = min(max(wy - S / 2, 12), H - S - 12)
+        else:
+            # put the magnifier in the corner away from where you are working
+            lx = 12 if wx > W / 2 else W - S - 12
+            ly = 12 if wy > H / 2 else H - S - 12
         z = self.LOUPE_ZOOM
         zx, zy = z * self.sar, z
         snap.append_color(C("black"), R(lx - 2, ly - 2, S + 4, S + 4))
@@ -2215,12 +2578,23 @@ class FrameView(Gtk.Widget):
 class Timeline(Gtk.Widget):
     """ the clip's filmstrip with the kept part marked, and the scrubber: an outlined box to drag.
     Clicking elsewhere jumps there. While the pointer is over it, on_preview(t, x) is told the time
-    and place it points at (or None, None when it leaves), for the enlarged frames either side. """
-    def __init__(self, on_seek, on_preview):
+    and place it points at (or None, None when it leaves), for the enlarged frames either side.
+    The start and end of the kept part are handles: a click selects one (its frames are previewed
+    until it is let go, and the arrow keys move it a frame, Shift: 10), a drag moves it; either way
+    on_trim("in" or "out", t) is told where it should go. """
+    HANDLE = 8  # how close (in px) to a start or end line a press must be to take hold of it
+    SLOP = 6    # how far a press on a handle must move before it drags: a click only selects
+
+    def __init__(self, on_seek, on_preview, on_trim):
         super().__init__()
         self.set_hexpand(True)
         self.set_size_request(200, 56)
-        self.on_seek, self.on_preview = on_seek, on_preview
+        self.set_focusable(True)
+        self.on_seek, self.on_preview, self.on_trim = on_seek, on_preview, on_trim
+        self.fps = 30.0
+        self.selected = None  # "in" or "out": the trim handle the arrow keys move
+        self.selected_by = None  # "timeline", or "spin" while its number box has the focus
+        self.handle_drag = None  # while pressing on a handle: {"x0": its line then, "moving": past SLOP}
         self.duration = 0.0
         self.position = 0.0
         self.trim_in = 0.0
@@ -2239,6 +2613,12 @@ class Timeline(Gtk.Widget):
         motion.connect("motion", self._motion)
         motion.connect("leave", self._leave)
         self.add_controller(motion)
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", self._key)
+        self.add_controller(keys)
+        focus = Gtk.EventControllerFocus()
+        focus.connect("leave", lambda *_: self.unselect(self.selected, by="timeline"))
+        self.add_controller(focus)
         self.set_cursor_from_name("pointer")
 
     # times run along a track inset by half the box at each end, so the box is always wholly inside the
@@ -2258,10 +2638,68 @@ class Timeline(Gtk.Widget):
         px = self._x(self.position)
         return px - self.box_half(), px + self.box_half()
 
+    def _trim_t(self, which):
+        return self.trim_in if which == "in" else self.trim_out if self.trim_out is not None else self.duration
+
+    def _trim_x(self, which):
+        return self._x(self._trim_t(which))
+
+    def _handle_at(self, x):
+        """ the trim handle a press at x takes hold of, or None. Within reach of a line it wins over the
+        scrubber, which can be grabbed anywhere else along its box. """
+        d = {w: abs(x - self._trim_x(w)) for w in ("in", "out")}
+        which = min(d, key=d.get)
+        return which if d[which] <= self.HANDLE else None
+
+    def select(self, which, by="timeline"):
+        """ select a trim handle (None: none). While one is, the preview shows its frames. """
+        self.selected_by = by if which else None
+        if which == self.selected:
+            return
+        self.selected = which
+        self._update_preview()
+        self.queue_draw()
+
+    def unselect(self, which, by):
+        """ let go of the handle `by` selected, unless something else has selected one since """
+        if which and self.selected == which and self.selected_by == by:
+            self.select(None)
+
+    def _update_preview(self):
+        if self.selected:
+            self.on_preview(self._trim_t(self.selected), self._trim_x(self.selected))
+        elif self.hover_x is not None and self.drag_offset is None:
+            self.on_preview(self._t(self.hover_x), self.hover_x)
+        else:
+            self.on_preview(None, None)
+
+    def _move_handle(self, t):
+        self.on_trim(self.selected, min(max(t, 0.0), self.duration))  # the preview follows in update
+
+    def _key(self, ctrl, keyval, keycode, state):
+        if not self.selected:
+            return False
+        if keyval == Gdk.KEY_Escape:
+            self.select(None)
+            return True
+        if keyval not in (Gdk.KEY_Left, Gdk.KEY_Right):
+            return False
+        frames = (10 if state & Gdk.ModifierType.SHIFT_MASK else 1) * (-1 if keyval == Gdk.KEY_Left else 1)
+        self._move_handle(self._trim_t(self.selected) + frames / self.fps)
+        return True
+
     def _drag_begin(self, g, x, y):
         if self.duration <= 0:
             g.set_state(Gtk.EventSequenceState.DENIED)
             return
+        self.grab_focus()
+        which = self._handle_at(x)
+        if which:
+            self.select(which)
+            self.handle_drag = {"x0": self._trim_x(which), "moving": False}
+            self._update_cursor()
+            return
+        self.select(None)
         x0, x1 = self._box()
         # grabbing the box keeps it under the pointer; pressing elsewhere jumps there first
         self.drag_offset = (x0 + x1) / 2 - x if x0 <= x <= x1 else 0.0
@@ -2269,16 +2707,23 @@ class Timeline(Gtk.Widget):
         self._scrub(x)
 
     def _drag_update(self, g, dx, dy):
+        if self.handle_drag is not None:
+            # a small slip while clicking only selects the handle; a real drag moves it
+            if not self.handle_drag["moving"] and abs(dx) < self.SLOP:
+                return
+            self.handle_drag["moving"] = True
+            self._move_handle(self._t(self.handle_drag["x0"] + dx))
+            return
+        if self.drag_offset is None:
+            return
         ok, sx, sy = g.get_start_point()
         self._scrub(sx + dx)
 
     def _drag_end(self, g, dx, dy):
         self.drag_offset = None
+        self.handle_drag = None
         self._update_cursor()
-        if self.hover_x is None:
-            self.on_preview(None, None)
-        else:
-            self.on_preview(self._t(self.hover_x), self.hover_x)
+        self._update_preview()
 
     def _scrub(self, x):
         t = self._t(x + self.drag_offset)
@@ -2288,19 +2733,22 @@ class Timeline(Gtk.Widget):
     def _motion(self, ctrl, x, y):
         self.hover_x = x
         self._update_cursor()
-        if self.drag_offset is None:
-            self.on_preview(self._t(x), x)
+        if self.drag_offset is None and self.handle_drag is None:
+            self._update_preview()
         self.queue_draw()
 
     def _leave(self, ctrl):
         self.hover_x = None
-        if self.drag_offset is None:
-            self.on_preview(None, None)
+        if self.drag_offset is None and self.handle_drag is None:
+            self._update_preview()
         self.queue_draw()
 
     def _update_cursor(self):
         x0, x1 = self._box()
-        if self.drag_offset is not None:
+        if self.handle_drag is not None or (self.hover_x is not None and self.drag_offset is None and
+                                            self._handle_at(self.hover_x)):
+            name = "ew-resize"
+        elif self.drag_offset is not None:
             name = "grabbing"
         elif self.hover_x is not None and x0 <= self.hover_x <= x1:
             name = "grab"
@@ -2309,8 +2757,11 @@ class Timeline(Gtk.Widget):
         self.set_cursor_from_name(name)
 
     def update(self, **kw):
+        moved = self.selected and any(k in kw and kw[k] != getattr(self, k) for k in ("trim_in", "trim_out"))
         for k, v in kw.items():
             setattr(self, k, v)
+        if moved:
+            self._update_preview()
         self.queue_draw()
 
     def do_snapshot(self, snap):
@@ -2335,12 +2786,11 @@ class Timeline(Gtk.Widget):
         shade = C("rgba(0,0,0,0.65)")
         snap.append_color(shade, R(0, 0, x_in, H))
         snap.append_color(shade, R(x_out, 0, W - x_out, H))
-        snap.append_color(C("#ffd400"), R(x_in, 0, 3, H))
-        snap.append_color(C("#ffd400"), R(x_out - 3, 0, 3, H))
         snap.append_color(C("#ffd400"), R(x_in, 0, x_out - x_in, 2))
         snap.append_color(C("#ffd400"), R(x_in, H - 2, x_out - x_in, 2))
         x0, x1 = self._box()
-        if self.hover_x is not None and self.drag_offset is None and not x0 <= self.hover_x <= x1:
+        hovered = self._handle_at(self.hover_x) if self.hover_x is not None and self.drag_offset is None else None
+        if self.hover_x is not None and self.drag_offset is None and not hovered and not x0 <= self.hover_x <= x1:
             snap.append_color(C("rgba(255,255,255,0.7)"), R(self.hover_x - 0.5, 0, 1, H))
         # the scrubber: an outlined box, its middle line on the current frame
         px = (x0 + x1) / 2
@@ -2351,6 +2801,19 @@ class Timeline(Gtk.Widget):
             snap.append_color(C("white"), R(rx, ry, rw, rh))
         snap.append_color(C("black"), R(px - 1.5, 3, 3, H - 6))
         snap.append_color(C("white"), R(px - 0.5, 3, 1, H - 6))
+        # the start and end handles, over the scrubber so they can always be seen: a line with a grip
+        # in its middle; wider when the pointer is on it, white while selected
+        for which, lx in (("in", x_in), ("out", x_out - 3)):
+            colour = C("white") if which == self.selected else C("#ffd400")
+            wide = 2 if which in (self.selected, hovered) else 0
+            gw, gh = 8 + 2 * wide, min(22, H - 8)
+            gx, gy = lx + 1.5 - gw / 2, (H - gh) / 2
+            snap.append_color(C("black"), R(lx - 1 - wide / 2, 0, 5 + wide, H))
+            snap.append_color(colour, R(lx - wide / 2, 0, 3 + wide, H))
+            snap.append_color(C("black"), R(gx - 1, gy - 1, gw + 2, gh + 2))
+            snap.append_color(colour, R(gx, gy, gw, gh))
+            for i in (-1, 1):  # two ridges on the grip
+                snap.append_color(C("rgba(0,0,0,0.5)"), R(gx + gw / 2 + i * 1.5 - 0.5, gy + 5, 1, gh - 10))
 
 
 class ScrubPreview(Gtk.Widget):
@@ -2509,7 +2972,9 @@ class ClipEditor(Gtk.Box):
         self.view = FrameView()
         self.view.set_source(clip.vw, clip.vh, clip.vsar)
         self.view.paintable_orient = clip.orient
+        self.view.paintable_natural = (clip.width * float(clip.sar), clip.height)
         self.view.on_crop_changed = self._crop_from_view
+        self.view.on_drag_end = self._changed  # the output size, held while dragging, catches up
         left.append(self.view)
         # frames for the scrub preview: time (to 0.1 s) -> texture, the middle one large, the strips small
         self.middle_cache, self.strip_cache = {}, {}
@@ -2517,7 +2982,7 @@ class ClipEditor(Gtk.Box):
         self.preview_at = None
         self.middle_worker = LatestOnly("preview-{}".format(clip.id))
         self.preview_worker = LatestOnly("previews-{}".format(clip.id))
-        self.timeline = Timeline(self._on_timeline, self._on_scrub_preview)
+        self.timeline = Timeline(self._on_timeline, self._on_scrub_preview, self._on_trim_handle)
         self.scrub_preview = ScrubPreview(self.timeline)
         left.append(self.timeline)
         left.append(self._build_controls())
@@ -2532,7 +2997,25 @@ class ClipEditor(Gtk.Box):
         # a fixed width, so the picture doesn't jump about when clicking from clip to clip
         side = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, hexpand=False)
         side.set_size_request(340, -1)
+        side.add_css_class("scroll-shade")  # shaded at an edge with more settings past it
         side.set_child(self._build_sidebar())
+        # the wheel scrolls the side bar, even over a number box: GTK would change the number under the
+        # pointer instead (and take the focus) as it comes by. Once a box has the focus, it is its own.
+        boxes, todo = [], [side.get_child()]
+        while todo:
+            w = todo.pop()
+            if isinstance(w, Gtk.SpinButton):
+                boxes.append(w)
+                continue
+            child = w.get_first_child()
+            while child is not None:
+                todo.append(child)
+                child = child.get_next_sibling()
+        for box in boxes:
+            wheel = Gtk.EventControllerScroll(flags=Gtk.EventControllerScrollFlags.VERTICAL)
+            wheel.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)  # before the box's own
+            wheel.connect("scroll", lambda c, dx, dy, b=box: self._scroll_side(side, b, c, dy))
+            box.add_controller(wheel)
         body.append(side)
         # the scrub preview lies over the whole panel, the side bar too, so its frames can be large
         content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
@@ -2546,6 +3029,13 @@ class ClipEditor(Gtk.Box):
         keys = Gtk.EventControllerKey()
         keys.connect("key-pressed", self._on_key)
         self.add_controller(keys)
+        # a click anywhere but the number box being typed in takes the focus from it (to the panel, so
+        # the keys still work), like a click on a web page
+        self.set_focusable(True)
+        blur = Gtk.GestureClick()
+        blur.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        blur.connect("pressed", self._blur_on_click)
+        self.add_controller(blur)
         clip.listen(self._on_clip_event)
 
         if clip.thumb is not None:
@@ -2594,16 +3084,27 @@ class ClipEditor(Gtk.Box):
                 w.set_visible(False)
         return row
 
-    def _section(self, box, title, switch=None, beside=None):
-        """ a section heading, with a switch at the far end or a button right beside the title """
-        head = Gtk.Box(spacing=4)
-        head.append(label(title, css="section-title", hexpand=beside is None))
+    def _section(self, box, title, switch=None, beside=None, end=(), help=None):
+        """ a section heading: a button right beside the title; at the far end other buttons, a switch,
+        and a "?" that shows `help` (how to use the section) when hovered """
+        head = Gtk.Box(spacing=8)
+        head.add_css_class("section-head")  # the gap above is on the row, so a button beside centres on the text
+        if self._sections:  # a line between one group of settings and the next
+            box.append(Gtk.Separator(margin_top=12))
+            head.add_css_class("divided")
+        self._sections += 1
+        head.append(label(title, css="section-title", valign=Gtk.Align.CENTER))
         if beside is not None:
-            beside.set_valign(Gtk.Align.END)
+            beside.set_valign(Gtk.Align.CENTER)
             head.append(beside)
-        if switch is not None:
-            switch.set_valign(Gtk.Align.END)
-            head.append(switch)
+        head.append(Gtk.Box(hexpand=True))
+        for w in list(end) + ([switch] if switch is not None else []):
+            w.set_valign(Gtk.Align.CENTER)
+            head.append(w)
+        if help:
+            q = label("?", xalign=0.5, css="help-badge", valign=Gtk.Align.CENTER, tooltip_text=help)
+            q.set_cursor_from_name("help")
+            head.append(q)
         box.append(head)
 
     def _grid(self, box):
@@ -2613,6 +3114,7 @@ class ClipEditor(Gtk.Box):
 
     def _build_sidebar(self):
         c = self.clip
+        self._sections = 0
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin_start=12, margin_end=12,
                       margin_bottom=12, margin_top=6)
         info = "{} × {}{}  ·  {}".format(c.vw, c.vh, "" if c.vsar == 1 else " (non-square pixels)",
@@ -2620,27 +3122,46 @@ class ClipEditor(Gtk.Box):
                                              fps_label(c.fps) if c.fps else "?", fmt_time(c.duration)))
         box.append(label(info, css="hint", wrap=True))
 
-        # turn and mirror
-        self._section(box, "Turn and mirror")
+        # rotate and mirror, with a button in the heading that undoes them
+        angle, mirror_h, mirror_v = c.view_turn
+        self.orient_reset = reset_button("Undo turning and mirroring: as recorded")
+        self.orient_reset.set_sensitive(bool(c.rotate) or c.hflip)
+        self.orient_reset.connect("clicked", lambda *_: self.set_orientation(0, False, False))
+        self._section(box, "Rotate and Mirror", beside=self.orient_reset)
         row = Gtk.Box(spacing=6)
         left_btn = Gtk.Button(icon_name="object-rotate-left-symbolic", tooltip_text="Turn 90° to the left")
         left_btn.connect("clicked", lambda *_: self.turn(-90))
         right_btn = Gtk.Button(icon_name="object-rotate-right-symbolic", tooltip_text="Turn 90° to the right")
         right_btn.connect("clicked", lambda *_: self.turn(90))
-        flip_h = Gtk.Button(icon_name="object-flip-horizontal-symbolic", tooltip_text="Mirror left and right")
-        flip_h.connect("clicked", lambda *_: self.mirror(True))
-        flip_v = Gtk.Button(icon_name="object-flip-vertical-symbolic", tooltip_text="Mirror top and bottom")
-        flip_v.connect("clicked", lambda *_: self.mirror(False))
-        for w in (left_btn, right_btn, flip_h, flip_v):
+        self.angle_spin = spin(-180, 180, 1, digits=1, value=angle, cb=self._angle_changed, width=5)
+        self.angle_spin.set_wrap(True)
+        self.angle_spin.set_tooltip_text("How far the picture is turned, in degrees clockwise (negative: "
+                                         "anticlockwise). Any angle works, e.g. 2.5 to straighten a horizon: "
+                                         "the crop then keeps only picture, cutting off the corners.")
+        flip_h = Gtk.ToggleButton(icon_name="object-flip-horizontal-symbolic", active=mirror_h,
+                                  tooltip_text="Mirror left and right")
+        flip_h.connect("toggled", lambda *_: self.mirror(True))
+        flip_v = Gtk.ToggleButton(icon_name="object-flip-vertical-symbolic", active=mirror_v,
+                                  tooltip_text="Mirror top and bottom")
+        flip_v.connect("toggled", lambda *_: self.mirror(False))
+        for w in (left_btn, right_btn, self.angle_spin, label("°", valign=Gtk.Align.CENTER)):
             row.append(w)
-        row.append(label(self._orient_text(), css="hint", valign=Gtk.Align.CENTER, wrap=True))
+        row.append(Gtk.Box(hexpand=True))
+        row.append(flip_h)
+        row.append(flip_v)
         box.append(row)
 
         # crop, with a button in the heading that undoes it
-        self.crop_reset = Gtk.Button(icon_name="edit-undo-symbolic", tooltip_text="Undo the crop: keep the whole frame")
-        self.crop_reset.add_css_class("flat")
+        self.crop_reset = reset_button("Undo the crop: keep the whole frame")
         self.crop_reset.connect("clicked", lambda *_: self.set_crop(None))
-        self._section(box, "Crop", beside=self.crop_reset)
+        self.detect_btn = Gtk.Button(label="Auto-Crop", tooltip_text="Crop away bars of one even colour around "
+                                     "the picture: black letterbox or pillarbox bars, a white frame, a coloured matte")
+        self.detect_btn.connect("clicked", lambda *_: self._detect_crop())
+        self._section(box, "Crop", beside=self.crop_reset, end=[self.detect_btn], help=(
+            "Drag an edge or corner, or anywhere beside it, to shrink or grow the crop; drag inside to move it. "
+            "A magnifier shows the real pixels at the edge. After clicking an edge the arrow keys move it 1 px "
+            "(Shift: 10 px); after clicking inside they move the whole crop.\n\n"
+            "The numbers are the pixels cut off each side; while one has the focus, the magnifier shows that edge."))
         # the pixels cut off each side, placed where that side is: top above, left on the left, and so on,
         # around what is kept. The side ones are upright (+ above −) so the three across fit the sidebar.
         cross = Gtk.Grid(column_spacing=6, row_spacing=6, halign=Gtk.Align.CENTER)
@@ -2649,6 +3170,13 @@ class ClipEditor(Gtk.Box):
         for side, limit in (("left", c.vw), ("right", c.vw), ("top", c.vh), ("bottom", c.vh)):
             s = spin(0, limit - MIN_CROP, 1, cb=self._crop_from_spins, width=4)
             s.set_tooltip_text("Pixels cut off the {} side".format(side))
+            s.add_css_class("crop-spin")
+            # while the box has the focus, the magnifier shows that edge of the crop
+            focus = Gtk.EventControllerFocus()
+            edge = {"left": "w", "right": "e", "top": "n", "bottom": "s"}[side]
+            focus.connect("enter", lambda _c, e=edge: self.view.set_focus_edge(e))
+            focus.connect("leave", lambda _c, e=edge: self.view.set_focus_edge(None, e))
+            s.add_controller(focus)
             if side in ("left", "right"):
                 s.set_orientation(Gtk.Orientation.VERTICAL)
                 s.set_valign(Gtk.Align.CENTER)
@@ -2669,15 +3197,6 @@ class ClipEditor(Gtk.Box):
         g.attach(self.ratio_dd, 1, 0, 1, 1)
         self.fit_label = label("", css="hint", wrap=True)
         g.attach(self.fit_label, 0, 1, 2, 1)
-        self.detect_btn = Gtk.Button(label="Find black borders", tooltip_text="Crop away letterbox/pillarbox bars",
-                                     halign=Gtk.Align.START)
-        self.detect_btn.connect("clicked", lambda *_: self._detect_crop())
-        self.detect_btn.set_visible(not c.is_image)
-        box.append(self.detect_btn)
-        box.append(label("Drag an edge or corner, or anywhere beside it, to shrink or grow the crop; drag inside "
-                         "to move it. A magnifier shows the real pixels at the edge. After clicking an edge the "
-                         "arrow keys move it 1 px (Shift: 10 px); after clicking inside they move the whole crop.",
-                         css="hint", wrap=True))
 
         # trim / duration
         if c.is_image:
@@ -2689,8 +3208,15 @@ class ClipEditor(Gtk.Box):
         else:
             self._section(box, "Trim")
             g = self._grid(box)
-            self.trim_in_spin = spin(0, c.duration, 0.01, 2, cb=self._trim_from_spins, width=8)
-            self.trim_out_spin = spin(0, c.duration, 0.01, 2, cb=self._trim_from_spins, width=8)
+            frame = 1 / float(c.fps or 30)  # + and - move a frame; a typed time goes to the nearest frame
+            self.trim_in_spin = spin(0, c.duration, frame, 2, cb=self._trim_from_spins, width=8)
+            self.trim_out_spin = spin(0, c.duration, frame, 2, cb=self._trim_from_spins, width=8)
+            for s, which in ((self.trim_in_spin, "in"), (self.trim_out_spin, "out")):
+                s.set_snap_to_ticks(True)
+                focus = Gtk.EventControllerFocus()  # while one has the focus, the preview shows its frames
+                focus.connect("enter", lambda _c, w=which: self.timeline.select(w, by="spin"))
+                focus.connect("leave", lambda _c, w=which: self.timeline.unselect(w, by="spin"))
+                s.add_controller(focus)
             g.attach(label("Start (s)"), 0, 0, 1, 1)
             g.attach(self.trim_in_spin, 1, 0, 1, 1)
             g.attach(label("End (s)"), 0, 1, 1, 1)
@@ -2767,7 +3293,7 @@ class ClipEditor(Gtk.Box):
             for s, v in zip(self.crop_spins, (x, c.vw - x - w, y, c.vh - y - h)):
                 s.set_value(v)
             dw, dh = c.display_size
-            self.crop_result.set_text("Keeps\n{} × {}{}".format(w, h, "" if c.vsar == 1 else
+            self.crop_result.set_text("Crop to\n{} × {}{}".format(w, h, "" if c.vsar == 1 else
                                                                 "\nshown as {} × {}".format(dw, dh)))
             self.crop_reset.set_sensitive(crop != (0, 0, c.vw, c.vh))
             self.view.set_crop(crop)
@@ -2785,7 +3311,8 @@ class ClipEditor(Gtk.Box):
                 if not c.stab_on and self.mode == "stabilized":
                     self.mode_orig.set_active(True)
             self.timeline.update(duration=c.duration, trim_in=c.trim_in, trim_out=c.trim_out, position=self.position,
-                                 aspect=c.vw * float(c.vsar) / c.vh, count=self.STRIP_COUNT, strip=c.strip)
+                                 aspect=c.vw * float(c.vsar) / c.vh, count=self.STRIP_COUNT, strip=c.strip,
+                                 fps=float(c.fps or 30))
             self._update_time()
         finally:
             self.updating = False
@@ -2840,32 +3367,54 @@ class ClipEditor(Gtk.Box):
 
     # ----- crop
 
-    def _orient_text(self):
-        turn, mirror = self.clip.orient
-        if mirror and turn == 180:
-            return "mirrored top–bottom"
-        parts = ["turned {}°".format(turn)] if turn else []
-        if mirror:
-            parts.append("mirrored left–right")
-        return ", ".join(parts) or "as recorded"
-
     def turn(self, degrees):
         """ turn the clip as you see it; the crop turns with the picture """
-        c = self.clip
-        if c.crop:
-            c.crop = rotate_rect(c.crop, c.vw, c.vh, degrees)
-        # the clip is turned and then mirrored; turning a mirrored picture right is turning the original left
-        c.rotate = (c.rotate + (-degrees if c.hflip else degrees)) % 360
-        self._orientation_changed()
+        angle, h, v = self.clip.view_turn
+        self.set_orientation(angle + degrees, h, v)
 
     def mirror(self, horizontal):
-        """ mirror the clip as you see it; the crop is mirrored with the picture """
+        """ mirror the clip as you see it; the crop is mirrored with the picture. Mirroring a picture
+        turned one way gives one turned the other way. """
+        if self.updating:
+            return
+        angle, h, v = self.clip.view_turn
+        self.set_orientation(-angle, not h if horizontal else h, v if horizontal else not v)
+
+    def _angle_changed(self):
+        if self.updating:
+            return
+        angle, h, v = self.clip.view_turn
+        self.set_orientation(self.angle_spin.get_value(), h, v)
+
+    def set_orientation(self, angle, h, v):
+        """ turn and mirror the clip (as view_turn has it). A quarter turn or a mirror takes the crop with
+        the picture; another angle crops to the picture inside the box around it, and back to a quarter
+        turn the whole frame is kept. """
         c = self.clip
-        if c.crop:
-            c.crop = mirror_rect(c.crop, c.vw, c.vh, horizontal)
-        c.hflip = not c.hflip
-        if not horizontal:  # top-bottom is left-right plus a half turn
-            c.rotate = (c.rotate + 180) % 360
+        r, hflip = Clip.stored_turn(angle, h, v)
+        if (r, hflip, v) == (c.rotate, c.hflip, c.mirror_v):
+            return
+        crop = c.crop
+        d = r - c.rotate
+        if turn_parts(r)[1] != turn_parts(c.rotate)[1]:
+            crop = None
+        elif crop:
+            # what happens to the picture as you see it: a quarter turn by d (the other way when it
+            # stays mirrored) and a mirror, before or after, when the mirroring changes
+            d = int(round(d)) % 360
+            steps = ([("turn", d)] if not c.hflip and not hflip else [("turn", -d)] if c.hflip and hflip else
+                     [("turn", d), ("mirror", 0)] if hflip else [("mirror", 0), ("turn", d)])
+            w, hh = c.vw, c.vh
+            for what, deg in steps:
+                if what == "mirror":
+                    crop = mirror_rect(crop, w, hh, True)
+                elif deg % 360:
+                    crop = rotate_rect(crop, w, hh, deg % 360)
+                    if deg % 180:
+                        w, hh = hh, w
+        c.rotate, c.hflip, c.mirror_v = r, hflip, v
+        c.crop = crop if crop is not None or not turn_parts(r)[1] else \
+            straight_crop(square_width(c.width, c.sar), c.height, r)
         self._orientation_changed()
 
     def _orientation_changed(self):
@@ -2934,11 +3483,11 @@ class ClipEditor(Gtk.Box):
 
         def done(found, err):
             self.detect_btn.set_sensitive(True)
-            self.detect_btn.set_label("Find black borders")
+            self.detect_btn.set_label("Auto-Crop")
             if err:
                 message_dialog(self.main, "Couldn't look for borders", str(err), err.details)
             elif not found or found == (0, 0, clip.vw, clip.vh):
-                message_dialog(self.main, "No black borders found", "The picture already fills the whole frame.",
+                message_dialog(self.main, "No borders found", "The picture already fills the whole frame.",
                                kind="info")
             else:
                 self.set_crop(found)
@@ -2969,6 +3518,13 @@ class ClipEditor(Gtk.Box):
         self._changed()
         if c.stab_on:
             self._schedule_stab()
+
+    def _on_trim_handle(self, which, t):
+        """ a trim handle on the timeline was dragged or nudged to t: it stops short of the other """
+        if which == "in":
+            self._set_trim(min(t, self._out() - 0.05), self._out())
+        else:
+            self._set_trim(self.clip.trim_in, max(t, self.clip.trim_in + 0.05))
 
     def set_trim_in(self):
         # starting after the current end keeps everything from here to the end of the clip
@@ -3118,7 +3674,8 @@ class ClipEditor(Gtk.Box):
                 if key in cache:
                     continue
                 try:
-                    data = extract_rgb(caps, c.path, c.video_index, key, tw, th, Job(), orient=orient)
+                    data = extract_rgb(caps, c.path, c.video_index, key, tw, th, Job(), orient=orient,
+                                       color=c.color)
                 except UserError:
                     continue
                 idle(self._preview_ready, cache, limit, key, tw, th, data, orient)
@@ -3168,7 +3725,7 @@ class ClipEditor(Gtk.Box):
             if c.proxy_state != 'ready':
                 return None
             p = c.proxy  # made without the turn; it is turned as frames are taken from it
-            w, h = (p['height'], p['width']) if c.rotate % 180 else (p['width'], p['height'])
+            w, h = rotated_size(p['width'], p['height'], c.rotate)
             return p['path'], 0, w, h, p['start']
         w, h = frame_size(c.vw, c.vh, MAX_FRAME_SIDE)
         return c.path, c.video_index, w, h, 0.0
@@ -3192,12 +3749,13 @@ class ClipEditor(Gtk.Box):
         gen = self.gen
         caps = self.caps
         orient = self.clip.orient
+        color = None if self.mode == "stabilized" else self.clip.color  # the stabilized preview is SDR
 
         def fetch():
             if gen != self.gen:
                 return
             try:
-                data = extract_rgb(caps, path, index, t, w, h, Job(), orient=orient)
+                data = extract_rgb(caps, path, index, t, w, h, Job(), orient=orient, color=color)
                 idle(self._frame_ready, gen, src, t, w, h, data, None)
             except UserError as e:
                 idle(self._frame_ready, gen, src, t, w, h, None, e)
@@ -3231,7 +3789,7 @@ class ClipEditor(Gtk.Box):
                     return
                 try:
                     data = extract_rgb(caps, c.path, c.video_index, t, tw, th, job, accurate=False,
-                                       background=True, orient=orient)
+                                       background=True, orient=orient, color=c.color)
                 except UserError:
                     return
                 if c.orient == orient:  # not turned or mirrored again meanwhile
@@ -3349,6 +3907,27 @@ class ClipEditor(Gtk.Box):
 
     # ----- keys & closing
 
+    def _scroll_side(self, side, box, ctrl, dy):
+        """ a scroll over a number box: it scrolls the side bar instead, unless the box has the focus """
+        focus = self.main.get_focus()
+        if focus is not None and (focus is box or focus.is_ancestor(box)):
+            return False
+        adj = side.get_vadjustment()
+        if not hasattr(ctrl, "get_unit") or ctrl.get_unit() == Gdk.ScrollUnit.WHEEL:  # (GTK 4.8 tells which)
+            dy *= adj.get_page_size() ** (2 / 3)  # as far as GTK scrolls for a wheel click
+        adj.set_value(min(max(adj.get_value() + dy, adj.get_lower()), adj.get_upper() - adj.get_page_size()))
+        return True
+
+    def _blur_on_click(self, g, n, x, y):
+        focus = self.main.get_focus()
+        if focus is None or focus is self or not focus.is_ancestor(self):
+            return
+        owner = focus.get_ancestor(Gtk.SpinButton.__gtype__) or focus.get_ancestor(Gtk.Entry.__gtype__) or focus
+        picked = self.pick(x, y, Gtk.PickFlags.DEFAULT)
+        if picked is not None and (picked is owner or picked.is_ancestor(owner)):
+            return
+        self.grab_focus()
+
     def _on_key(self, ctrl, keyval, keycode, state):
         focus = self.main.get_focus()
         if isinstance(focus, (Gtk.Text, Gtk.SpinButton, Gtk.Entry)):
@@ -3383,7 +3962,7 @@ class ClipEditor(Gtk.Box):
         scale = min(ow / dw, oh / dh)
         sw, sh = int(dw * scale) // 2 * 2, int(dh * scale) // 2 * 2
         if ow - sw < 4 and oh - sh < 4:
-            text = "Fills the {} × {} output ({:.0f}% of its size here).".format(ow, oh, scale * 100)
+            text = ""
         elif oh - sh > ow - sw:
             text = ("In the {} × {} output: shown at {} × {}, with black bars top and bottom ({} px each)."
                     .format(ow, oh, sw, sh, (oh - sh) // 2))
@@ -3391,6 +3970,7 @@ class ClipEditor(Gtk.Box):
             text = ("In the {} × {} output: shown at {} × {}, with black bars left and right ({} px each)."
                     .format(ow, oh, sw, sh, (ow - sw) // 2))
         self.fit_label.set_text(text)
+        self.fit_label.set_visible(bool(text))
 
     def pause(self):
         if self.media is not None:
@@ -3794,7 +4374,41 @@ class MainWindow(Gtk.ApplicationWindow):
                                       tooltip_text="Make a video with no sound track")
         self.mute_switch.connect("notify::active", lambda *_: self._mute_all_changed())
         g.attach(self.mute_switch, 5, 2, 1, 1)
+
+        # only shown when there are HDR clips
+        self.hdr_label = label("HDR")
+        g.attach(self.hdr_label, 0, 3, 1, 1)
+        self.hdr_box = Gtk.Box(spacing=6)
+        self.hdr_switch = Gtk.Switch(active=True, valign=Gtk.Align.CENTER,
+                                     tooltip_text="On: when every clip is HDR of the same kind, the video is "
+                                     "saved as HDR (10-bit). Otherwise HDR clips are converted to SDR, so "
+                                     "all clips match.\nOff: always convert HDR to SDR.\n"
+                                     "The preview and the pictures in this window are always SDR.")
+        self.hdr_switch.connect("notify::active", lambda *_: self._update_hdr_note())
+        self.hdr_box.append(self.hdr_switch)
+        self.hdr_box.append(label("Keep HDR when all clips are HDR"))
+        self.hdr_note = label("", css="hint", hexpand=True, ellipsize=Pango.EllipsizeMode.END)
+        self.hdr_box.append(self.hdr_note)
+        g.attach(self.hdr_box, 1, 3, 6, 1)
+        self.hdr_label.set_visible(False)
+        self.hdr_box.set_visible(False)
         return g
+
+    def _hdr_plan(self, ext=None):
+        """ hdr_plan for the clips as they are now and the chosen file type """
+        if ext is None:
+            ext = os.path.splitext(self.name_entry.get_text().strip())[1].lower() or ".mkv"
+        colors = [c.color for c in self.clips if c.state == 'ok']
+        return hdr_plan(self.caps, colors, self.hdr_switch.get_active(), ext)
+
+    def _update_hdr_note(self):
+        any_hdr = any(c.hdr for c in self.clips if c.state == 'ok')
+        self.hdr_label.set_visible(any_hdr)
+        self.hdr_box.set_visible(any_hdr)
+        if any_hdr:
+            note = self._hdr_plan()[1] if self.caps.checked else ""
+            self.hdr_note.set_text(note)
+            self.hdr_note.set_tooltip_text(note)
 
     def _build_footer(self):
         box = Gtk.Box(spacing=8, margin_top=6, margin_bottom=12, margin_start=12, margin_end=12)
@@ -3913,7 +4527,7 @@ class MainWindow(Gtk.ApplicationWindow):
         orient = c.orient
         try:
             data = extract_rgb(self.caps, c.path, c.video_index, self._thumb_time(c), tw, th, job,
-                               accurate=False, background=True, orient=orient)
+                               accurate=False, background=True, orient=orient, color=c.color)
         except UserError as e:
             log("no thumbnail for", c.path, "|", e)
             idle(self._thumb_failed, c)
@@ -3952,7 +4566,7 @@ class MainWindow(Gtk.ApplicationWindow):
             def work(job):
                 try:
                     data = extract_rgb(self.caps, c.path, c.video_index, t, tw, th, job, accurate=False,
-                                       background=True, crop=crop, orient=orient)
+                                       background=True, crop=crop, orient=orient, color=c.color)
                 except UserError as e:
                     log("no thumbnail for", c.path, "|", e)
                     return
@@ -4282,7 +4896,10 @@ class MainWindow(Gtk.ApplicationWindow):
         self.updating = True
         try:
             w, h, fps = default_settings(self.clips)
-            if self.size_auto:
+            # not while a crop is being dragged: the frame shows how it fits the output as it was, and the
+            # size catches up when it is let go
+            view = getattr(self.panel, "view", None)
+            if self.size_auto and not (view is not None and view.drag is not None):
                 self.w_spin.set_value(w)
                 self.h_spin.set_value(h)
                 self._remember_aspect()
@@ -4304,6 +4921,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self.dir_label.set_text(shown or "…")
         self.dir_btn.set_tooltip_text(self.out_dir or "")
         self._fill_sizes(ok)
+        self._update_hdr_note()
         self.listbox.set_visible(bool(self.clips))
         if self.panel is not None:
             self.panel.output_changed()
@@ -4414,6 +5032,10 @@ class MainWindow(Gtk.ApplicationWindow):
             return
         s, out = got
         clips = [c for c in self.clips if c.state == 'ok']
+        if not preview:
+            s.hdr, note = self._hdr_plan(s.ext)
+            if note:
+                log(note)
         try:
             parts_dir = session_dir("parts")
             parts = [part_spec(self.caps, c, s, parts_dir, preview) for c in clips]
@@ -4539,7 +5161,8 @@ class MainWindow(Gtk.ApplicationWindow):
                     raise UserError(ram_full_message())
                 try:
                     job.run_progress(p['cmd'][:-1] + [tmp], p['duration'],
-                                     lambda f, cid=cid, d=p['duration']: progress(cid, f, d, "encoding"))
+                                     lambda f, cid=cid, d=p['duration']: progress(cid, f, d, "encoding"),
+                                     background=True)
                     os.replace(tmp, p['out'])
                 finally:
                     if os.path.exists(tmp):
@@ -4551,7 +5174,7 @@ class MainWindow(Gtk.ApplicationWindow):
             idle(self._render_status, "Joining the clips…")
             idle(self._render_progress, 1.0, None)
             write_concat_list(list_file, [p['out'] for p in parts])
-            job.run_progress(join_cmd, total, lambda f: None)
+            job.run_progress(join_cmd, total, lambda f: None, background=True)
             if not preview:
                 os.replace(partial, target)
             ok = True
@@ -4725,12 +5348,14 @@ def scene_scores(caps, src, job, on_batch, fps_mode=True):
     (0 = same picture, 1 = all new), [(time, rgb bytes)] with a small picture of each frame scoring at
     least SPLIT_THUMB_SCORE, and [time] of the keyframes (where a cut without re-encoding can be) """
     tw, th = split_thumb_size(src)
-    graph = ("[0:{}]scale={}:{}:flags=fast_bilinear,split=2[a][b];"
+    # HDR pictures are made SDR (at their small size, so it costs little)
+    sdr = sdr_filter(src['color'], rgb=True) + "," if needs_sdr(caps, src.get('color'), None) else ""
+    graph = ("[0:{}]scale={}:{}:flags=fast_bilinear,{}split=2[a][b];"
              "[a]select='gte(scene\\,0)',metadata@scores=mode=print:key=lavfi.scene_score,"
              "metadata=mode=select:key=lavfi.scene_score:value={}:function=greater,"
              "metadata@pictures=mode=print:key=lavfi.scene_score,format=rgb24[t];"
              "[b]select='eq(key\\,1)',metadata=mode=add:key=vc.key:value=1,"
-             "metadata@keys=mode=print:key=vc.key[k]").format(src['video_index'], tw, th, SPLIT_THUMB_SCORE)
+             "metadata@keys=mode=print:key=vc.key[k]").format(src['video_index'], tw, th, sdr, SPLIT_THUMB_SCORE)
     cmd = [caps.ffmpeg, "-nostdin", "-hide_banner", "-nostats", "-loglevel", "info", "-i", src['path'],
            "-filter_complex", graph, "-map", "[t]"]
     # without this, raw output is padded with copies to a constant frame rate
@@ -4826,9 +5451,14 @@ def split_command(caps, src, run, at_end, cuts, s, pattern, eps):
     at `cuts`, each piece starting on its exact frame. The source is read straight through: one seek to
     the start of the stretch (with the file's index, so it is quick even in a huge file) and no seeking
     per piece. A keyframe is forced on each cut frame and the segment muxer starts a new file there.
-    eps (a quarter frame) keeps the frame at `start` and drops the one at `end`. """
+    eps (a quarter frame) keeps the frame at `start` and drops the one at `end`. HDR is kept as s.hdr
+    says, or made SDR. """
     start, end = run
     v_args, a_args = codec_args(caps, s)
+    if not s.hdr:
+        v_args = v_args + ["-pix_fmt", "yuv420p"]
+        if needs_sdr(caps, src.get('color'), None):
+            v_args += ["-vf", sdr_filter(src['color'])]
     cmd = [caps.ffmpeg, "-nostdin", "-y", "-hide_banner", "-loglevel", "error", "-progress", "pipe:1"]
     offset = 0.0
     if start > 0:
@@ -4840,7 +5470,7 @@ def split_command(caps, src, run, at_end, cuts, s, pattern, eps):
     cmd += ["-map", "0:{}".format(src['video_index'])]
     if src['audio_index'] is not None:
         cmd += ["-map", "0:{}".format(src['audio_index'])]
-    cmd += ["-map_metadata", "0", "-map_chapters", "-1"] + v_args + ["-pix_fmt", "yuv420p"]
+    cmd += ["-map_metadata", "0", "-map_chapters", "-1"] + v_args
     if src['audio_index'] is not None:
         cmd += a_args
     # in the output, frame t of the source is at t - offset; split just before each cut frame
@@ -5531,7 +6161,8 @@ class SplitWindow(Gtk.ApplicationWindow):
             def fetch():
                 for t in missing:
                     try:
-                        data = extract_rgb(caps, src['path'], src['video_index'], t, tw, th, Job())
+                        data = extract_rgb(caps, src['path'], src['video_index'], t, tw, th, Job(),
+                                           color=src.get('color'))
                     except UserError:
                         continue
                     idle(self._big_ready, t, tw, th, data, frames)
@@ -5677,7 +6308,8 @@ class SplitWindow(Gtk.ApplicationWindow):
 
             def work(job):
                 try:
-                    data = extract_rgb(caps, src['path'], src['video_index'], t, tw, th, job, background=True)
+                    data = extract_rgb(caps, src['path'], src['video_index'], t, tw, th, job, background=True,
+                                       color=src.get('color'))
                 except UserError:
                     return
                 idle(self._thumb_ready, k, tw, th, data)
@@ -5816,6 +6448,8 @@ class SplitWindow(Gtk.ApplicationWindow):
         ext = self.exts[self.ext_drop.get_selected()]
         s = RenderSettings(round_up_even(self.src['width']), round_up_even(self.src['height']),
                            Fraction(self.fps).limit_denominator(1001), crf=int(self.crf_spin.get_value()), ext=ext)
+        # pieces of one video are all the same kind of HDR: kept as HDR when this ffmpeg can
+        s.hdr = hdr_plan(self.caps, [self.src['color']], True, ext)[0]
         self.split_job = Job(name="split")
         self.result_paths = []
         self.folder_btn.set_visible(False)

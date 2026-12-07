@@ -5,6 +5,7 @@ import os
 import shutil
 import subprocess
 import time
+from fractions import Fraction
 
 import vctest
 
@@ -69,6 +70,33 @@ ana = probe("anamorphic.mkv")
 uhd = probe("uhd.mkv"); uhd.rotate = 90; uhd.hflip = True  # turned and mirrored in the editor
 weird = probe("it's [a]:b,c;d.mp4"); weird.trim_out = 1.5
 order = [a, b, rot, pic, sh, lb, ana, uhd, weird]
+
+# Auto-Crop finds bars of any one colour, and none where the picture fills the frame
+assert vc.detect_crop(caps, lb, vc.Job()) == (0, 92, 1280, 536), vc.detect_crop(caps, lb, vc.Job())
+assert vc.detect_crop(caps, a, vc.Job()) in (None, (0, 0, 1280, 720)), vc.detect_crop(caps, a, vc.Job())
+row = bytes([200, 0, 0]) * 2 + bytes([9, 99, 199]) * 6 + bytes([200, 0, 0]) * 2  # 10 px: red bars, blue
+assert vc.find_borders(row * 6, 10, 6) == (2, 2, 0, 0), vc.find_borders(row * 6, 10, 6)
+frame = bytes([255, 255, 255]) * 10 + row * 4 + bytes([255, 255, 255]) * 10  # and white rows above and below
+assert vc.find_borders(frame, 10, 6)[2:] == (1, 1), vc.find_borders(frame, 10, 6)
+assert vc.find_borders(bytes(10 * 6 * 3), 10, 6) is None  # all black: a fade, not bars
+
+# turning by any angle: the editor's (angle, mirrors) and the stored (rotate, hflip) agree both ways, and
+# the box around the turned picture is the size ffmpeg makes it
+for angle in (0, 10, -10, 90, 92.5, 180, -135):
+    for h in (False, True):
+        for v in (False, True):
+            t = vc.Clip("/x")
+            t.rotate, t.hflip = vc.Clip.stored_turn(angle, h, v)
+            t.mirror_v = v
+            got = t.view_turn
+            assert abs((got[0] - angle + 180) % 360 - 180) < 1e-6 and got[1:] == (h, v), (angle, h, v, got)
+tilted = probe("a.mp4"); tilted.rotate = 357.5
+out = subprocess.run([caps.ffmpeg, "-hide_banner", "-i", tilted.path, "-frames:v", "1", "-vf",
+                      vc.orient_filter(tilted.orient) + ",showinfo", "-f", "null", "-"],
+                     capture_output=True, text=True).stderr
+assert " s:{}x{} ".format(tilted.vw, tilted.vh) in out, ((tilted.vw, tilted.vh), out[-600:])
+x, y, w, h = vc.straight_crop(1280, 720, 357.5)
+assert (w, h) == (1186, 666) and x + w <= tilted.vw and y + h <= tilted.vh, (x, y, w, h)
 if not caps.stab_method:
     print("this ffmpeg has no stabilization filter; the shaky clip is left as it is")
     sh.stab["enabled"] = False
@@ -126,6 +154,58 @@ assert all(x["codec_type"] == "video" for x in info["streams"]), "muting the out
 render(vc.RenderSettings(w, h, fps, ext=".mp4"), os.path.join(out_dir, "preview.mp4"), preview=True)
 if "libvpx-vp9" in caps.encoders and "libopus" in caps.encoders:
     render(vc.RenderSettings(640, 360, fps, crf=30, ext=".webm"), os.path.join(out_dir, "small.webm"))
+
+
+# HDR: kept when every clip is the same kind of HDR, otherwise all made SDR; pictures are always SDR
+def video_color(path):
+    st = json.loads(subprocess.check_output(["ffprobe", "-v", "error", "-select_streams", "v:0", "-print_format",
+                                             "json", "-show_streams", path]))["streams"][0]
+    return st["pix_fmt"], st.get("color_transfer"), st.get("color_primaries")
+
+
+pq, pq2, hlg = probe("hdr_pq.mkv"), probe("hdr_pq.mkv"), probe("hdr_hlg.mkv")
+pq2.trim_in = 0.5
+assert (pq.hdr, hlg.hdr, a.hdr, pic.hdr) == ("PQ", "HLG", None, None), (pq.hdr, hlg.hdr, a.hdr, pic.hdr)
+assert caps.can_tonemap, "this ffmpeg has no zscale: HDR can't be tested"
+enc = caps.hdr_encoder(".mkv")
+plan = lambda clips, keep=True, ext=".mkv": vc.hdr_plan(caps, [c.color for c in clips], keep, ext)
+assert plan([a, b]) == (None, ""), plan([a, b])
+for clips, keep in (([pq, a], True), ([pq, hlg], True), ([pq, pq2], False), ([pq, pic], True)):
+    out, note = plan(clips, keep)
+    assert out is None and "SDR" in note, (clips, keep, out, note)
+    print("  HDR:", note)
+if enc:
+    out, note = plan([pq, pq2])
+    assert out and out["transfer"] == "smpte2084" and out["encoder"] == enc, out
+    assert out["cll"] == (1000, 300) or pq.color["cll"] is None, out  # the light level, if ffprobe shows it
+    print("  HDR:", note)
+
+# pictures from an HDR video are made SDR (not its PQ code values shown as they are)
+raw = vc.extract_rgb(caps, pq.path, pq.video_index, 1.0, 64, 36, vc.Job())
+sdr = vc.extract_rgb(caps, pq.path, pq.video_index, 1.0, 64, 36, vc.Job(), color=pq.color)
+assert len(sdr) == len(raw) == 64 * 36 * 3 and sdr != raw
+
+order = [pq, pq2]
+expected = sum(c.effective_duration for c in order)
+s = vc.RenderSettings(640, 360, Fraction(30), ext=".mp4")
+if enc:
+    s.hdr = plan(order, ext=".mp4")[0]
+    render(s, os.path.join(out_dir, "hdr.mp4"))
+    assert video_color(os.path.join(out_dir, "hdr.mp4")) == ("yuv420p10le", "smpte2084", "bt2020"), \
+        video_color(os.path.join(out_dir, "hdr.mp4"))
+# the preview of HDR clips is SDR
+render(s, os.path.join(out_dir, "hdr-preview.mp4"), preview=True)
+assert video_color(os.path.join(out_dir, "hdr-preview.mp4")) == ("yuv420p", "bt709", "bt709"), \
+    video_color(os.path.join(out_dir, "hdr-preview.mp4"))
+# mixed HDR and SDR: all SDR (the HDR clip first, so the file's colour tags are its part's)
+order = [hlg, a, pq]
+expected = sum(c.effective_duration for c in order)
+s = vc.RenderSettings(640, 360, Fraction(30), ext=".mkv")
+s.hdr = plan(order)[0]
+assert s.hdr is None
+render(s, os.path.join(out_dir, "mixed.mkv"))
+assert video_color(os.path.join(out_dir, "mixed.mkv")) == ("yuv420p", "bt709", "bt709"), \
+    video_color(os.path.join(out_dir, "mixed.mkv"))
 
 vc.remove_session_dir()
 shutil.rmtree(WORK)

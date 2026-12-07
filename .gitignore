@@ -3,3 +3,5 @@ __pycache__/
 tests/media/
 # scratch space of the tests
 tests/.work/
+tmp/
+
