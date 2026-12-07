@@ -1481,6 +1481,7 @@ CSS = """
 .vc-banner.warning { background-color: alpha(#e5a50a, 0.25); }
 .vc-banner.info { background-color: alpha(#3584e4, 0.15); }
 .section-title { font-weight: bold; margin-top: 12px; }
+.crop-kept { border: 1px dashed alpha(currentColor, 0.45); border-radius: 4px; padding: 6px; }
 .hint { font-size: smaller; opacity: 0.7; }
 .frameview { background-color: #1e1e1e; }
 .drop-zone { border: 2px dashed alpha(currentColor, 0.25); border-radius: 12px; padding: 12px 12px 12px 18px; }
@@ -2581,9 +2582,13 @@ class ClipEditor(Gtk.Box):
                 w.set_visible(False)
         return row
 
-    def _section(self, box, title, switch=None):
-        head = Gtk.Box(spacing=8)
-        head.append(label(title, css="section-title", hexpand=True))
+    def _section(self, box, title, switch=None, beside=None):
+        """ a section heading, with a switch at the far end or a button right beside the title """
+        head = Gtk.Box(spacing=4)
+        head.append(label(title, css="section-title", hexpand=beside is None))
+        if beside is not None:
+            beside.set_valign(Gtk.Align.END)
+            head.append(beside)
         if switch is not None:
             switch.set_valign(Gtk.Align.END)
             head.append(switch)
@@ -2619,35 +2624,44 @@ class ClipEditor(Gtk.Box):
         row.append(label(self._orient_text(), css="hint", valign=Gtk.Align.CENTER, wrap=True))
         box.append(row)
 
-        # crop
-        self._section(box, "Crop")
-        g = self._grid(box)
-        # pixels cut off each side
+        # crop, with a button in the heading that undoes it
+        self.crop_reset = Gtk.Button(icon_name="edit-undo-symbolic", tooltip_text="Undo the crop: keep the whole frame")
+        self.crop_reset.add_css_class("flat")
+        self.crop_reset.connect("clicked", lambda *_: self.set_crop(None))
+        self._section(box, "Crop", beside=self.crop_reset)
+        # the pixels cut off each side, placed where that side is: top above, left on the left, and so on,
+        # around what is kept. The side ones are upright (+ above −) so the three across fit the sidebar.
+        cross = Gtk.Grid(column_spacing=6, row_spacing=6, halign=Gtk.Align.CENTER)
         self.crop_spins = []
-        for i, (name, limit) in enumerate((("Left", c.vw), ("Right", c.vw), ("Top", c.vh),
-                                           ("Bottom", c.vh))):
-            s = spin(0, limit - MIN_CROP, 1, cb=self._crop_from_spins, width=6)
-            s.set_tooltip_text("Pixels cut off the {} side".format(name.lower()))
-            g.attach(label(name), (i % 2) * 2, i // 2, 1, 1)
-            g.attach(s, (i % 2) * 2 + 1, i // 2, 1, 1)
+        places = {"left": (0, 1), "right": (2, 1), "top": (1, 0), "bottom": (1, 2)}
+        for side, limit in (("left", c.vw), ("right", c.vw), ("top", c.vh), ("bottom", c.vh)):
+            s = spin(0, limit - MIN_CROP, 1, cb=self._crop_from_spins, width=4)
+            s.set_tooltip_text("Pixels cut off the {} side".format(side))
+            if side in ("left", "right"):
+                s.set_orientation(Gtk.Orientation.VERTICAL)
+                s.set_valign(Gtk.Align.CENTER)
+            cross.attach(s, *places[side], 1, 1)
             self.crop_spins.append(s)
-        self.crop_result = label("", css="hint")
-        g.attach(self.crop_result, 0, 2, 4, 1)
-        self.fit_label = label("", css="hint", wrap=True)
-        g.attach(self.fit_label, 0, 4, 4, 1)
-        g.attach(label("Aspect"), 0, 3, 1, 1)
+        kept = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, valign=Gtk.Align.FILL)
+        kept.add_css_class("crop-kept")
+        self.crop_result = label("", css="hint", xalign=0.5, justify=Gtk.Justification.CENTER, wrap=True,
+                                 vexpand=True, valign=Gtk.Align.CENTER)
+        kept.append(self.crop_result)
+        cross.attach(kept, 1, 1, 1, 1)
+        box.append(cross)
+        g = self._grid(box)
+        g.attach(label("Aspect"), 0, 0, 1, 1)
         self.ratio_names = ["Free", "Original", "Output size", "16:9", "9:16", "4:3", "3:4", "1:1"]
         self.ratio_dd = dropdown(self.ratio_names, cb=self._ratio_changed)
-        g.attach(self.ratio_dd, 1, 3, 3, 1)
-        row = Gtk.Box(spacing=6)
-        self.detect_btn = Gtk.Button(label="Find black borders", tooltip_text="Crop away letterbox/pillarbox bars")
+        self.ratio_dd.set_hexpand(True)
+        g.attach(self.ratio_dd, 1, 0, 1, 1)
+        self.fit_label = label("", css="hint", wrap=True)
+        g.attach(self.fit_label, 0, 1, 2, 1)
+        self.detect_btn = Gtk.Button(label="Find black borders", tooltip_text="Crop away letterbox/pillarbox bars",
+                                     halign=Gtk.Align.START)
         self.detect_btn.connect("clicked", lambda *_: self._detect_crop())
         self.detect_btn.set_visible(not c.is_image)
-        reset = Gtk.Button(label="Whole frame", tooltip_text="Undo the crop")
-        reset.connect("clicked", lambda *_: self.set_crop(None))
-        row.append(self.detect_btn)
-        row.append(reset)
-        box.append(row)
+        box.append(self.detect_btn)
         box.append(label("Drag an edge or corner, or anywhere beside it, to shrink or grow the crop; drag inside "
                          "to move it. A magnifier shows the real pixels at the edge. After clicking an edge the "
                          "arrow keys move it 1 px (Shift: 10 px); after clicking inside they move the whole crop.",
@@ -2741,8 +2755,9 @@ class ClipEditor(Gtk.Box):
             for s, v in zip(self.crop_spins, (x, c.vw - x - w, y, c.vh - y - h)):
                 s.set_value(v)
             dw, dh = c.display_size
-            self.crop_result.set_text("Keeps {} × {}{}".format(w, h, "" if c.vsar == 1 else
-                                                              " (shown as {} × {})".format(dw, dh)))
+            self.crop_result.set_text("Keeps\n{} × {}{}".format(w, h, "" if c.vsar == 1 else
+                                                                "\nshown as {} × {}".format(dw, dh)))
+            self.crop_reset.set_sensitive(crop != (0, 0, c.vw, c.vh))
             self.view.set_crop(crop)
             self._update_fit()
             self.mute_switch.set_active(c.muted)

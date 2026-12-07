@@ -78,7 +78,7 @@ CI (`.github/workflows/ci.yml`) runs:
 
 ## Development container
 
-`.devcontainer/` has the same Ubuntu 24.04 setup as CI. In VS Code, choose **Reopen in
-Container**. It makes the test media when it is created. To try the window by hand, open the
-desktop on forwarded port 6080 (password `vscode`), then run `./vid-combine.py tests/media`
-in a terminal.
+`.devcontainer/` has the same Ubuntu 24.04 setup as CI, plus vim as the editor for git. In
+VS Code, choose **Reopen in Container**. Nothing runs when it starts; `tests/run.sh` makes the
+test media the first time. To try the window by hand, open the desktop on forwarded port 6080
+(password `vscode`), then run `./vid-combine.py tests/media` in a terminal.

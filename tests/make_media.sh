@@ -55,7 +55,7 @@ make anamorphic.mkv -f lavfi -i "testsrc2=size=720x480:rate=25:duration=2" -vf "
     -c:v libx264 -preset veryfast -pix_fmt yuv420p
 # 4K HEVC
 make uhd.mkv -f lavfi -i "testsrc2=size=3840x2160:rate=30:duration=2" -f lavfi -i "$(tone 330 2)" \
-    -c:v libx265 -preset ultrafast -x265-params log-level=error -pix_fmt yuv420p -c:a aac -shortest
+    -c:v libx265 -preset ultrafast -x265-params log-level=error:pools=none -pix_fmt yuv420p -c:a aac -shortest
 # 20 s clip, for trimming and scrubbing
 make long.mp4 -f lavfi -i "testsrc2=size=1280x720:rate=30:duration=20" -f lavfi -i "$(tone 440 20)" \
     -c:v libx264 -preset veryfast -pix_fmt yuv420p -c:a aac -shortest
@@ -65,12 +65,14 @@ make cuts.mp4 -f lavfi -i "testsrc2=size=640x360:rate=30:duration=3" -f lavfi -i
     -f lavfi -i "life=size=640x360:rate=30:mold=10:ratio=0.5" -f lavfi -i "$(tone 440 10)" \
     -filter_complex "[0:v]format=yuv420p[a];[1:v]trim=duration=2.5,setpts=PTS-STARTPTS,format=yuv420p[b];[2:v]format=yuv420p[c];[3:v]trim=duration=2.5,setpts=PTS-STARTPTS,format=yuv420p[d];[a][b][c][d]concat=n=4:v=1:a=0[v]" \
     -map "[v]" -map 4:a -c:v libx264 -preset veryfast -g 250 -c:a aac -shortest
+# (x265's pools=none: in a container its thread pools can't set their memory policy and say so for every
+# frame, "set_mempolicy: Operation not permitted")
 # HEVC with open GOPs (x265's default): its keyframes after the first are no clean place to cut without
 # re-encoding; and the same with closed GOPs, where they are
 make open_gop.mkv -f lavfi -i "testsrc2=size=640x360:rate=30:duration=4" \
-    -c:v libx265 -preset ultrafast -x265-params "keyint=30:min-keyint=30:open-gop=1:log-level=error" -pix_fmt yuv420p
+    -c:v libx265 -preset ultrafast -x265-params "keyint=30:min-keyint=30:open-gop=1:log-level=error:pools=none" -pix_fmt yuv420p
 make closed_gop.mkv -f lavfi -i "testsrc2=size=640x360:rate=30:duration=4" \
-    -c:v libx265 -preset ultrafast -x265-params "keyint=30:min-keyint=30:open-gop=0:log-level=error" -pix_fmt yuv420p
+    -c:v libx265 -preset ultrafast -x265-params "keyint=30:min-keyint=30:open-gop=0:log-level=error:pools=none" -pix_fmt yuv420p
 # not a video: the start of an mp4 whose index (moov) is at the end
 [ -e corrupt.mp4 ] || { echo "  corrupt.mp4"; head -c 200000 a.mp4 > corrupt.mp4; }
 echo "done"
