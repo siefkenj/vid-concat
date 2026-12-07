@@ -24,10 +24,11 @@ assert vc.fmt_time(59.996) == "1:00.00", vc.fmt_time(59.996)
 assert vc.fmt_time(3599.999) == "1:00:00.00", vc.fmt_time(3599.999)
 assert vc.fmt_time(65.4, False) == "1:05"
 
-# output names work unquoted on a command line
-assert vc.safe_stem("it's [a]:b,c;d") == "it_s_a_b_c_d", vc.safe_stem("it's [a]:b,c;d")
+# suggested output names: plain ASCII, spaces kept (collapsed to one), never a leading "-" or "."
+assert vc.safe_stem("it's [a]:b,c;d") == "it_s a_b_c_d", vc.safe_stem("it's [a]:b,c;d")
 assert vc.safe_stem("-rf .hidden") .startswith(tuple("abcdefghijklmnopqrstuvwxyz")), vc.safe_stem("-rf .hidden")
-assert vc.safe_stem("Café über") == "Cafe_uber", vc.safe_stem("Café über")
+assert vc.safe_stem("Café über") == "Cafe uber", vc.safe_stem("Café über")
+assert vc.safe_stem("  My  holiday\tvideo (2024) ") == "My holiday video 2024", vc.safe_stem("  My  holiday\tvideo (2024) ")
 
 # hidden files in folders are skipped (e.g. a .partial left by an interrupted save)
 d = os.path.join(WORK, "dirtest")
@@ -166,7 +167,8 @@ def video_color(path):
 pq, pq2, hlg = probe("hdr_pq.mkv"), probe("hdr_pq.mkv"), probe("hdr_hlg.mkv")
 pq2.trim_in = 0.5
 assert (pq.hdr, hlg.hdr, a.hdr, pic.hdr) == ("PQ", "HLG", None, None), (pq.hdr, hlg.hdr, a.hdr, pic.hdr)
-assert caps.can_tonemap, "this ffmpeg has no zscale: HDR can't be tested"
+assert caps.can_tonemap, "this ffmpeg has no lut3d: HDR can't be tested"
+assert vc.Caps().can_tonemap  # pictures wanted before ffmpeg has been asked are converted too
 enc = caps.hdr_encoder(".mkv")
 plan = lambda clips, keep=True, ext=".mkv": vc.hdr_plan(caps, [c.color for c in clips], keep, ext)
 assert plan([a, b]) == (None, ""), plan([a, b])
@@ -184,6 +186,18 @@ if enc:
 raw = vc.extract_rgb(caps, pq.path, pq.video_index, 1.0, 64, 36, vc.Job())
 sdr = vc.extract_rgb(caps, pq.path, pq.video_index, 1.0, 64, 36, vc.Job(), color=pq.color)
 assert len(sdr) == len(raw) == 64 * 36 * 3 and sdr != raw
+# the same as ffmpeg's own (optional) zscale + tonemap does it, when this ffmpeg has those
+if {"zscale", "tonemap"} <= caps.filters:
+    ref = subprocess.check_output([caps.ffmpeg, "-v", "error", "-ss", "1", "-i", pq.path, "-frames:v", "1", "-vf",
+                                   "scale=64:36:flags=area,zscale=tin=smpte2084:min=bt2020nc:pin=bt2020:rin=limited:"
+                                   "t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=mobius:desat=0:"
+                                   "peak=10,zscale=t=bt709:m=bt709:r=full,format=gbrp", "-f", "rawvideo",
+                                   "-pix_fmt", "rgb24", "-"])
+    diff = sum(abs(x - y) for x, y in zip(ref, sdr)) / len(sdr)
+    print("  HDR pictures: {:.2f} levels from zscale's on average".format(diff))
+    # the test picture's colours are brighter and more saturated than any real HDR video, where the two
+    # differ most (on real footage they are 1-2 levels apart)
+    assert diff < 10, diff
 
 order = [pq, pq2]
 expected = sum(c.effective_duration for c in order)
@@ -197,6 +211,13 @@ if enc:
 render(s, os.path.join(out_dir, "hdr-preview.mp4"), preview=True)
 assert video_color(os.path.join(out_dir, "hdr-preview.mp4")) == ("yuv420p", "bt709", "bt709"), \
     video_color(os.path.join(out_dir, "hdr-preview.mp4"))
+# keeping HDR turned off: SDR, though every clip is HDR
+s = vc.RenderSettings(640, 360, Fraction(30), ext=".mkv")
+s.hdr = plan(order, keep=False)[0]
+assert s.hdr is None
+render(s, os.path.join(out_dir, "hdr-off.mkv"))
+assert video_color(os.path.join(out_dir, "hdr-off.mkv")) == ("yuv420p", "bt709", "bt709"), \
+    video_color(os.path.join(out_dir, "hdr-off.mkv"))
 # mixed HDR and SDR: all SDR (the HDR clip first, so the file's colour tags are its part's)
 order = [hlg, a, pq]
 expected = sum(c.effective_duration for c in order)

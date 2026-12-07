@@ -1,5 +1,5 @@
 #!/bin/sh
-# Combine Videos: join video clips and still images into one video with ffmpeg.
+# Vid Combine: join video clips and still images into one video with ffmpeg.
 #
 #   vid-combine.py [FILES or FOLDERS...]   open the window (files are optional)
 #   vid-combine.py --help                  all options
@@ -11,7 +11,7 @@
 # started from Nautilus there is no terminal to print to). Python sees the same
 # block as the module docstring and skips it.
 """:"
-APP="Combine Videos"
+APP="Vid Combine"
 
 show_error() {
     printf '%s: %s\n' "$APP" "$1" >&2
@@ -43,7 +43,7 @@ done
 if [ -n "$tried" ]; then
     show_error "No working Python 3.8 or newer was found. Tried:$tried"
 else
-    show_error "Python 3 is not installed (or not on PATH), so Combine Videos can't start. Install python3 and try again."
+    show_error "Python 3 is not installed (or not on PATH), so Vid Combine can't start. Install python3 and try again."
 fi
 exit 1
 ":"""
@@ -70,9 +70,10 @@ import collections
 from collections import deque
 from fractions import Fraction
 
-APP_NAME = "Combine Videos"
+APP_NAME = "Vid Combine"
 APP_ID = "io.github.vidcombine.CombineVideos"
-VERSION = "2.0"
+VERSION = "2.5"  # a minor bump for every change
+TITLE = "{} ({})".format(APP_NAME, VERSION)  # the main window's title
 # nothing is kept here any more (everything temporary is in RAM, see session_dir, and messages go to the
 # console); earlier versions left a log and temporary files, which are removed at start-up
 OLD_CACHE_DIR = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "vid-combine")
@@ -482,6 +483,18 @@ def fmt_time(t, precise=True):
     return "{}:{:02d}:{}".format(h, m, sec) if h else "{}:{}".format(m, sec)
 
 
+def fmt_secs_short(t, words=False):
+    """ a length in few characters: 0.4s, 12s, 3m, 1h (words: 0.4 s, 12.3 s, 3:05 min) """
+    t = max(0.0, t)
+    if words:
+        return "{:.1f} s".format(t) if t < 60 else "{} min".format(fmt_time(t, False))
+    if t < 9.95:
+        return "{:.1f}s".format(t)
+    if t < 59.5:
+        return "{:.0f}s".format(t)
+    return "{:.0f}m".format(t / 60) if t < 3570 else "{:.0f}h".format(t / 3600)
+
+
 def aspect_text(w, h):
     """ "16:9", "4:3"… for the usual shapes, otherwise like "1.91:1" """
     if w <= 0 or h <= 0:
@@ -509,12 +522,46 @@ def get_optimal_size(sizes):
 
 
 def safe_stem(text, fallback="combined"):
-    """ a file name part that works unquoted in a shell: only ASCII letters, digits, '.', '_' and '-',
-    never starting with '-' (an option) or '.' (a hidden file) """
+    """ a plain file name part: only ASCII letters, digits, single spaces, '.', '_' and '-', never starting
+    with '-' (an option) or '.' (a hidden file), nor starting or ending with a space """
     text = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode("ascii")
-    text = re.sub(r"[^A-Za-z0-9._-]+", "_", text)
-    text = re.sub(r"([._-])[._-]+", r"\1", text).strip("._-")
-    return text[:80].rstrip("._-") or fallback
+    text = re.sub(r"[^A-Za-z0-9._\s-]+", "_", text)
+    text = re.sub(r"\s*_+\s+|\s+_+\s*", " ", text)    # "a [b]" -> "a b", not "a _b_"
+    text = re.sub(r"\s+", " ", text)
+    text = re.sub(r"([._-])[._-]+", r"\1", text).strip(" ._-")
+    return text[:80].rstrip(" ._-") or fallback
+
+
+def short_dir(path, limit=60):
+    """ a folder as people read it: "~" for the home folder, and the middle left out of a long path
+    ("~/…/Trips/2024") """
+    home = os.path.expanduser("~").rstrip(os.sep)
+    if home and (path == home or path.startswith(home + os.sep)):
+        path = "~" + path[len(home):]
+    if len(path) <= limit:
+        return path
+    parts = path.split(os.sep)
+    head, rest = (os.sep + parts[1], parts[2:]) if parts[0] == "" else (parts[0], parts[1:])
+    tail = [rest.pop()]
+    while rest and len(head) + len(os.sep.join([""] + rest[-1:] + tail)) + 3 <= limit:
+        tail.insert(0, rest.pop())
+    return os.sep.join([head, "…"] + tail) if rest else os.sep.join([head] + tail)
+
+
+def folder_button(on_click):
+    """ the "./" or ".../" in front of a save name: it shows where the file goes and chooses the folder """
+    btn = Gtk.Button(label="./", valign=Gtk.Align.CENTER)
+    btn.add_css_class("folder-prefix")
+    btn.connect("clicked", lambda *_: on_click())
+    return btn
+
+
+def show_folder(btn, folder, here):
+    """ "./" when the file is saved next to the videos it was made from (`here`), ".../" otherwise """
+    same = bool(folder) and here is not None and os.path.abspath(folder) == os.path.abspath(here)
+    btn.set_label("./" if same else ".../")
+    btn.set_tooltip_text("Saved in {}{}\nClick to choose another folder".format(
+        short_dir(folder) if folder else "…", " (the same folder as the videos)" if same else ""))
 
 
 def natural_key(path):
@@ -548,8 +595,9 @@ class Caps:
 
     @property
     def can_tonemap(self):
-        """ whether HDR can be turned into SDR (zscale needs ffmpeg built with zimg) """
-        return {"zscale", "tonemap"} <= self.filters
+        """ whether HDR can be turned into SDR. The filters are built into every ffmpeg unless it was
+        built without them, so this is assumed until ffmpeg has been asked (pictures can be wanted sooner). """
+        return not self.checked or {"lut3d", "setparams"} <= self.filters
 
     def hdr_encoder(self, ext):
         """ the encoder that can keep HDR (10 bits a sample) in a file of this type, or None """
@@ -621,7 +669,7 @@ class Caps:
                  "video encoder: " + (self.h264_encoder or "none"),
                  "webm encoder: " + ("libvpx-vp9" if "libvpx-vp9" in self.encoders else "none"),
                  "stabilization: " + stab.get(self.stab_method, "not available"),
-                 "HDR to SDR: " + ("zscale + tonemap" if self.can_tonemap else "not available (no zscale)"),
+                 "HDR to SDR: " + ("lut3d" if self.can_tonemap else "not available (no lut3d filter)"),
                  "keeping HDR: " + (", ".join("{} ({})".format(ENCODER_NAMES[e], e) for e in filter(
                      None, (self.hdr_encoder(".mkv"), self.hdr_encoder(".webm")))) or "not available (no 10-bit encoder)")]
         return "\n".join(lines)
@@ -680,8 +728,12 @@ ENCODER_NAMES = {"libx265": "HEVC", "libx264": "H.264", "libvpx-vp9": "VP9"}
 # the order x265's master-display wants: G(x,y)B(x,y)R(x,y)WP(x,y)L(max,min)
 MASTERING_KEYS = ("green_x", "green_y", "blue_x", "blue_y", "red_x", "red_y", "white_point_x", "white_point_y",
                   "max_luminance", "min_luminance")
-ZSCALE_PRIMARIES = {"bt2020", "bt709", "smpte432"}
-ZSCALE_MATRICES = {"bt2020nc", "bt2020c", "bt709"}
+HDR_MATRICES = {"bt2020nc", "bt2020c", "bt709"}
+# linear RGB from these primaries to BT.709's (SDR's); HDR is nearly always BT.2020
+TO_BT709 = {"bt2020": ((1.6605, -0.5876, -0.0728), (-0.1246, 1.1329, -0.0083), (-0.0182, -0.1006, 1.1187)),
+            "smpte432": ((1.2249, -0.2247, 0.0), (-0.0420, 1.0419, 0.0), (-0.0197, -0.0786, 1.0979)),
+            "bt709": ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))}
+LUT_SIZE = 33  # points a side: as close to a 65-point LUT as makes no visible difference, and quick to make
 
 
 def color_info(video):
@@ -725,7 +777,7 @@ def hdr_plan(caps, colors, keep, ext):
         mastering = {c['mastering'] for c in hdr}
         cll = [c['cll'] for c in hdr]
         out = {'hdr': first['hdr'], 'transfer': first['transfer'], 'primaries': hdr_kind(first)[1],
-               'matrix': first['matrix'] if first['matrix'] in ZSCALE_MATRICES else "bt2020nc",
+               'matrix': first['matrix'] if first['matrix'] in HDR_MATRICES else "bt2020nc",
                # the mastering display only when every clip has the same one; the brightest light level
                'mastering': mastering.pop() if len(mastering) == 1 else None,
                'cll': (max(c[0] for c in cll), max(c[1] for c in cll)) if all(cll) else None,
@@ -741,7 +793,7 @@ def hdr_plan(caps, colors, keep, ext):
     else:
         why = "HDR ({}) is made SDR: this ffmpeg has no 10-bit encoder for {} files".format(names, ext)
     if not caps.can_tonemap:
-        return None, why[0].upper() + why[1:] + "; but this ffmpeg can't convert HDR (no zscale filter), " \
+        return None, why[0].upper() + why[1:] + "; but this ffmpeg can't convert HDR (no lut3d filter), " \
             "so the HDR clips will look washed out."
     return None, why[0].upper() + why[1:] + "."
 
@@ -755,17 +807,81 @@ def hdr_peak(color):
     return 1000.0
 
 
+def pq_nits(e):
+    """ PQ (SMPTE ST 2084): code value 0-1 -> light in nits """
+    m1, m2, c1, c2, c3 = 2610 / 16384, 2523 / 4096 * 128, 3424 / 4096, 2413 / 4096 * 32, 2392 / 4096 * 32
+    p = max(e, 0.0) ** (1 / m2)
+    return 10000 * (max(p - c1, 0.0) / (c2 - c3 * p)) ** (1 / m1)
+
+
+def hlg_nits(r, g, b, peak=1000.0):
+    """ HLG: code values 0-1 -> the light in nits a display of `peak` nits shows (BT.2100's OOTF) """
+    a, b_, c = 0.17883277, 0.28466892, 0.55991073
+    r, g, b = (x * x / 3 if x <= 0.5 else (math.exp((x - c) / a) + b_) / 12 for x in (max(r, 0.0), max(g, 0.0), max(b, 0.0)))
+    ys = 0.2627 * r + 0.6780 * g + 0.0593 * b
+    gain = peak * ys ** 0.2 if ys > 0 else 0.0
+    return r * gain, g * gain, b * gain
+
+
+def mobius(x, peak, j=0.3):
+    """ the tone curve: unchanged up to j, then bends so that `peak` comes out as 1 (as ffmpeg's tonemap) """
+    if x <= j:
+        return x
+    a = -j * j * (peak - 1) / (j * j - 2 * j + peak)
+    b = (j * j - 2 * j * peak + peak) / max(peak - 1, 1e-6)
+    return (b * b + 2 * b * j + j * j) / (b - a) * (x + a) / (x + b)
+
+
+_lut_lock = threading.Lock()
+
+
+def sdr_lut(color):
+    """ a 3D LUT (.cube) taking this HDR's RGB to SDR BT.709 RGB: to light (100 nits is SDR's white), to
+    BT.709's primaries, the highlights brought down into SDR's range by a curve that leaves the mid-tones
+    as they were graded (scaling R, G and B alike, so colours keep their hue), then encoded for an SDR
+    display (gamma 2.4, BT.1886). Made once a session for each kind of HDR and peak brightness. """
+    kind = color['hdr']
+    prim = color.get('primaries') if color.get('primaries') in TO_BT709 else "bt2020"
+    peak = 1000 if kind == "HLG" else max(100, int(round(hdr_peak(color) / 50)) * 50)
+    path = os.path.join(session_dir("lut"), "{}-{}-{}-{}.cube".format(kind, prim, peak, LUT_SIZE))
+    with _lut_lock:
+        if os.path.exists(path):
+            return path
+        n, m = LUT_SIZE, TO_BT709[prim]
+        steps = [i / (n - 1) for i in range(n)]
+        nits = [pq_nits(v) for v in steps]
+        top = peak / 100
+        lines = ["LUT_3D_SIZE {}".format(n)]
+        for bi in range(n):  # red changes fastest
+            for gi in range(n):
+                for ri in range(n):
+                    if kind == "HLG":
+                        r, g, b = (x / 100 for x in hlg_nits(steps[ri], steps[gi], steps[bi], peak))
+                    else:
+                        r, g, b = nits[ri] / 100, nits[gi] / 100, nits[bi] / 100
+                    r, g, b = (m[0][0] * r + m[0][1] * g + m[0][2] * b, m[1][0] * r + m[1][1] * g + m[1][2] * b,
+                               m[2][0] * r + m[2][1] * g + m[2][2] * b)
+                    sig = max(r, g, b, 1e-6)
+                    k = mobius(sig, top) / sig
+                    lines.append("{:.6f} {:.6f} {:.6f}".format(
+                        *(min(max(x * k, 0.0), 1.0) ** (1 / 2.4) for x in (r, g, b))))
+        tmp = "{}.{}.tmp".format(path, threading.get_ident())
+        with open(tmp, "w") as f:
+            f.write("\n".join(lines) + "\n")
+        os.replace(tmp, path)
+    return path
+
+
 def sdr_filter(color, rgb=False):
-    """ ffmpeg filters that turn HDR (PQ or HLG) into SDR BT.709: to linear light (100 nits = 1), the
-    highlights brought down into SDR's range by a curve that leaves the mid-tones as they were graded
-    (mobius), then back to BT.709. Gives yuv420p, or 8-bit RGB with rgb (for pictures). """
-    prim = color.get('primaries') if color.get('primaries') in ZSCALE_PRIMARIES else "bt2020"
-    matrix = color.get('matrix') if color.get('matrix') in ZSCALE_MATRICES else "bt2020nc"
-    rng = "full" if color.get('range') == "pc" else "limited"
-    peak = max(1.0, hdr_peak(color) / 100)
-    return ("zscale=tin={}:min={}:pin={}:rin={}:t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,"
-            "tonemap=tonemap=mobius:desat=0:peak={:g},zscale=t=bt709:m=bt709:r={},format={}").format(
-        color['transfer'], matrix, prim, rng, peak, "full" if rgb else "limited", "gbrp" if rgb else "yuv420p")
+    """ ffmpeg filters that turn HDR (PQ or HLG) into SDR BT.709, with a LUT (sdr_lut) and filters every
+    ffmpeg has. Gives yuv420p tagged as BT.709, or 8-bit RGB with rgb (for pictures). """
+    matrix = "bt709" if color.get('matrix') == "bt709" else "bt2020"
+    f = "scale=in_color_matrix={}:in_range={},format=gbrp16le,lut3d=file={}:interp=tetrahedral".format(
+        matrix, "pc" if color.get('range') == "pc" else "tv", ff_quote(sdr_lut(color)))
+    if rgb:
+        return f + ",format=rgb24"
+    return f + (",scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,"
+                "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709")
 
 
 def needs_sdr(caps, color, hdr_out):
@@ -901,7 +1017,7 @@ def session_dir(sub=None):
             if root is None:
                 raise UserError("There is no RAM folder for temporary files (/dev/shm or $XDG_RUNTIME_DIR), "
                                 "so nothing can be encoded.",
-                                "Combine Videos keeps all temporary files in RAM so none are left on disk. "
+                                "Vid Combine keeps all temporary files in RAM so none are left on disk. "
                                 "Make sure /dev/shm is mounted as tmpfs.")
             _session_dir = tempfile.mkdtemp(prefix="{}{}-".format(SESSION_PREFIX, os.getpid()), dir=root)
         d = os.path.join(_session_dir, sub) if sub else _session_dir
@@ -1061,8 +1177,8 @@ class Clip:
         self.list_thumb_for = None  # the (crop, time) list_thumb was made for
         self.thumb_failed = False
         self.edit_position = None  # where the editor panel was, to return there
-        self.strip = {}  # filmstrip: index -> (time, texture)
-        self.strip_requested = False
+        self.strip = {}  # filmstrip: key (its time in ms) -> (time, texture)
+        self.strip_requested = set()  # the keys asked for
         self._listeners = []
 
     def apply_probe(self, info):
@@ -1902,6 +2018,39 @@ def spin(lo, hi, step, digits=0, value=None, cb=None, width=None):
     return s
 
 
+def typing_in(widget):
+    """ the text or number box `widget` is part of (the focus is on the text inside it), or None """
+    owner = None
+    while widget is not None and isinstance(widget, Gtk.Editable):
+        owner, widget = widget, widget.get_parent()
+    return owner
+
+
+def blur_on_click(win):
+    """ Every window does this: a click anywhere but the text or number box being typed in takes the
+    focus from it, like on a web page, so the box takes what was typed and the keys work again. The focus
+    goes where the click was: to the widget clicked, or the nearest one around it that can have it (the
+    clip editor, whose keys then work), or else to nothing. Clicks inside the box itself are left alone. """
+    def pressed(g, n, x, y):
+        owner = typing_in(win.get_focus())
+        if owner is None:
+            return
+        picked = win.pick(x, y, Gtk.PickFlags.DEFAULT)
+        if picked is not None and (picked is owner or picked.is_ancestor(owner)):
+            return
+        target = picked
+        # (not a scrolled area: it can have the focus only to scroll with keys)
+        while target is not None and target is not win and not (
+                target.get_focusable() and target.get_focus_on_click() and not isinstance(target, Gtk.ScrolledWindow)):
+            target = target.get_parent()
+        if target is None or target is win or not target.grab_focus():
+            win.set_focus(None)
+    click = Gtk.GestureClick(button=0)  # any button
+    click.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)  # before the widget clicked sees it
+    click.connect("pressed", pressed)
+    win.add_controller(click)
+
+
 def dropdown(items, selected=0, cb=None):
     d = Gtk.DropDown.new_from_strings(items)
     d.set_selected(selected)
@@ -2584,6 +2733,7 @@ class Timeline(Gtk.Widget):
     on_trim("in" or "out", t) is told where it should go. """
     HANDLE = 8  # how close (in px) to a start or end line a press must be to take hold of it
     SLOP = 6    # how far a press on a handle must move before it drags: a click only selects
+    CUT = 30    # px: the band a part cut off an end is squeezed into
 
     def __init__(self, on_seek, on_preview, on_trim):
         super().__init__()
@@ -2600,10 +2750,10 @@ class Timeline(Gtk.Widget):
         self.trim_in = 0.0
         self.trim_out = None
         self.strip = {}
-        self.count = 1
         self.aspect = 16 / 9
         self.hover_x = None
         self.drag_offset = None  # while dragging: from the pointer to the middle of the box
+        self.frozen = None  # while a handle is dragged: the _layout() from when it began
         drag = Gtk.GestureDrag()
         drag.connect("drag-begin", self._drag_begin)
         drag.connect("drag-update", self._drag_update)
@@ -2620,16 +2770,55 @@ class Timeline(Gtk.Widget):
         focus.connect("leave", lambda *_: self.unselect(self.selected, by="timeline"))
         self.add_controller(focus)
         self.set_cursor_from_name("pointer")
+        self.set_has_tooltip(True)
+        self.connect("query-tooltip", self._tooltip)
 
-    # times run along a track inset by half the box at each end, so the box is always wholly inside the
-    # timeline and can be grabbed even at the very start or end
-    def _x(self, t):
+    def _layout(self):
+        """ where times go: (a, b, ka, kb, W). The kept part a..b is spread over ka..kb, inset by half the
+        box from where it ends, so the box is always wholly inside the timeline and can be grabbed even
+        at the start or end of the kept part. A part cut off an end is squeezed into a band of CUT px
+        there (0..ka, kb..W), so trimming zooms in on what is kept. While a handle is dragged this stays
+        as it was when the drag began, so the handle keeps up with the pointer. """
+        W = self.get_width()
+        if self.frozen is not None and self.frozen[-1] == W:
+            return self.frozen
         m = self.box_half()
-        return m + t / self.duration * (self.get_width() - 2 * m) if self.duration > 0 else m
+        a, b = self.trim_in, self._trim_t("out")
+        band = min(self.CUT, W * 0.12)
+        left = band if a > 0.001 else 0.0
+        right = band if b < self.duration - 0.001 else 0.0
+        return a, b, left + m, max(left + m + 1, W - right - m), W
+
+    def _cut_bands(self):
+        """ the bands the cut-off ends are squeezed into, from the end of the timeline to the kept part:
+        [(x0, x1, seconds cut, "start" or "end")] """
+        a, b, ka, kb, W = self._layout()
+        m = self.box_half()
+        bands = []
+        if ka > m + 0.5:
+            bands.append((0.0, ka, a, "start"))
+        if W - kb > m + 0.5:
+            bands.append((kb, W, self.duration - b, "end"))
+        return bands
+
+    def _x(self, t):
+        if self.duration <= 0:
+            return self.box_half()
+        a, b, ka, kb, W = self._layout()
+        if t < a:
+            return ka * max(t, 0.0) / a if ka > self.box_half() + 0.5 else ka
+        if t > b:
+            rest = self.duration - b
+            return kb + (W - kb) * min(t - b, rest) / rest if W - kb > self.box_half() + 0.5 else kb
+        return ka + (t - a) / (b - a) * (kb - ka) if b > a else ka
 
     def _t(self, x):
-        m = self.box_half()
-        return min(max((x - m) / max(1, self.get_width() - 2 * m), 0), 1) * self.duration
+        a, b, ka, kb, W = self._layout()
+        if x < ka:
+            return a * max(x, 0.0) / ka if ka > self.box_half() + 0.5 else a
+        if x > kb:
+            return b + (self.duration - b) * min(x - kb, W - kb) / (W - kb) if W - kb > self.box_half() + 0.5 else b
+        return a + (x - ka) / max(1e-9, kb - ka) * (b - a)
 
     def box_half(self):
         return max(7, min(self.get_height() * self.aspect * 0.6, 90)) / 2
@@ -2696,6 +2885,7 @@ class Timeline(Gtk.Widget):
         which = self._handle_at(x)
         if which:
             self.select(which)
+            self.frozen = self._layout()  # no zooming in or out under the pointer until it is let go
             self.handle_drag = {"x0": self._trim_x(which), "moving": False}
             self._update_cursor()
             return
@@ -2722,11 +2912,23 @@ class Timeline(Gtk.Widget):
     def _drag_end(self, g, dx, dy):
         self.drag_offset = None
         self.handle_drag = None
+        self.frozen = None  # now zoom in on the new kept part
         self._update_cursor()
         self._update_preview()
+        self.queue_draw()
+
+    def _tooltip(self, widget, x, y, keyboard, tooltip):
+        for x0, x1, secs, end in self._cut_bands():
+            if x0 <= x <= x1 and self.handle_drag is None:
+                tooltip.set_text("{} cut off the {}, squeezed into this band. Drag the {} handle into it to "
+                                 "keep some again, or use Reset beside Trim.".format(
+                                     fmt_secs_short(secs, True), end, end))
+                return True
+        return False
 
     def _scrub(self, x):
-        t = self._t(x + self.drag_offset)
+        # the scrubber stays in the kept part (the trim handles move its ends)
+        t = min(max(self._t(x + self.drag_offset), self.trim_in), self._trim_t("out"))
         self.on_seek(t, False)
         self.on_preview(t, self._x(t))
 
@@ -2769,23 +2971,25 @@ class Timeline(Gtk.Widget):
         snap.append_color(C("#111"), R(0, 0, W, H))
         if self.duration <= 0:
             return
-        m = self.box_half()
-        x0, tw = m, max(1.0, W - 2 * m)  # the track
-        if self.strip:
+        a, b, ka, kb, _ = self._layout()
+        if self.strip:  # the filmstrip, over the part zoomed in on, from its start
             tile = max(8, H * self.aspect)
-            n = int(math.ceil(tw / tile))
-            snap.push_clip(R(x0, 0, tw, H))
-            for i in range(n):
-                t = (i + 0.5) * tile / tw * self.duration
-                idx = min(self.count - 1, max(0, int(t / self.duration * self.count)))
-                near = min(self.strip, key=lambda j: abs(j - idx))
-                snap.append_texture(self.strip[near][1], R(x0 + i * tile, 0, tile, H))
+            frames = sorted(self.strip.values(), key=lambda f: f[0])
+            times = [f[0] for f in frames]
+            snap.push_clip(R(ka, 0, kb - ka, H))
+            for i in range(int(math.ceil((kb - ka) / tile))):
+                t = self._t(min(ka + (i + 0.5) * tile, kb))
+                j = bisect.bisect_left(times, t)
+                near = min((k for k in (j - 1, j) if 0 <= k < len(frames)), key=lambda k: abs(times[k] - t))
+                snap.append_texture(frames[near][1], R(ka + i * tile, 0, tile, H))
             snap.pop()
         x_in = self._x(self.trim_in)
         x_out = self._x(self.trim_out if self.trim_out is not None else self.duration)
         shade = C("rgba(0,0,0,0.65)")
         snap.append_color(shade, R(0, 0, x_in, H))
         snap.append_color(shade, R(x_out, 0, W - x_out, H))
+        for x0, x1, secs, end in self._cut_bands():  # what was cut off, squeezed: hatched, with its length
+            self._draw_cut_band(snap, x0, x1, H, secs, end)
         snap.append_color(C("#ffd400"), R(x_in, 0, x_out - x_in, 2))
         snap.append_color(C("#ffd400"), R(x_in, H - 2, x_out - x_in, 2))
         x0, x1 = self._box()
@@ -2814,6 +3018,43 @@ class Timeline(Gtk.Widget):
             snap.append_color(colour, R(gx, gy, gw, gh))
             for i in (-1, 1):  # two ridges on the grip
                 snap.append_color(C("rgba(0,0,0,0.5)"), R(gx + gw / 2 + i * 1.5 - 0.5, gy + 5, 1, gh - 10))
+
+    def _draw_cut_band(self, snap, x0, x1, H, secs, end):
+        """ a band standing for a part cut off the start or end: diagonal stripes, a zigzag where it meets
+        the kept part (the timeline is broken there: its scale changes), and how long the cut part is """
+        w = x1 - x0
+        snap.push_clip(R(x0, 0, w, H))
+        snap.append_color(C("#1a1a1a"), R(x0, 0, w, H))
+        snap.save()
+        snap.translate(P(x0 + w / 2, H / 2))
+        snap.rotate(45)
+        reach = int(w + H)
+        for k in range(-reach, reach, 7):
+            snap.append_color(C("rgba(255,255,255,0.13)"), R(k, -reach, 2, 2 * reach))
+        snap.restore()
+        snap.pop()
+        # the part nearest the kept part is under the scrubber when it is at that end: the zigzag and the
+        # length go in the rest
+        m = self.box_half()
+        o0, o1 = (x0, x1 - m) if end == "start" else (x0 + m, x1)
+        zx = o1 - 4 if end == "start" else o0 + 1
+        step = 6
+        for i, y in enumerate(range(0, int(H), step)):
+            snap.append_color(C("#999"), R(zx + (0 if i % 2 == 0 else 3) * (1 if end == "start" else -1)
+                                           + (0 if end == "start" else 3), y, 1.5, step))
+        text = fmt_secs_short(secs)
+        layout = self.create_pango_layout(None)
+        layout.set_markup("<span size='x-small'>{}</span>".format(GLib.markup_escape_text(text)), -1)
+        tw, th = layout.get_pixel_size()
+        room = o1 - o0 - 6
+        if tw + 4 <= room:
+            tx = (o0 if end == "start" else o0 + 6) + (room - tw) / 2
+            ty = 3
+            snap.append_color(C("rgba(0,0,0,0.75)"), R(tx - 2, ty, tw + 4, th))
+            snap.save()
+            snap.translate(P(tx, ty))
+            snap.append_layout(layout, C("#ddd"))
+            snap.restore()
 
 
 class ScrubPreview(Gtk.Widget):
@@ -2954,6 +3195,8 @@ class ClipEditor(Gtk.Box):
         self.updating = False
         # carry on where you were last time this clip was shown
         self.position = clip.edit_position if clip.edit_position is not None else clip.trim_in
+        end = min(clip.trim_out if clip.trim_out is not None else clip.duration, clip.duration)
+        self.position = min(max(clip.trim_in, self.position), max(clip.trim_in, end - 0.001))  # in the kept part
         self.mode = "original"
         self.media = None
         self.media_path = None
@@ -2962,6 +3205,7 @@ class ClipEditor(Gtk.Box):
         self.gen = 0
         self.scrub_timer = None
         self.stab_timer = None
+        self.zoom_timer = None  # until the filmstrip of a changed trim is asked for
         self.frame_worker = LatestOnly("frames-{}".format(clip.id))
         self.shown_frame = None  # (source, time) of the current still
 
@@ -3029,19 +3273,15 @@ class ClipEditor(Gtk.Box):
         keys = Gtk.EventControllerKey()
         keys.connect("key-pressed", self._on_key)
         self.add_controller(keys)
-        # a click anywhere but the number box being typed in takes the focus from it (to the panel, so
-        # the keys still work), like a click on a web page
+        # a click on the panel takes the focus from a number box to the panel, so its keys work (blur_on_click)
         self.set_focusable(True)
-        blur = Gtk.GestureClick()
-        blur.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
-        blur.connect("pressed", self._blur_on_click)
-        self.add_controller(blur)
         clip.listen(self._on_clip_event)
 
         if clip.thumb is not None:
             self.view.set_texture(clip.thumb)
         self._sync_from_clip()
         self._request_strip()
+        self._request_zoomed_strip()
         self._show_frame()
         if clip.stab_on:
             self.app.request_stab(clip, priority=1)
@@ -3206,7 +3446,10 @@ class ClipEditor(Gtk.Box):
             g.attach(label("Seconds"), 0, 0, 1, 1)
             g.attach(self.image_dur, 1, 0, 1, 1)
         else:
-            self._section(box, "Trim")
+            # trim, with a button in the heading that undoes it
+            self.trim_reset = reset_button("Undo the trim: keep the whole clip")
+            self.trim_reset.connect("clicked", lambda *_: self.clear_trim())
+            self._section(box, "Trim", beside=self.trim_reset)
             g = self._grid(box)
             frame = 1 / float(c.fps or 30)  # + and - move a frame; a typed time goes to the nearest frame
             self.trim_in_spin = spin(0, c.duration, frame, 2, cb=self._trim_from_spins, width=8)
@@ -3221,9 +3464,6 @@ class ClipEditor(Gtk.Box):
             g.attach(self.trim_in_spin, 1, 0, 1, 1)
             g.attach(label("End (s)"), 0, 1, 1, 1)
             g.attach(self.trim_out_spin, 1, 1, 1, 1)
-            clear = Gtk.Button(label="Keep whole clip")
-            clear.connect("clicked", lambda *_: self.clear_trim())
-            g.attach(clear, 2, 0, 1, 2)
             self.trim_label = label("", css="hint")
             box.append(self.trim_label)
             split = Gtk.Button(label="Split at scene cuts…", halign=Gtk.Align.START,
@@ -3302,6 +3542,7 @@ class ClipEditor(Gtk.Box):
             if not c.is_image:
                 self.trim_in_spin.set_value(c.trim_in)
                 self.trim_out_spin.set_value(self._out())
+                self.trim_reset.set_sensitive(c.trim_in > 0 or c.trim_out is not None)
                 self.trim_label.set_text("Clip length {}".format(fmt_time(c.effective_duration)))
                 self.stab_switch.set_active(c.stab['enabled'])
                 for w in self.stab_controls:
@@ -3311,7 +3552,7 @@ class ClipEditor(Gtk.Box):
                 if not c.stab_on and self.mode == "stabilized":
                     self.mode_orig.set_active(True)
             self.timeline.update(duration=c.duration, trim_in=c.trim_in, trim_out=c.trim_out, position=self.position,
-                                 aspect=c.vw * float(c.vsar) / c.vh, count=self.STRIP_COUNT, strip=c.strip,
+                                 aspect=c.vw * float(c.vsar) / c.vh, strip=c.strip,
                                  fps=float(c.fps or 30))
             self._update_time()
         finally:
@@ -3419,7 +3660,7 @@ class ClipEditor(Gtk.Box):
 
     def _orientation_changed(self):
         c = self.clip
-        c.strip, c.strip_requested = {}, False  # the filmstrip is made again, turned or mirrored
+        c.strip, c.strip_requested = {}, set()  # the filmstrip is made again, turned or mirrored
         c.edit_position = self.position
         self._changed()
         GLib.idle_add(lambda: (self.main.show_panel(c), False)[1])  # sizes changed everywhere: rebuild
@@ -3515,9 +3756,15 @@ class ClipEditor(Gtk.Box):
         c.trim_in = 0.0 if a < 0.005 else a
         c.trim_out = None if b > c.duration - 0.005 else b
         self._sync_from_clip()
+        lo, hi = self._kept_bounds()
+        if not lo <= self.position <= hi:
+            self.seek(self.position)  # the playhead stays in the kept part
         self._changed()
         if c.stab_on:
             self._schedule_stab()
+        if self.zoom_timer:
+            GLib.source_remove(self.zoom_timer)
+        self.zoom_timer = GLib.timeout_add(500, self._request_zoomed_strip)
 
     def _on_trim_handle(self, which, t):
         """ a trim handle on the timeline was dragged or nudged to t: it stops short of the other """
@@ -3696,13 +3943,22 @@ class ClipEditor(Gtk.Box):
         fps = float(self.clip.fps or 30)
         self.seek(self.position + frames / fps)
 
+    def _kept_bounds(self):
+        """ where the playhead can be: in the kept part, up to just before its end """
+        c = self.clip
+        return c.trim_in, max(c.trim_in, min(self._out(), c.duration) - 0.001)
+
     def seek(self, t):
         c = self.clip
-        self.position = min(max(0.0, t), max(0.0, c.duration - 0.001))
+        lo, hi = self._kept_bounds()
+        self.position = min(max(lo, t), hi)
         self.timeline.update(position=self.position)
         self._update_time()
         if self.media is not None and self.media.get_playing():
             self.media.seek(self._media_us(self.position))
+            return
+        if self._media_starting():
+            self.pending_play = self.position  # it starts from here once it is ready
             return
         # show the nearest filmstrip picture at once, then the exact frame
         if c.strip and self.view.paintable is None and self.mode == "original":
@@ -3761,8 +4017,13 @@ class ClipEditor(Gtk.Box):
                 idle(self._frame_ready, gen, src, t, w, h, None, e)
         self.frame_worker.request(fetch)
 
+    def _media_starting(self):
+        """ play was pressed and the video is getting ready: it is in the view, waiting for its frames """
+        return self.media is not None and self.pending_play is not None
+
     def _frame_ready(self, gen, src, t, w, h, data, err):
-        if gen != self.gen or (self.media is not None and self.media.get_playing()):
+        # a still that was asked for before play was pressed must not take the playing video's place
+        if gen != self.gen or (self.media is not None and self.media.get_playing()) or self._media_starting():
             return
         if err:
             self.view.set_message("Couldn't show this frame: {}".format(err))
@@ -3772,33 +4033,61 @@ class ClipEditor(Gtk.Box):
         self.view.set_message("Outside the kept part: the stabilized preview only covers the trimmed clip"
                               if self._outside_kept_part() else "")
 
-    def _request_strip(self):
+    def _strip_times(self, t0, t1):
+        """ the filmstrip's frames over t0..t1: {key (the time in ms): time} """
+        times = (t0 + (i + 0.5) * (t1 - t0) / self.STRIP_COUNT for i in range(self.STRIP_COUNT))
+        return {int(round(t * 1000)): t for t in times}
+
+    def _request_strip(self, t0=0.0, t1=None):
+        """ ask for STRIP_COUNT small frames spread over t0..t1: the whole clip, or the kept part the
+        timeline zooms in on when the clip is trimmed. Frames already there or on their way aren't asked
+        for again; the zoomed-in frames from an earlier trim that are outside this one are let go. """
         c = self.clip
-        if c.is_image or c.strip_requested or not self.caps.ffmpeg:
+        if c.is_image or not self.caps.ffmpeg:
             return
-        c.strip_requested = True
+        whole = self._strip_times(0.0, c.duration)
+        zoomed = t1 is not None
+        wanted = self._strip_times(t0, t1) if zoomed else whole
+        if zoomed:
+            for key in [k for k in c.strip if k not in whole and k not in wanted]:
+                del c.strip[key]
+                c.strip_requested.discard(key)
         th = 96
         tw = max(2, int(th * c.vw * float(c.vsar) / c.vh))
         caps = self.caps
         orient = c.orient
-        for i in range(self.STRIP_COUNT):
-            t = (i + 0.5) * c.duration / self.STRIP_COUNT
+        for key, t in wanted.items():
+            if key in c.strip_requested:
+                continue
+            c.strip_requested.add(key)
 
-            def work(job, i=i, t=t):
-                if c.removed:
+            def work(job, key=key, t=t):
+                if c.removed or key not in c.strip_requested:
                     return
                 try:
-                    data = extract_rgb(caps, c.path, c.video_index, t, tw, th, job, accurate=False,
+                    # over the whole clip, any frame near t will do (keyframes are quicker); zoomed in, the
+                    # nearest keyframe may be outside the kept part, so take the frame itself
+                    data = extract_rgb(caps, c.path, c.video_index, t, tw, th, job, accurate=zoomed,
                                        background=True, orient=orient, color=c.color)
                 except UserError:
                     return
                 if c.orient == orient:  # not turned or mirrored again meanwhile
-                    idle(self._strip_ready, c, i, t, tw, th, data)
-            self.app.light.submit(work, priority=1, name="filmstrip")
+                    idle(self._strip_ready, c, key, t, tw, th, data)
+            self.app.light.submit(work, priority=1 if not zoomed else 2, name="filmstrip")
+
+    def _request_zoomed_strip(self):
+        """ when trimmed, frames for the kept part too, which the timeline spreads over its width """
+        self.zoom_timer = None
+        c = self.clip
+        if c.trim_in > 0 or c.trim_out is not None:
+            self._request_strip(c.trim_in, self._out())
+        return False
 
     @staticmethod
-    def _strip_ready(c, i, t, tw, th, data):
-        c.strip[i] = (t, rgb_texture(tw, th, data))
+    def _strip_ready(c, key, t, tw, th, data):
+        if key not in c.strip_requested:  # let go while it was being made
+            return
+        c.strip[key] = (t, rgb_texture(tw, th, data))
         c.emit("strip")
 
     def _media_problem(self, text):
@@ -3850,6 +4139,7 @@ class ClipEditor(Gtk.Box):
                     self.view.set_texture(self.clip.thumb)
             self.media = None
             self.media_path = None
+        self.pending_play = None
         self.play_btn.set_icon_name("media-playback-start-symbolic")
 
     def toggle_play(self):
@@ -3858,12 +4148,22 @@ class ClipEditor(Gtk.Box):
         if self.media is not None and self.media.get_playing():
             self.media.pause()
             return
+        if self._media_starting():  # pressed again before it began: don't start after all
+            self.pending_play = None
+            self.view.set_paintable(None)  # back to the still frame
+            self._show_frame(force=True)
+            return
         m = self._ensure_media()
         if m is None:
             return
         start = self.position
         if not (self.clip.trim_in <= start < self._out() - 0.05):
             start = self.clip.trim_in
+        # forget any still frame still on its way: it would replace the video when it arrived
+        self.gen += 1
+        if self.scrub_timer:
+            GLib.source_remove(self.scrub_timer)
+            self.scrub_timer = None
         self.view.set_paintable(m)
         if m.is_prepared():
             m.seek(self._media_us(start))
@@ -3917,16 +4217,6 @@ class ClipEditor(Gtk.Box):
             dy *= adj.get_page_size() ** (2 / 3)  # as far as GTK scrolls for a wheel click
         adj.set_value(min(max(adj.get_value() + dy, adj.get_lower()), adj.get_upper() - adj.get_page_size()))
         return True
-
-    def _blur_on_click(self, g, n, x, y):
-        focus = self.main.get_focus()
-        if focus is None or focus is self or not focus.is_ancestor(self):
-            return
-        owner = focus.get_ancestor(Gtk.SpinButton.__gtype__) or focus.get_ancestor(Gtk.Entry.__gtype__) or focus
-        picked = self.pick(x, y, Gtk.PickFlags.DEFAULT)
-        if picked is not None and (picked is owner or picked.is_ancestor(owner)):
-            return
-        self.grab_focus()
 
     def _on_key(self, ctrl, keyval, keycode, state):
         focus = self.main.get_focus()
@@ -3983,7 +4273,7 @@ class ClipEditor(Gtk.Box):
         self.middle_worker.stop()
         self.preview_worker.stop()
         self._drop_media()
-        for t in (self.scrub_timer, self.stab_timer):
+        for t in (self.scrub_timer, self.stab_timer, self.zoom_timer):
             if t:
                 GLib.source_remove(t)
         if self.stab_timer:
@@ -4154,8 +4444,9 @@ class ClipRow(Gtk.ListBoxRow):
 
 class MainWindow(Gtk.ApplicationWindow):
     def __init__(self, app):
-        super().__init__(application=app, title=APP_NAME)
+        super().__init__(application=app, title=TITLE)
         fit_to_screen(self, 1440, 900)
+        blur_on_click(self)
         self.app = app
         self.caps = app.caps
         self.clips = []
@@ -4320,7 +4611,7 @@ class MainWindow(Gtk.ApplicationWindow):
                 GLib.idle_add(lambda size=self.full_size: (self.set_default_size(*size), False)[1])
             if getattr(self, "was_maximized", False):
                 self.maximize()
-            self.set_title(APP_NAME)
+            self.set_title(TITLE)
         for w in self.header_widgets:
             w.set_visible(not on)
 
@@ -4329,13 +4620,11 @@ class MainWindow(Gtk.ApplicationWindow):
         g.attach(label("Save as"), 0, 0, 1, 1)
         self.name_entry = Gtk.Entry(hexpand=True, placeholder_text="combined.mkv")
         self.name_entry.connect("changed", lambda *_: self._user_edit("name"))
-        g.attach(self.name_entry, 1, 0, 3, 1)
-        g.attach(label("in", xalign=1.0), 4, 0, 1, 1)
-        self.dir_btn = Gtk.Button(tooltip_text="Choose the folder to save in")
-        self.dir_label = label("…", ellipsize=Pango.EllipsizeMode.START, max_width_chars=28)
-        self.dir_btn.set_child(self.dir_label)
-        self.dir_btn.connect("clicked", lambda *_: self.choose_folder())
-        g.attach(self.dir_btn, 5, 0, 2, 1)
+        self.dir_btn = folder_button(self.choose_folder)
+        where = Gtk.Box(hexpand=True, css_classes=["linked"])
+        where.append(self.dir_btn)
+        where.append(self.name_entry)
+        g.attach(where, 1, 0, 6, 1)
 
         g.attach(label("Size"), 0, 1, 1, 1)
         size = Gtk.Box(spacing=4)
@@ -4916,10 +5205,8 @@ class MainWindow(Gtk.ApplicationWindow):
                 self.out_dir = d
         finally:
             self.updating = False
-        home = os.path.expanduser("~")
-        shown = "~" + self.out_dir[len(home):] if self.out_dir and self.out_dir.startswith(home) else self.out_dir
-        self.dir_label.set_text(shown or "…")
-        self.dir_btn.set_tooltip_text(self.out_dir or "")
+        dirs = {os.path.dirname(os.path.abspath(c.path)) for c in self.clips}
+        show_folder(self.dir_btn, self.out_dir, dirs.pop() if len(dirs) == 1 else None)
         self._fill_sizes(ok)
         self._update_hdr_note()
         self.listbox.set_visible(bool(self.clips))
@@ -5306,6 +5593,7 @@ class PreviewWindow(Gtk.Window):
     def __init__(self, main, path):
         super().__init__(title="Preview — " + APP_NAME, default_width=800, default_height=520)
         self.set_transient_for(main)
+        blur_on_click(self)
         self.path = path
         video = Gtk.Video.new_for_filename(path)
         video.set_autoplay(True)
@@ -5738,6 +6026,7 @@ class SplitWindow(Gtk.ApplicationWindow):
 
     def __init__(self, app, path, parent=None):
         super().__init__(application=app, title="Split Video")
+        blur_on_click(self)
         self.app, self.caps, self.path = app, app.caps, path
         self.src = None        # the probe facts, with 'path'
         self.data = SplitData(self.BINS)
@@ -5865,17 +6154,15 @@ class SplitWindow(Gtk.ApplicationWindow):
                                                                     "video") + "-part")
         self.name_entry.set_tooltip_text("Each piece is saved as this name followed by its number")
         self.name_entry.connect("changed", lambda *_: self._update_names())
-        g.attach(self.name_entry, 1, 0, 1, 1)
+        self.dir_btn = folder_button(self._choose_folder)
+        where = Gtk.Box(hexpand=True, css_classes=["linked"])
+        where.append(self.dir_btn)
+        where.append(self.name_entry)
+        g.attach(where, 1, 0, 1, 1)
         ext = os.path.splitext(path)[1].lower()
         self.exts = list(OUTPUT_EXTS)
         self.ext_drop = dropdown(self.exts, self.exts.index(ext) if ext in self.exts else 0, self._update_names)
         g.attach(self.ext_drop, 2, 0, 1, 1)
-        g.attach(label("in", xalign=1.0), 3, 0, 1, 1)
-        self.dir_btn = Gtk.Button(tooltip_text="Choose the folder to save in")
-        self.dir_label = label("", ellipsize=Pango.EllipsizeMode.START, max_width_chars=28)
-        self.dir_btn.set_child(self.dir_label)
-        self.dir_btn.connect("clicked", lambda *_: self._choose_folder())
-        g.attach(self.dir_btn, 4, 0, 1, 1)
         g.attach(label("Cutting"), 0, 1, 1, 1)
         mode = Gtk.Box(spacing=8)
         self.mode_drop = dropdown(["Exact: at the cut frame (re-encodes)",
@@ -6340,10 +6627,7 @@ class SplitWindow(Gtk.ApplicationWindow):
     # ----- settings
 
     def _update_dir(self):
-        home = os.path.expanduser("~")
-        d = self.out_dir
-        self.dir_label.set_text("~" + d[len(home):] if d.startswith(home) else d)
-        self.dir_btn.set_tooltip_text(d)
+        show_folder(self.dir_btn, self.out_dir, os.path.dirname(os.path.abspath(self.path)))
 
     def _choose_folder(self):
         def chosen(path):

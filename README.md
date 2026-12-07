@@ -1,4 +1,4 @@
-# Combine Videos
+# Vid Combine
 
 Join video clips and pictures into one video, or split a video at its cuts, with a GTK 4 window
 over ffmpeg. It runs from a terminal or from the Files (Nautilus) **Scripts** menu.
@@ -44,7 +44,7 @@ To use it from Files, link it into the scripts folder. A link whose name contain
 the split window instead:
 
 ```sh
-ln -s "$PWD/vid-combine.py" ~/.local/share/nautilus/scripts/"Combine videos"
+ln -s "$PWD/vid-combine.py" ~/.local/share/nautilus/scripts/"Vid Combine"
 ln -s "$PWD/vid-combine.py" ~/.local/share/nautilus/scripts/"Split video"
 ```
 

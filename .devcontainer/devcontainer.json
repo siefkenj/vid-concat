@@ -1,5 +1,5 @@
 {
-    "name": "Combine Videos (GTK 4 + ffmpeg)",
+    "name": "Vid Combine (GTK 4 + ffmpeg)",
     // The same Ubuntu as the CI runner (.github/workflows/ci.yml), so the dev container and CI test
     // against the same GTK, libadwaita, PyGObject and ffmpeg.
     "image": "mcr.microsoft.com/devcontainers/base:ubuntu-24.04",

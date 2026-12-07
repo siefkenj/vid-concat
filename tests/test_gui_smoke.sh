@@ -18,7 +18,7 @@ ram_root() {
     done
 }
 
-smoke() {  # smoke NAME WINDOW-TITLE ARGS...
+smoke() {  # smoke NAME WINDOW-TITLE-REGEX ARGS...
     name=$1 title=$2; shift 2
     log="$work/$name.log"
     "$script" "$@" > "$log" 2>&1 &
@@ -52,9 +52,9 @@ smoke() {  # smoke NAME WINDOW-TITLE ARGS...
     fi
 }
 
-smoke "combine window" "Combine Videos" "$media/a.mp4" "$media/rot.mp4" "$media/pic.jpg" "$media/shaky.mp4" \
+smoke "combine window" "Vid Combine \\([0-9.]+\\)" "$media/a.mp4" "$media/rot.mp4" "$media/pic.jpg" "$media/shaky.mp4" \
     "$media/corrupt.mp4" "$media/it's [a]:b,c;d.mp4"
-smoke "folder" "Combine Videos" "$media"
+smoke "folder" "Vid Combine \\([0-9.]+\\)" "$media"
 smoke "split window" "Split Video" --split "$media/cuts.mp4"
 
 rm -rf "$work"

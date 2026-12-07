@@ -24,11 +24,11 @@ expect() {  # expect NAME EXIT-CODE TEXT-IN-OUTPUT COMMAND...
 }
 
 expect "--help" 0 "Usage:" "$script" --help
-expect "--version" 0 "Combine Videos" "$script" --version
+expect "--version" 0 "Vid Combine" "$script" --version
 expect "--check" 0 "" "$script" --check
 expect "unknown option" 2 "Unknown option" "$script" --bogus
 # through /bin/sh explicitly, as Nautilus would run it
-expect "run by sh" 0 "Combine Videos" sh "$script" --version
+expect "run by sh" 0 "Vid Combine" sh "$script" --version
 
 # no Python at all: the shell part says so
 mkdir -p "$work/nopy"
