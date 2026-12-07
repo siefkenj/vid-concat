@@ -1516,6 +1516,18 @@ def draw_checker(snap, rect, tile=10):
     snap.pop()
 
 
+def load_css(provider, css):
+    """ GTK 4.12 has load_from_string; before that load_from_data, which takes bytes in older bindings
+    (Ubuntu 22.04's GTK 4.6) and a string with its length in newer ones """
+    if hasattr(provider, "load_from_string"):
+        provider.load_from_string(css)
+        return
+    try:
+        provider.load_from_data(css.encode())
+    except TypeError:
+        provider.load_from_data(css, -1)
+
+
 def idle(fn, *args):
     """ run fn(*args) on the GTK main thread """
     def cb():
@@ -3677,8 +3689,9 @@ class MainWindow(Gtk.ApplicationWindow):
         menu.append("Add files…", "win.add-files")
         menu.append("Add a folder…", "win.add-folder")
         if Adw is not None and hasattr(Adw, "SplitButton"):
-            add = Adw.SplitButton(icon_name="list-add-symbolic", menu_model=menu, tooltip_text="Add files",
-                                  dropdown_tooltip="More ways to add clips")
+            add = Adw.SplitButton(icon_name="list-add-symbolic", menu_model=menu, tooltip_text="Add files")
+            if hasattr(add.props, "dropdown_tooltip"):  # libadwaita 1.2
+                add.props.dropdown_tooltip = "More ways to add clips"
             add.connect("clicked", lambda *_: self.choose_files())
         else:
             add = Gtk.Box()
@@ -6012,10 +6025,7 @@ class App(BaseApp):
         global _gui_error_handler
         _gui_error_handler = ErrorCollector(self)
         provider = Gtk.CssProvider()
-        try:
-            provider.load_from_string(CSS)
-        except AttributeError:
-            provider.load_from_data(CSS.encode(), -1)
+        load_css(provider, CSS)
         Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), provider,
                                                   Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
         # quit cleanly (stopping ffmpeg, removing temporary files) when asked to by a signal too
