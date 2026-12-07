@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    # Ubuntu 22.04 has older GTK (4.6), libadwaita (1.1) and ffmpeg (4.4): a check that the script still
+    # works there, but not one that blocks a merge.
+    continue-on-error: ${{ matrix.experimental }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            experimental: false
+          - os: ubuntu-22.04
+            experimental: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install GTK 4, libadwaita, PyGObject, ffmpeg and a virtual display
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            ffmpeg python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1 \
+            libgtk-4-media-gstreamer gstreamer1.0-plugins-good gstreamer1.0-libav \
+            xvfb xauth xdotool procps
+          echo "GTK $(dpkg-query -W -f '${Version}' libgtk-4-1), libadwaita $(dpkg-query -W -f '${Version}' libadwaita-1-0)"
+          ffmpeg -version | head -1
+
+      - name: Cache the test media
+        uses: actions/cache@v4
+        with:
+          path: tests/media
+          key: media-${{ matrix.os }}-${{ hashFiles('tests/make_media.sh') }}
+
+      - name: Run the tests
+        env:
+          # the runners have no GPU: draw in software from the start rather than relying on GTK's fallback
+          GSK_RENDERER: cairo
+        run: tests/run.sh
+
+  python:
+    # The script supports Python 3.8 and newer. These containers have no GTK, so this checks that the
+    # file compiles and that the launcher and the window-less options work on the oldest and newest.
+    name: Python ${{ matrix.python }}
+    runs-on: ubuntu-latest
+    container: python:${{ matrix.python }}-slim
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.8", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile
+        run: python -W error -m py_compile combine.videos.new.py
+      - name: Launcher and options
+        env:
+          VIDCOMBINE_NO_DIALOGS: "1"
+        run: |
+          sh combine.videos.new.py --version
+          sh combine.videos.new.py --help > /dev/null
+          # unknown options are refused
+          if sh combine.videos.new.py --bogus; then exit 1; fi
+          # no PyGObject here: a clear message and exit code 1, not a traceback
+          sh combine.videos.new.py 2>&1 | tee out.txt
+          grep -q PyGObject out.txt

@@ -1,0 +1,41 @@
+{
+    "name": "Combine Videos (GTK 4 + ffmpeg)",
+    // The same Ubuntu as the CI runner (.github/workflows/ci.yml), so the dev container and CI test
+    // against the same GTK, libadwaita, PyGObject and ffmpeg.
+    "image": "mcr.microsoft.com/devcontainers/base:ubuntu-24.04",
+    "features": {
+        // What the script needs to run, and what the tests need:
+        //   ffmpeg (with vid.stab, x264, x265, vpx, opus)        encoding, probing, stabilization
+        //   python3-gi, gir1.2-gtk-4.0, gir1.2-adw-1             the window (PyGObject, GTK 4, libadwaita)
+        //   libgtk-4-media-gstreamer, gstreamer1.0-*             video playback in the editor
+        //   zenity, libnotify-bin                                error dialogs before GTK loads; notifications
+        //   xvfb, xdotool, imagemagick                           headless window tests and screenshots
+        "ghcr.io/devcontainers-extra/features/apt-packages:1": {
+            "packages": "ffmpeg,python3-gi,python3-gi-cairo,gir1.2-gtk-4.0,gir1.2-adw-1,libgtk-4-media-gstreamer,gstreamer1.0-plugins-good,gstreamer1.0-libav,zenity,libnotify-bin,xvfb,xdotool,imagemagick"
+        },
+        // A desktop you can open in the browser (forwarded port 6080, password "vscode"), to try the
+        // window by hand. The tests don't use it; they start their own virtual display.
+        "ghcr.io/devcontainers/features/desktop-lite:1": {}
+    },
+    "forwardPorts": [6080],
+    "portsAttributes": {
+        "6080": { "label": "Desktop (noVNC)", "onAutoForward": "silent" }
+    },
+    "postCreateCommand": "bash .devcontainer/postCreateCommand.sh",
+    "hostRequirements": {
+        "cpus": 2,
+        "memory": "4gb"
+    },
+    "customizations": {
+        "vscode": {
+            "extensions": [
+                "ms-python.python",
+                "streetsidesoftware.code-spell-checker"
+            ],
+            "settings": {
+                // The script is a Python file with a .py name, but it starts as a shell script.
+                "files.associations": { "combine.videos.new.py": "python" }
+            }
+        }
+    }
+}
