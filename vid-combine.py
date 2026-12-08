@@ -74,7 +74,7 @@ from fractions import Fraction
 
 APP_NAME = "Vid Combine"
 APP_ID = "io.github.vidcombine.CombineVideos"
-VERSION = "2.42"  # a minor bump for every change
+VERSION = "2.49"  # a minor bump for every change
 TITLE = "{} ({})".format(APP_NAME, VERSION)  # the main window's title
 # the output sizes offered after the clips' own (in the Auto menu): a few landscape, a few portrait
 COMMON_SIZES = [(3840, 2160, "4K"), (1920, 1080, "1080p"), (1280, 720, "720p"),
@@ -141,6 +141,13 @@ INSTALL_HINTS = {
         ("debian", "the standard ffmpeg package includes vid.stab: sudo apt install ffmpeg"),
         ("fedora", "install ffmpeg from RPM Fusion (built with vid.stab)"),
         ("arch", "the standard ffmpeg package includes vid.stab"),
+    ],
+    "opencv": [
+        ("gentoo", 'emerge --ask media-libs/opencv   (with USE="python contrib")'),
+        ("debian", "sudo apt install python3-opencv"),
+        ("fedora", "sudo dnf install python3-opencv"),
+        ("arch", "sudo pacman -S python-opencv"),
+        ("other", "pip install --user opencv-contrib-python"),
     ],
     "media": [
         ("gentoo", 'enable the "gstreamer" USE flag for gui-libs/gtk and\n'
@@ -246,8 +253,9 @@ def spawn(cmd, background=False, **kw):
         raise Cancelled()
     if background and NICE:
         cmd = [NICE, "-n", "10"] + list(cmd)
+    kw.setdefault("stdin", subprocess.DEVNULL)
     try:
-        p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, **kw)
+        p = subprocess.Popen(cmd, **kw)
     except FileNotFoundError:
         name = os.path.basename(cmd[0])
         raise UserError("{} was not found.".format(name), install_hint("ffmpeg"))
@@ -721,6 +729,9 @@ class Caps:
         self.filters = set()
         self.pix_fmts = {}  # encoder -> the pixel formats it takes (only for the encoders that can keep HDR)
         self.problems = []  # (kind, message, details)
+        self.tracker = None  # the OpenCV tracker following an object uses, e.g. "CSRT (OpenCV 4.6.0)", or None
+        self.tracker_problem = "not checked yet"  # why there is none
+        self.tracker_checked = False  # (asked after the rest, check_tracker: only following an object needs it)
 
     @property
     def can_tonemap(self):
@@ -742,6 +753,40 @@ class Caps:
         if "deshake" in self.filters:
             return "deshake"
         return None
+
+    @property
+    def can_follow(self):
+        """ can a clip follow an object: track it (OpenCV) and move the frames to match (vid.stab)? """
+        return self.tracker is not None and self.stab_method == "vidstab"
+
+    def follow_problem(self):
+        """ why a clip can't follow an object (None when it can), with how to fix it """
+        if self.tracker is None:
+            return ("Following an object needs OpenCV for Python ({}).\n{}"
+                    .format(self.tracker_problem, install_hint("opencv")))
+        if self.stab_method != "vidstab":
+            return "Following an object needs ffmpeg with vid.stab.\n" + install_hint("vidstab")
+        return None
+
+    def check_tracker(self, job):
+        """ ask a tracking process (track_worker_cmd) which tracker OpenCV has: it is loaded only there. This
+        is apart from check, after it: loading OpenCV can be slow, and nothing else waits for it. """
+        tracker, problem = None, None
+        try:
+            if os.environ.get("VIDCOMBINE_NO_OPENCV"):
+                problem = "turned off by VIDCOMBINE_NO_OPENCV"
+            else:
+                out, _ = job.run(track_worker_cmd("--tracker-info"), timeout=60)
+                text = out.decode("utf-8", "replace").strip()
+                if text.startswith("ok "):
+                    tracker = text[3:]
+                else:
+                    problem = text[3:] if text.startswith("no ") else text or "it didn't say"
+        except Cancelled:
+            raise
+        except Exception as e:  # (UserError, or anything else: it is only needed to follow an object)
+            problem = str(e)
+        self.tracker, self.tracker_problem, self.tracker_checked = tracker, problem, True
 
     @property
     def h264_encoder(self):
@@ -798,6 +843,7 @@ class Caps:
                  "video encoder: " + (self.h264_encoder or "none"),
                  "webm encoder: " + ("libvpx-vp9" if "libvpx-vp9" in self.encoders else "none"),
                  "stabilization: " + stab.get(self.stab_method, "not available"),
+                 "following an object: " + (self.tracker or "not available ({})".format(self.tracker_problem)),
                  "HDR to SDR: " + ("lut3d" if self.can_tonemap else "not available (no lut3d filter)"),
                  "keeping HDR: " + (", ".join("{} ({})".format(ENCODER_NAMES[e], e) for e in filter(
                      None, (self.hdr_encoder(".mkv"), self.hdr_encoder(".webm")))) or "not available (no 10-bit encoder)")]
@@ -1258,17 +1304,28 @@ DEFAULT_STAB = {
     'zoom_mode': 'none',  # none; auto: zoom just enough to hide edges; adaptive
     'zoom': 0,            # extra zoom in percent
     'edges': 'black',     # black; keep: fill with the previous frame
+    # what the frames are moved for: 'steady' the camera (vid.stab's analysis of its motion), or 'follow'
+    # an object, keeping it in the middle of the crop (follow_path; the object is tracked with OpenCV)
+    'mode': 'steady',
+    'track': (),             # the object, marked by hand: ((time of the frame, x, y, w, h), …) in fractions
+                             # of the frame as recorded (before turning), by time (see track_spec)
+    'follow_smoothing': 15,  # frames before and after used to smooth the followed path (at 30 fps)
+    'follow_hold': 0,        # % of the crop: the picture holds still while the object stays this near its middle
+    'follow_zoom': 'adaptive',  # adaptive: zoom in as much as hiding the edges needs; inside: zoom only as
+                                # `zoom` says, and stop following at the frame's edges; none: show the edges
 }
 MAX_SMOOTHING = 10000  # the most the Smoothing box takes: more than any frame rate's default (960 fps: 5440)
+MAX_HOLD = 45  # the most the "Hold still within" box takes (%)
 
 
-def default_smoothing(fps):
-    """ a new clip's smoothing: DEFAULT_STAB's at 30 fps, and as many seconds at another frame rate. It counts
+def default_smoothing(fps, at30=None):
+    """ a new clip's smoothing: DEFAULT_STAB's (or at30) at 30 fps, and as many seconds at another frame rate. It counts
     frames, so the picture's size doesn't come into it. 170 smooths as much as OpenShot's window of 100: its
     window averages ±N frames evenly, where vid.stab's gaussian over ±N has most of its weight within ±N/3, so
     the two let through camera swings of the same speed (half power at about 15 s at 30 fps) at vid.stab ≈ 1.7
     × OpenShot. """
-    return max(1, min(MAX_SMOOTHING, int(round(DEFAULT_STAB['smoothing'] * float(fps or 30) / 30))))
+    at30 = DEFAULT_STAB['smoothing'] if at30 is None else at30
+    return max(1, min(MAX_SMOOTHING, int(round(at30 * float(fps or 30) / 30))))
 
 
 class ClipEvent(enum.Enum):
@@ -1377,6 +1434,8 @@ class Clip:
         self.state = 'ok'
         if self.stab['smoothing'] == DEFAULT_STAB['smoothing'] and not self.is_image:
             self.stab['smoothing'] = default_smoothing(self.fps)  # (not one chosen already)
+        if self.stab['follow_smoothing'] == DEFAULT_STAB['follow_smoothing'] and not self.is_image:
+            self.stab['follow_smoothing'] = default_smoothing(self.fps, DEFAULT_STAB['follow_smoothing'])
 
     def duplicate(self):
         """ another clip of the same file: the same file info (it is shared) and a copy of the edits.
@@ -1504,6 +1563,11 @@ class Clip:
     @property
     def stab_on(self):
         return self.stab['enabled'] and not self.is_image
+
+    @property
+    def following(self):
+        """ are its frames moved to follow an object (rather than to steady the camera)? """
+        return self.stab_on and self.stab['mode'] == 'follow'
 
     @property
     def hdr(self):
@@ -1651,7 +1715,7 @@ def stab_analysis_spec(clip):
     key = hashlib.sha1("v2|{}|{}|{}|{}|{}|{}".format(
         file_identity(clip.path), clip.video_index, st['shakiness'], st['accuracy'], secs(start),
         "end" if length is None else secs(length)).encode()).hexdigest()
-    return {'path': clip.path, 'video_index': clip.video_index, 'shakiness': st['shakiness'],
+    return {'kind': 'motion', 'path': clip.path, 'video_index': clip.video_index, 'shakiness': st['shakiness'],
             'accuracy': st['accuracy'], 'start': start, 'length': length, 'duration': clip.effective_duration,
             'key': key, 'trf': os.path.join(session_dir("stab"), key + ".trf")}
 
@@ -1840,23 +1904,37 @@ def stab_moves_spec(clip, analysis, first=0):
     """ the file of each frame's move that stabilizing the clip with vid.stab takes (stab_filter); the
     moves follow from the analysis and the smoothing and zoom, and are made by write_stab_moves. With
     `first`, the clip is a piece of the analysed one starting at its frame `first`: it gets those frames'
-    moves, from the camera path of the whole. """
+    moves, from the camera path of the whole. A clip that follows an object (analysis: its track_spec) is
+    moved by follow_path, which also goes by the crop and turn. """
     st = clip.stab
+    if analysis.get('kind') == 'track':
+        keep = {k: st[k] for k in FOLLOW_SETTINGS}
+        geo = follow_geometry(clip)
+        key = hashlib.sha1("f1|{}|{}|{}|{}".format(analysis['key'], sorted(keep.items()), sorted(geo.items()),
+                                                   first).encode()).hexdigest()
+        return {'kind': 'track', 'trf': analysis['trf'], 'stab': keep, 'geo': geo, 'first': first,
+                'file': os.path.join(session_dir("stab"), key + ".moves")}
     keep = {k: st[k] for k in ('smoothing', 'zoom_mode', 'zoom')}
     key = hashlib.sha1("m2|{}|{}|{}|{}|{}|{}|{}".format(analysis['key'], keep['smoothing'], keep['zoom_mode'],
                                                         keep['zoom'], clip.width, clip.height, first)
                        .encode()).hexdigest()
-    return {'trf': analysis['trf'], 'stab': keep, 'width': clip.width, 'height': clip.height, 'first': first,
-            'file': os.path.join(session_dir("stab"), key + ".moves")}
+    return {'kind': 'motion', 'trf': analysis['trf'], 'stab': keep, 'width': clip.width, 'height': clip.height,
+            'first': first, 'file': os.path.join(session_dir("stab"), key + ".moves")}
 
 
 def write_stab_moves(caps, spec, job):
-    """ write the moves (after the analysis): stab_path's, in vid.stab's plain transforms format
-    (frame, x, y, angle, zoom, extra), which vidstabtransform reads when the file isn't an analysis """
+    """ write the moves (after the analysis): stab_path's (or follow_path's), in vid.stab's plain transforms
+    format (frame, x, y, angle, zoom, extra), which vidstabtransform reads when the file isn't an analysis """
     if os.path.exists(spec['file']):
         return spec['file']
-    w, h = spec['width'], spec['height']
-    moves = stab_path(stab_motions(caps, spec['trf'], w, h, job), spec['stab'], w, h)[spec.get('first', 0):]
+    if spec.get('kind') == 'track':
+        moves = follow_path(read_track(spec['trf']), spec['stab'], spec['geo'])[spec.get('first', 0):]
+        # (the track may end a frame or two before the video does, by how the frames' times are rounded:
+        # the last move goes on)
+        moves = moves + moves[-1:] * TRACK_PAD
+    else:
+        w, h = spec['width'], spec['height']
+        moves = stab_path(stab_motions(caps, spec['trf'], w, h, job), spec['stab'], w, h)[spec.get('first', 0):]
     moves = moves or [(0.0, 0.0, 0.0, 0.0)]
     tmp = "{}.{}.tmp".format(spec['file'], os.getpid())
     try:
@@ -1869,6 +1947,516 @@ def write_stab_moves(caps, spec, job):
         if os.path.exists(tmp):
             os.remove(tmp)
     return spec['file']
+
+
+# ---------------------------------------------------------------- following an object
+
+SCRIPT_PATH = os.path.abspath(__file__)
+TRACK_SIDE = 480    # the longer side (in square pixels) of the frames the tracker looks at
+TRACK_CHUNK = 90    # frames decoded at a time to track backwards (they are held in memory)
+TRACK_PAD = 120     # moves added after a track's last frame (see write_stab_moves)
+TRACKERS = ("CSRT", "KCF", "MIL")  # OpenCV's trackers, the best first
+FOLLOW_SETTINGS = ('follow_smoothing', 'follow_hold', 'follow_zoom', 'zoom')  # what follow_path goes by
+FOLLOW_ZOOM_SPEED = 0.25  # %: the most the adaptive zoom changes from one frame to the next
+
+
+def track_worker_cmd(option):
+    """ this script, run as a process of its own to track an object (track_worker). OpenCV is loaded only
+    there: it brings GUI libraries of its own (Qt, or GTK 3), which mustn't meet GTK 4 in the window's
+    process; and the window stays responsive while it tracks. """
+    return [sys.executable or "python3", SCRIPT_PATH, option]
+
+
+def frame_to_view(x, y, rotate, hflip):
+    """ a point of the frame as recorded (square pixels, from its middle) -> where it is once the frame is
+    turned by `rotate` degrees clockwise and then mirrored (the same units, from the middle) """
+    r = math.radians(rotate)
+    vx, vy = x * math.cos(r) - y * math.sin(r), x * math.sin(r) + y * math.cos(r)
+    return (-vx if hflip else vx), vy
+
+
+def view_to_frame(vx, vy, rotate, hflip):
+    """ the other way from frame_to_view """
+    if hflip:
+        vx = -vx
+    r = math.radians(rotate)
+    return vx * math.cos(r) + vy * math.sin(r), -vx * math.sin(r) + vy * math.cos(r)
+
+
+def follow_geometry(clip):
+    """ what follow_path needs to know of the clip's picture: its frame, how it is turned, and the crop """
+    crop = clip.effective_crop
+    return {'width': clip.width, 'height': clip.height, 'sar': float(clip.sar), 'rotate': clip.rotate,
+            'hflip': clip.hflip, 'view': (clip.vw, clip.vh), 'crop': tuple(crop) if crop else None}
+
+
+def _shown_scale(geo):
+    """ (W, H, sw, sh, vw, vh): the frame as recorded in square pixels; the picture as shown (turned), in the
+    same units and in its own pixels (those the crop is measured in) """
+    W, H = geo['width'] * geo['sar'], geo['height']
+    sw, sh = rotated_size(W, H, geo['rotate'])
+    vw, vh = geo['view']
+    return W, H, sw, sh, vw, vh
+
+
+def shown_to_frame(px, py, geo):
+    """ a point of the picture as shown (its pixels, from its top left) -> square pixels of the frame as
+    recorded, from its middle """
+    W, H, sw, sh, vw, vh = _shown_scale(geo)
+    return view_to_frame((px / vw - 0.5) * sw, (py / vh - 0.5) * sh, geo['rotate'], geo['hflip'])
+
+
+def frame_to_shown(x, y, geo):
+    """ the other way from shown_to_frame """
+    W, H, sw, sh, vw, vh = _shown_scale(geo)
+    vx, vy = frame_to_view(x, y, geo['rotate'], geo['hflip'])
+    return (vx / sw + 0.5) * vw, (vy / sh + 0.5) * vh
+
+
+def box_to_shown(box, geo):
+    """ a box in the frame as recorded ((x, y, w, h), fractions of it) -> the box around it in the picture as
+    shown, (x0, y0, x1, y1) in its pixels """
+    W, H = geo['width'] * geo['sar'], geo['height']
+    x, y, w, h = box
+    pts = [frame_to_shown((x + i * w - 0.5) * W, (y + j * h - 0.5) * H, geo) for i in (0, 1) for j in (0, 1)]
+    return (min(p[0] for p in pts), min(p[1] for p in pts), max(p[0] for p in pts), max(p[1] for p in pts))
+
+
+def shown_to_box(x0, y0, x1, y1, geo):
+    """ a box drawn on the picture as shown (its pixels) -> the box around it in the frame as recorded,
+    (x, y, w, h) in fractions of it, within it """
+    W, H = geo['width'] * geo['sar'], geo['height']
+    pts = [shown_to_frame(px, py, geo) for px in (x0, x1) for py in (y0, y1)]
+    xs = [min(max(p[0] / W + 0.5, 0.0), 1.0) for p in pts]
+    ys = [min(max(p[1] / H + 0.5, 0.0), 1.0) for p in pts]
+    l, t = min(xs), min(ys)
+    return (round(l, 5), round(t, 5), round(max(xs) - l, 5), round(max(ys) - t, 5))
+
+
+def follow_window(geo):
+    """ (the corners of what is kept of the picture, its middle), in square pixels of the frame as recorded
+    from its middle. What is kept is the crop; without one, the whole frame. """
+    W, H = geo['width'] * geo['sar'], geo['height']
+    if not geo['crop']:
+        return [(-W / 2, -H / 2), (W / 2, -H / 2), (-W / 2, H / 2), (W / 2, H / 2)], (0.0, 0.0)
+    x, y, w, h = geo['crop']
+    return ([shown_to_frame(px, py, geo) for px in (x, x + w) for py in (y, y + h)],
+            shown_to_frame(x + w / 2, y + h / 2, geo))
+
+
+def fill_gaps(values):
+    """ a list with None where nothing is known, filled in: on a straight line between the values either
+    side, and before the first (after the last) with it. None if nothing is known at all. """
+    known = [i for i, v in enumerate(values) if v is not None]
+    if not known:
+        return None
+    out = list(values)
+    for i in range(known[0]):
+        out[i] = values[known[0]]
+    for i in range(known[-1] + 1, len(values)):
+        out[i] = values[known[-1]]
+    for a, b in zip(known, known[1:]):
+        for i in range(a + 1, b):
+            out[i] = values[a] + (values[b] - values[a]) * (i - a) / (b - a)
+    return out
+
+
+def follow_path(boxes, st, geo, zoom_speed=FOLLOW_ZOOM_SPEED):
+    """ how vidstabtransform moves each frame to follow the object, [(x, y, angle, zoom)] as stab_path gives
+    them, from its track: each frame's box (x, y, w, h: fractions of the frame as recorded), or None where it
+    was lost (it is taken to have moved in a straight line meanwhile).
+
+    The middle of the object is put in the middle of what is kept (the crop, follow_window). Its path is
+    smoothed first: held still while the object stays within follow_hold % of the middle, then a gaussian
+    over follow_smoothing frames each side, as smooth_path smooths the camera. vid.stab takes the picture at p
+    (from the frame's middle) from z·p - t, where z = 1 - zoom / 100: so the object's middle c goes to the
+    crop's middle m with t = z·m - c, and the crop then shows the frame from c + z·(corner - m). (vid.stab's
+    middle is the middle pixel's: half a pixel right of and below the frame's, when its size is even.) follow_zoom
+    says what keeps that inside the frame: 'adaptive' zooms in (smaller z) as far as it needs, changing by at
+    most zoom_speed % a frame; 'inside' keeps the zoom and stops following at the frame's edges; 'none' does
+    neither (the edges show). `zoom` (%) zooms in further in each. """
+    n = len(boxes)
+    if not n:
+        return []
+    sar = geo['sar']
+    W, H = geo['width'] * sar, geo['height']
+    cx = fill_gaps([None if b is None else (b[0] + b[2] / 2 - 0.5) * W for b in boxes])
+    cy = fill_gaps([None if b is None else (b[1] + b[3] / 2 - 0.5) * H for b in boxes])
+    if cx is None:
+        return [(0.0, 0.0, 0.0, 0.0)] * n
+    corners, (mx, my) = follow_window(geo)
+    lo_x, hi_x = min(k[0] for k in corners) - mx, max(k[0] for k in corners) - mx
+    lo_y, hi_y = min(k[1] for k in corners) - my, max(k[1] for k in corners) - my
+    z0 = 1.0 - min(90.0, float(st['zoom'])) / 100.0
+    hold = min(MAX_HOLD, max(0.0, float(st['follow_hold']))) / 100.0
+    if hold > 0:  # the camera only moves once the object is that far from its middle
+        dx, dy = hold * z0 * (hi_x - lo_x) / 2, hold * z0 * (hi_y - lo_y) / 2
+        px, py = cx[0], cy[0]
+        for i in range(n):
+            px = min(max(px, cx[i] - dx), cx[i] + dx)
+            py = min(max(py, cy[i] - dy), cy[i] + dy)
+            cx[i], cy[i] = px, py
+    cx, cy = smooth_path([cx, cy], max(0, int(st['follow_smoothing'])))
+    zs = [z0] * n
+    mode = st['follow_zoom']
+    if mode == 'adaptive':
+        def fit(px, py):  # the largest z that keeps the crop inside the frame
+            z = z0
+            for lo, hi, p, half in ((lo_x, hi_x, px, W / 2), (lo_y, hi_y, py, H / 2)):
+                if hi > 1e-9:
+                    z = min(z, (half - p) / hi)
+                if lo < -1e-9:
+                    z = min(z, (-half - p) / lo)
+            return max(0.1, z)
+        zooms = [100.0 * (1.0 - fit(cx[i], cy[i])) for i in range(n)]
+        for i in range(n - 1):
+            zooms[i + 1] = max(zooms[i + 1], zooms[i] - zoom_speed)
+        for i in range(n - 1, 0, -1):
+            zooms[i - 1] = max(zooms[i - 1], zooms[i] - zoom_speed)
+        zs = [1.0 - z / 100.0 for z in zooms]
+    elif mode == 'inside':
+        for i in range(n):
+            for col, lo, hi, half in ((cx, lo_x, hi_x, W / 2), (cy, lo_y, hi_y, H / 2)):
+                a, b = -half - z0 * lo, half - z0 * hi
+                col[i] = (a + b) / 2 if a > b else min(max(col[i], a), b)
+    # (vid.stab's middle is e from the frame's: t = z·(m - e) - (c - e), in its own pixels)
+    ex, ey = geo['width'] // 2 + 0.5 - geo['width'] / 2, geo['height'] // 2 + 0.5 - geo['height'] / 2
+    moves = []
+    for i in range(n):
+        z = zs[i]
+        moves.append(((z * mx - cx[i]) / sar + ex * (1 - z), z * my - cy[i] + ey * (1 - z), 0.0,
+                      min(90.0, 100.0 * (1.0 - z))))
+    return moves
+
+
+def track_size(width, height, sar):
+    """ the size the tracker sees the frames at: square pixels, TRACK_SIDE at most """
+    w, h = width * float(sar), height
+    s = min(1.0, TRACK_SIDE / max(w, h))
+    return max(16, int(round(w * s / 2)) * 2), max(16, int(round(h * s / 2)) * 2)
+
+
+def track_marks(clip):
+    """ the clip's marks of the object, (time, x, y, w, h), in its kept part, by time """
+    start, length = clip_range(clip)
+    end = None if length is None else start + length
+    return sorted(k for k in clip.stab['track'] if k[0] >= start - 1e-6 and (end is None or k[0] < end - 1e-6))
+
+
+def track_spec(caps, clip):
+    """ everything tracking the object a clip follows depends on (on the main thread), for run_track. It is
+    tracked in pieces, each cached on its own, so marking it again only tracks it again from there to the next
+    mark: forwards from each mark to the next one (or the end of the kept part), and backwards from the first
+    one to the start. The frames are counted from the kept part's start, as stab_analysis_spec counts them. """
+    if caps.tracker is None:
+        raise UserError(caps.follow_problem() if caps.tracker_checked
+                        else "Not known yet whether objects can be tracked.")
+    start, length = clip_range(clip)
+    end = None if length is None else start + length
+    marks = track_marks(clip)
+    if not marks:
+        raise UserError("Mark the object to follow: drag a box around it on the picture.")
+    tw, th = track_size(clip.width, clip.height, clip.sar)
+    base = "track1|{}|{}|{}|{}x{}|{}".format(file_identity(clip.path), clip.video_index, caps.tracker, tw, th,
+                                            clip.color.get('hdr'))
+    folder = session_dir("track")
+    segments = []
+
+    def segment(kind, mark, until, note):
+        key = hashlib.sha1("{}|{}|{:.6f}:{}|{}".format(base, kind, mark[0], ",".join("{:.5f}".format(v)
+                                                                                    for v in mark[1:]), note)
+                           .encode()).hexdigest()
+        segments.append({'kind': kind, 't': mark[0], 'box': list(mark[1:]), 'until': until, 'key': key,
+                         'out': os.path.join(folder, key + ".json")})
+    if marks[0][0] > start + 1e-6:
+        segment('back', marks[0], None, "from {}".format(secs(start)))
+    for i, mark in enumerate(marks):
+        until = marks[i + 1][0] if i + 1 < len(marks) else None
+        segment('fwd', mark, until, "to {}".format(secs(until) if until is not None else
+                                                  "end {}".format(secs(end) if end is not None else "")))
+    key = hashlib.sha1("{}|{}|{}".format(base, secs(start), "|".join(s['key'] for s in segments))
+                       .encode()).hexdigest()
+    return {'kind': 'track', 'key': key, 'trf': os.path.join(folder, key + ".track"), 'path': clip.path,
+            'video_index': clip.video_index, 'start': start, 'end': end, 'duration': clip.effective_duration,
+            'fps': float(clip.fps or 30), 'table': frame_table(caps, clip.path, clip.video_index),
+            'size': (tw, th), 'vf': frame_filter(caps, tw, th, color=clip.color), 'segments': segments}
+
+
+def analysis_spec(caps, clip):
+    """ what moving a clip's frames is worked out from: vid.stab's analysis of the camera's motion
+    (stab_analysis_spec), or the track of the object it follows (track_spec) """
+    return track_spec(caps, clip) if clip.stab['mode'] == 'follow' else stab_analysis_spec(clip)
+
+
+def run_analysis(caps, spec, job, on_progress):
+    """ make what analysis_spec says, unless it has been made already: its file, spec['trf'] """
+    if spec.get('kind') == 'track':
+        return run_track(caps, spec, job, on_progress)
+    return run_stab_analysis(caps, spec, job, on_progress)
+
+
+def write_json(path, data):
+    tmp = "{}.{}.tmp".format(path, os.getpid())
+    try:
+        with open(tmp, "w") as f:
+            json.dump(data, f, separators=(",", ":"))
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+
+def read_track(path):
+    """ a track run_track made: each frame's box (x, y, w, h), or None where the object was lost """
+    with open(path) as f:
+        return [tuple(b) if b else None for b in json.load(f)['boxes']]
+
+
+def run_track(caps, spec, job, on_progress):
+    """ track the object (spec: track_spec's) and write its track to spec['trf'] (read_track): each frame of
+    the kept part's box. The pieces of it that haven't been tracked yet are tracked by a process of its own
+    (track_worker), which writes each to its file; they are then put together. """
+    with _analysis_locks_lock:
+        lock = _analysis_locks.setdefault(spec['key'], threading.Lock())
+    with lock:
+        if os.path.exists(spec['trf']):
+            on_progress(1.0)
+            return spec['trf']
+        table, fps = spec['table'], spec['fps']
+        if table is None:
+            try:
+                table = read_frame_table(caps, spec['path'], spec['video_index'], job)
+            except UserError as e:  # then the frames are counted by the frame rate
+                log("couldn't read the frame times of {}: {}".format(os.path.basename(spec['path']), e))
+        exact = table is not None and len(table) > 0
+
+        def seek(k):  # where to seek to for frame k
+            return table.seek_time(k) if exact and k < len(table) else max(0.0, (k - 0.5) / fps)
+        first = frame_at(spec['start'], fps, table)
+        last_t = spec['end'] if spec['end'] is not None else spec['start'] + spec['duration']
+        jobs, total = [], 0
+        for s in spec['segments']:
+            if os.path.exists(s['out']):
+                continue
+            k = frame_at(s['t'], fps, table)
+            if s['kind'] == 'back':
+                chunks, e = [], k + 1  # the first one ends with the marked frame
+                while e > first:
+                    a = max(first, e - TRACK_CHUNK)
+                    chunks.append({'seek': seek(a), 'count': e - a})
+                    e = a
+                if len(chunks) and k > first:
+                    jobs.append({'box': s['box'], 'out': s['out'], 'mark': k, 'back': chunks})
+                    total += k + 1 - first
+                    continue
+            else:
+                count = None if s['until'] is None else frame_at(s['until'], fps, table) - k
+                if count is None or count > 0:
+                    jobs.append({'box': s['box'], 'out': s['out'], 'mark': k,
+                                 'fwd': {'seek': seek(k), 'count': count,
+                                         'end': spec['end'] if count is None else None}})
+                    total += count if count is not None else max(1, int((last_t - s['t']) * fps))
+                    continue
+            write_json(s['out'], {'first': k, 'boxes': []})  # (nothing to track)
+        if jobs:
+            _run_track_worker(caps, {'ffmpeg': caps.ffmpeg, 'path': spec['path'], 'video_index': spec['video_index'],
+                                     'vf': spec['vf'], 'size': spec['size'], 'jobs': jobs}, job, total, on_progress)
+        boxes = []
+        for s in spec['segments']:  # (the one before the first mark first, then the rest in order)
+            with open(s['out']) as f:
+                data = json.load(f)
+            for i, b in enumerate(data['boxes']):
+                at = data['first'] + i - first
+                if at >= 0:
+                    boxes.extend([None] * (at + 1 - len(boxes)))
+                    boxes[at] = b
+        write_json(spec['trf'], {'boxes': boxes})
+        on_progress(1.0)
+        return spec['trf']
+
+
+def _run_track_worker(caps, payload, job, total, on_progress):
+    """ run track_worker, telling it what to track (on its stdin) and passing on how far it is (from its
+    "p <frames tracked>" lines). Why it failed is on an "e <why>" line: OpenCV may write to stderr too. """
+    cmd = track_worker_cmd("--track-worker")
+    p = job.popen(cmd, background=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                  stderr=subprocess.PIPE, universal_newlines=True, errors="replace", bufsize=1)
+    err_lines = deque(maxlen=200)
+    reader = threading.Thread(target=lambda: err_lines.extend(l.rstrip("\n") for l in p.stderr),
+                              daemon=True, name="track-stderr")
+    reader.start()
+    try:
+        try:
+            p.stdin.write(json.dumps(payload))
+            p.stdin.close()
+        except (BrokenPipeError, OSError):
+            pass  # (it ended at once: its stderr says why)
+        why = None
+        for line in p.stdout:
+            if line.startswith("p "):
+                try:
+                    on_progress(min(0.99, int(line[2:]) / max(1, total)))
+                except ValueError:
+                    pass
+            elif line.startswith("e "):
+                why = line[2:].strip() or None
+        p.wait()
+    finally:
+        _kill(p)
+        p.wait()
+        job._release(p)
+    reader.join(5)
+    job.check()
+    if p.returncode != 0:
+        err = "\n".join(err_lines)
+        raise UserError(why or "The object couldn't be tracked.", err[-6000:] + "\n\n$ " + shlex.join(cmd))
+
+
+def opencv_tracker():
+    """ in the tracking process: (the cv2 module, a function making the best tracker it has, its name), or
+    UserError saying why there is none """
+    try:
+        import cv2
+    except Exception as e:  # (not installed, or it can't load its libraries)
+        raise UserError("no OpenCV for Python: {}".format(e))
+    for name in TRACKERS:
+        for where in (cv2, getattr(cv2, "legacy", None)):
+            make = getattr(where, "Tracker{}_create".format(name), None) if where is not None else None
+            if make is None:
+                continue
+            try:
+                make()
+            except Exception:
+                continue
+            return cv2, make, name
+    raise UserError("OpenCV {} has no object tracker ({})".format(cv2.__version__, ", ".join(TRACKERS)))
+
+
+def tracker_info():
+    """ --tracker-info: "ok <tracker> (OpenCV <version>)", or "no <why>" """
+    try:
+        cv2, make, name = opencv_tracker()
+    except UserError as e:
+        return "no " + str(e)
+    return "ok {} (OpenCV {})".format(name, cv2.__version__)
+
+
+def _track_frames(np, spec, seek, count=None, end=None):
+    """ in the tracking process: the frames from the first at or after `seek` on (`count` of them, or up to
+    the time `end`, or to the end), at the tracker's size, each as an array of BGR pixels """
+    tw, th = spec['size']
+    size = tw * th * 3
+    cmd = [spec['ffmpeg'], "-nostdin", "-hide_banner", "-loglevel", "error"]
+    if seek > 0:
+        cmd += ["-ss", secs(seek)]
+    if end is not None:
+        cmd += ["-t", secs(max(0.001, end - max(seek, 0.0)))]  # (as seek_args, which saving uses, ends it)
+    cmd += ["-i", spec['path'], "-map", "0:{}".format(spec['video_index']), "-vf", spec['vf']]
+    if count is not None:
+        cmd += ["-frames:v", str(count)]
+    # every frame decoded, once: not made a constant frame rate (an ffmpeg before 5.1 has no -fps_mode)
+    for sync in (["-fps_mode", "passthrough"], ["-vsync", "0"]):
+        p = subprocess.Popen(cmd + sync + ["-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1"],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        err = []
+        reader = threading.Thread(target=lambda: err.append(p.stderr.read()), daemon=True)
+        reader.start()
+        n = 0
+        try:
+            while True:
+                data = p.stdout.read(size)
+                if len(data) < size:
+                    break
+                n += 1
+                yield np.frombuffer(data, np.uint8).reshape(th, tw, 3)
+        finally:
+            if p.poll() is None:
+                p.kill()
+            p.wait()
+            reader.join(5)
+        text = (err[0] if err else b"").decode("utf-8", "replace")
+        if n == 0 and p.returncode and "fps_mode" in text:
+            continue
+        if n == 0 and p.returncode:
+            raise UserError(ffmpeg_summary(text) or "ffmpeg couldn't read the video.", text)
+        return
+
+
+def _track_job(np, make, spec, job, progress):
+    """ in the tracking process: one piece of a track (see run_track), as {first: the frame its first box is
+    of, boxes: each frame's box, or None where the tracker lost the object} """
+    tw, th = spec['size']
+
+    def pixels(box):
+        x, y, w, h = box
+        w, h = min(max(4.0, w * tw), tw), min(max(4.0, h * th), th)
+        x, y = min(max(0.0, x * tw), tw - w), min(max(0.0, y * th), th - h)
+        return (int(round(x)), int(round(y)), max(4, int(round(w))), max(4, int(round(h))))
+
+    def fraction(b):
+        x, y, w, h = (float(v) for v in b)
+        if w < 2 or h < 2 or x + w <= 0 or y + h <= 0 or x >= tw or y >= th:
+            return None
+        return [round(x / tw, 5), round(y / th, 5), round(w / tw, 5), round(h / th, 5)]
+    tracker, boxes = None, []
+
+    def track(frame):
+        nonlocal tracker
+        if tracker is None:  # the marked frame
+            tracker = make()
+            tracker.init(frame, pixels(job['box']))
+            boxes.append([round(v, 5) for v in job['box']])
+        else:
+            ok, b = tracker.update(frame)
+            boxes.append(fraction(b) if ok else None)
+        progress()
+    if 'fwd' in job:
+        f = job['fwd']
+        for frame in _track_frames(np, spec, f['seek'], f['count'], f['end']):
+            track(frame)
+        return {'first': job['mark'], 'boxes': boxes}
+    for chunk in job['back']:  # the latest first, each gone through from its end
+        frames = list(_track_frames(np, spec, chunk['seek'], chunk['count']))
+        for frame in reversed(frames):
+            track(frame)
+        if not frames:
+            break
+    boxes.reverse()
+    return {'first': job['mark'] - len(boxes) + 1, 'boxes': boxes}
+
+
+def track_worker():
+    """ --track-worker: the tracking process (run_track). Reads what to track as JSON on stdin, writes each
+    piece's track to its file, and prints "p <frames tracked so far>" as it goes; failing, "e <why>", with
+    the details on stderr """
+
+    def failed(why, details):
+        try:
+            print("e", " ".join(str(why).split()), flush=True)
+        except (BrokenPipeError, OSError):
+            pass
+        sys.stderr.write("{}\n{}\n".format(why, details or ""))
+    try:
+        spec = json.load(sys.stdin)
+        cv2, make, name = opencv_tracker()
+        import numpy as np
+        done = [0]
+
+        def progress():
+            done[0] += 1
+            if done[0] % 5 == 0:
+                print("p", done[0], flush=True)
+        for job in spec['jobs']:
+            write_json(job['out'], _track_job(np, make, spec, job, progress))
+        print("p", done[0], flush=True)
+        return 0
+    except UserError as e:
+        failed(e, e.details)
+    except (BrokenPipeError, KeyboardInterrupt):
+        pass
+    except Exception as e:
+        failed("The object couldn't be tracked: {}".format(e), traceback.format_exc())
+    return 1
 
 
 def proxy_size(clip, max_h=360):
@@ -2285,7 +2873,9 @@ def part_spec(caps, c, s, parts_dir, preview=False, whole=None):
     sdr = sdr_filter(c.color) if needs_sdr(caps, c.color, hdr_out) else None
     fps = "{}/{}".format(s.fps.numerator, s.fps.denominator)
     method = caps.stab_method if c.stab_on else None
-    analysis = stab_analysis_spec(whole or c) if method == "vidstab" else None
+    if c.following and method != "vidstab":
+        raise UserError("{} can't follow an object. {}".format(c.name, caps.follow_problem()))
+    analysis = analysis_spec(caps, whole or c) if method == "vidstab" else None
     first = 0
     if analysis and whole is not None:  # the piece's first frame, counted in the whole's kept part
         table, fps = frame_table(caps, c.path, c.video_index), float(c.fps or 30)
@@ -2440,12 +3030,13 @@ def collect_inputs(args):
 HELP = """Usage: {prog} [OPTIONS] [FILES or FOLDERS...]
 
 Join video clips and still images into one video, with per-clip crop,
-trim, stabilization and mute. Opens a window; files can also be added there.
+trim, stabilization (or following an object) and mute. Opens a window; files
+can also be added there.
 
   --split        open the first video in the Split tab, to split it at its cuts
                  (also when this script's name contains "split", e.g. a link
                  named "Split video")
-  --check        print what the installed ffmpeg supports and exit
+  --check        print what the installed ffmpeg (and OpenCV) supports and exit
   --version      print the version and exit
   -h, --help     show this help
 
@@ -2469,9 +3060,15 @@ def early_cli(argv):
             sys.exit(0)
         elif a == "--split":
             SPLIT_MODE = True
+        elif a == "--track-worker":  # (internal: the process that tracks an object, run_track)
+            sys.exit(track_worker())
+        elif a == "--tracker-info":  # (internal: which tracker it would use, Caps.check_tracker)
+            print(tracker_info())
+            sys.exit(0)
         elif a == "--check":
             caps = Caps()
             caps.check(Job())
+            caps.check_tracker(Job())
             print(caps.describe())
             for kind, msg, details in caps.problems:
                 print("{}: {}\n{}".format(kind.upper(), msg, details or ""))
@@ -2527,6 +3124,7 @@ load_gtk()
 CSS = """
 @define-color vc_accent #3584e4;
 .clip-row { padding: 6px 4px; }
+.join-buttons > button { min-height: 0; min-width: 0; padding: 0 3px; }
 .clip-row.drop-above { box-shadow: inset 0 3px 0 0 @vc_accent; }
 .clip-row.drop-below { box-shadow: inset 0 -3px 0 0 @vc_accent; }
 .thumb {
@@ -3022,7 +3620,12 @@ def message_dialog(parent, title, text, details=None, kind="error", buttons=None
         sw.set_child(tv)
         box.append(sw)
         copy = Gtk.Button(label="Copy details", halign=Gtk.Align.START)
-        copy.connect("clicked", lambda *_: win.get_clipboard().set_text(title + "\n" + text + "\n\n" + details))
+
+        def copy_details(b):
+            # (PyGObject has no Gdk.Clipboard.set_text)
+            win.get_clipboard().set_content(Gdk.ContentProvider.new_for_value(title + "\n" + text + "\n\n" + details))
+            b.set_label("Copied")
+        copy.connect("clicked", copy_details)
         box.append(copy)
         exp.set_child(box)
         outer.append(exp)
@@ -3108,6 +3711,13 @@ class FrameView(Gtk.Widget):
         # shows where moving it leaves the frame empty
         self.stab_at = None
         self.compare = False  # side by side: the picture as recorded at the left, stabilized at the right
+        self.compare_caption = "Stabilized"  # what the one at the right is called
+        # following an object: () -> None, or the box around it in the frame shown, (x0, y0, x1, y1, kind) in
+        # source pixels, kind "mark" (marked by hand), "tracked", or "lost" (where it was last seen)
+        self.track_at = None
+        self.marking = False  # a drag draws a box around the object to follow (on_mark(x0, y0, x1, y1))
+        self.on_mark = None
+        self.mark_drag = None  # while drawing it: {"x0", "y0": where the press was (widget), "box": source px}
         self.on_drag_end = None
         self._paintable_ids = []
         self.message = "Loading…"
@@ -3255,7 +3865,10 @@ class FrameView(Gtk.Widget):
     def _motion(self, ctrl, x, y):
         self.pointer = (x, y)
         L = self._layout()
-        if L and self.crop and self.editable and self.drag is None:
+        if self.marking:
+            self.set_cursor_from_name("crosshair")
+            self.hover = None
+        elif L and self.crop and self.editable and self.drag is None:
             h = self._hit(x, y, L)
             self.set_cursor_from_name(self.CURSORS.get(h, "default"))
             self.hover = h if h != "move" else None
@@ -3269,6 +3882,10 @@ class FrameView(Gtk.Widget):
     def _drag_begin(self, g, x, y):
         self.grab_focus()
         L = self._layout()
+        if self.marking and L:
+            sx, sy = self.to_src(x, y, L)
+            self.mark_drag = {"x0": x, "y0": y, "box": (sx, sy, sx, sy)}
+            return
         if not L or not self.crop or not self.editable:
             g.set_state(Gtk.EventSequenceState.DENIED)
             return
@@ -3279,6 +3896,13 @@ class FrameView(Gtk.Widget):
 
     def _drag_update(self, g, dx, dy):
         L = self._layout()
+        if self.mark_drag is not None and L:
+            m = self.mark_drag
+            ax, ay = self.to_src(m["x0"], m["y0"], L)
+            bx, by = self.to_src(m["x0"] + dx, m["y0"] + dy, L)
+            m["box"] = (min(ax, bx), min(ay, by), max(ax, bx), max(ay, by))
+            self.queue_draw()
+            return
         if not self.drag or not L:
             return
         d = self.drag
@@ -3308,6 +3932,13 @@ class FrameView(Gtk.Widget):
         self._commit(l, t, r, b)
 
     def _drag_end(self, g, dx, dy):
+        if self.mark_drag is not None:
+            x0, y0, x1, y1 = self.mark_drag["box"]
+            self.mark_drag = None
+            self.queue_draw()
+            if abs(dx) >= 4 and abs(dy) >= 4 and x1 - x0 >= 2 and y1 - y0 >= 2 and self.on_mark:
+                self.on_mark(x0, y0, x1, y1)  # (a click, or a line, marks nothing)
+            return
         if self.drag and self.drag["handle"] == "move" and abs(dx) < 4 and abs(dy) < 4:
             self.active = None  # a click inside: the arrow keys move the whole crop
         self.drag = None
@@ -3503,7 +4134,7 @@ class FrameView(Gtk.Widget):
             snap.push_clip(R(lx, oy, iw, ih))
             self._draw_frame(snap, R(lx, oy, iw, ih))
             snap.pop()
-            for x, text in ((lx, "Original"), (ox, "Stabilized")):
+            for x, text in ((lx, "Original"), (ox, self.compare_caption)):
                 self._text(snap, x + 4, oy - 22, text)
         if not self.crop:
             self._draw_image(snap, R(ox, oy, iw, ih))
@@ -3517,6 +4148,7 @@ class FrameView(Gtk.Widget):
             snap.push_clip(R(x0, y0, x1 - x0, y1 - y0))
             self._draw_image(snap, R(ox, oy, iw, ih))
             snap.pop()
+        self._draw_track(snap, L, R(ox, oy, iw, ih))
         self.output_caption = None
         if self.crop and self.output_size:
             self._draw_output_frame(snap, x0, y0, x1, y1)
@@ -3544,6 +4176,58 @@ class FrameView(Gtk.Widget):
         focus = self._focus_point(L)
         if focus:
             self._draw_loupe(snap, L, *focus)
+
+    TRACK_COLOURS = {"mark": "#ffd400", "tracked": "#57e389", "lost": "#ff6b6b"}
+
+    def _draw_track(self, snap, L, rect):
+        """ the box around the object followed (track_at), on the picture as it is drawn: moved with it when
+        it is shown moved (_draw_image), and as it is on the one at the left side by side; and the box being
+        drawn to mark it """
+        if self.mark_drag is not None:
+            x0, y0, x1, y1 = self.mark_drag["box"]
+            (a, b), (c, d) = self.to_widget(x0, y0, L), self.to_widget(x1, y1, L)
+            self._box(snap, a, b, c, d, "white")
+            return
+        got = self.track_at() if self.track_at is not None else None
+        if not got:
+            return
+        x0, y0, x1, y1, kind = got
+        colour = self.TRACK_COLOURS.get(kind, "white")
+        pts = [self.to_widget(x, y, L) for x, y in ((x0, y0), (x1, y1))]
+        if self.compare:  # as recorded, at the left: not moved
+            shift = rect.get_width() + 12
+            self._box(snap, pts[0][0] - shift, pts[0][1], pts[1][0] - shift, pts[1][1], colour, kind)
+        move = self.stab_at() if self.stab_at is not None else None
+        if move is not None:
+            pts = [self._moved(x, y, rect, move) for x, y in ((pts[0][0], pts[0][1]), (pts[1][0], pts[0][1]),
+                                                               (pts[0][0], pts[1][1]), (pts[1][0], pts[1][1]))]
+            pts = [(min(p[0] for p in pts), min(p[1] for p in pts)), (max(p[0] for p in pts), max(p[1] for p in pts))]
+        snap.push_clip(rect)
+        self._box(snap, pts[0][0], pts[0][1], pts[1][0], pts[1][1], colour, kind)
+        snap.pop()
+
+    @staticmethod
+    def _moved(x, y, rect, move):
+        """ where the point (x, y) of the picture drawn in rect is once moved as _draw_image moves it """
+        dx, dy, deg, scale = move
+        w, h = rect.get_width(), rect.get_height()
+        cx, cy = rect.get_x() + w / 2, rect.get_y() + h / 2
+        px, py = x + dx * w - cx, y + dy * h - cy
+        a = math.radians(deg)
+        return (cx + scale * (px * math.cos(a) - py * math.sin(a)),
+                cy + scale * (px * math.sin(a) + py * math.cos(a)))
+
+    def _box(self, snap, x0, y0, x1, y1, colour, kind=None):
+        """ a rectangle's outline, 2 px wide, outlined in black; "lost" is written beside a lost one """
+        dark, light = C("rgba(0,0,0,0.75)"), C(colour)
+        w, h = max(1.0, x1 - x0), max(1.0, y1 - y0)
+        sides = ((x0, y0, w, 2), (x0, y0 + h - 2, w, 2), (x0, y0, 2, h), (x0 + w - 2, y0, 2, h))
+        for rx, ry, rw, rh in sides:
+            snap.append_color(dark, R(rx - 1, ry - 1, rw + 2, rh + 2))
+        for rx, ry, rw, rh in sides:
+            snap.append_color(light, R(rx, ry, rw, rh))
+        if kind == "lost":
+            self._text(snap, x0 + 2, y0 + h + 4, "lost here", bg="rgba(160,20,20,0.8)")
 
     def _draw_output_frame(self, snap, x0, y0, x1, y1):
         """ how the crop will sit in the output: scaled to fit (never stretched), black bars filling the
@@ -3682,7 +4366,9 @@ class Timeline(Gtk.Widget):
         self.frozen = None  # while a handle is dragged: the _layout() from when it began
         self.zoom = None  # while zooming to a changed trim: {"from": the _layout() then, "t0", "p": 0..1}
         self.zoom_tick = None
-        self.marks = []  # split points to show on it: [(time, "auto" or "manual")]
+        self.marks = []  # split points to show on it: [(time, "auto" or "manual")]; or the marks of an object
+                         # followed, "track"
+        self.lost = []  # where the object followed was lost: [(start, end)], red along its bottom
         self.followers = []  # widgets drawn on its scale (the Split tab's graph): redrawn with it
         self.connect("unmap", lambda *_: self._zoom_done(quiet=True))
         drag = Gtk.GestureDrag()
@@ -4011,11 +4697,16 @@ class Timeline(Gtk.Widget):
         snap.append_color(C("#ffd400"), R(x_in, 0, x_out - x_in, 2))
         snap.append_color(C("#ffd400"), R(x_in, H - 2, x_out - x_in, 2))
         L = self._layout()
-        for t, kind in self.marks:  # split points (in the Split tab)
-            if a < t < b:
+        for t0, t1 in self.lost:  # (in the Stabilize tab)
+            if t1 > a and t0 < b:
+                lx0, lx1 = self._x_in(L, max(t0, a)), self._x_in(L, min(t1, b))
+                snap.append_color(C("#ff6b6b"), R(lx0, H - 6, max(2.0, lx1 - lx0), 4))
+        colours = {"manual": "#4fd1ff", "track": "#57e389"}
+        for t, kind in self.marks:  # split points (in the Split tab), or the object's marks (Stabilize)
+            if a <= t < b:
                 mx = self._x_in(L, t)
                 snap.append_color(C("rgba(0,0,0,0.7)"), R(mx - 1.5, 0, 3, H))
-                snap.append_color(C("#4fd1ff") if kind == "manual" else C("#ffd400"), R(mx - 0.5, 0, 1, H))
+                snap.append_color(C(colours.get(kind, "#ffd400")), R(mx - 0.5, 0, 1, H))
         x0, x1 = self._box()
         hovered = self._handle_at(self.hover_x) if self.hover_x is not None and self.drag_offset is None else None
         if self.hover_x is not None and self.drag_offset is None and not hovered and not x0 <= self.hover_x <= x1:
@@ -5044,6 +5735,8 @@ class ClipEditor(Gtk.Box):
         self.split_tab = None  # made when first shown
         self.stab_timer = None
         self.stab_message = None  # what the view says about the stabilized view, while it says it
+        self.marking = False  # a box drawn on the picture marks the object to follow (set_marking)
+        self.lost_spans = []  # where the object followed was lost: [(start, end)] (times of the clip)
         self.zoom_timer = None  # until the filmstrip of a changed trim is asked for
         # (before the widgets: setting them up can move the playhead)
         self.stills = StillFrames(self)  # the sharp frame at the playhead while it doesn't play
@@ -5060,6 +5753,8 @@ class ClipEditor(Gtk.Box):
         self.view.on_crop_changed = self._crop_from_view
         self.view.on_drag_end = self._changed  # the output size, held while dragging, catches up
         self.view.stab_at = self._stab_move
+        self.view.track_at = self._track_box
+        self.view.on_mark = self._marked
         left.append(self.view)
         # frames for the scrub preview: time (to 0.1 s) -> texture, the middle one large, the strips small
         # the hover preview: the frame under the pointer enlarged, and strips of frames beside it. What is
@@ -5081,7 +5776,8 @@ class ClipEditor(Gtk.Box):
         for name, text, tip in (("edit", "Edit", "Crop, turn, trim or mute the clip"),
                                 ("split", "Split", "Split the clip into pieces: at its scene cuts, or where "
                                                    "you choose (S)"),
-                                ("stabilize", "Stabilize", "Steady a shaky camera: the stabilization settings")):
+                                ("stabilize", "Stabilize", "Steady a shaky camera, or follow an object "
+                                                           "(keep it in the middle of the picture)")):
             b = Gtk.ToggleButton(label=text, active=name == "edit", group=self.tab_buttons.get("edit"),
                                  tooltip_text=tip)
             b.connect("toggled", lambda b, n=name: b.get_active() and not self.updating and self.set_tab(n))
@@ -5129,6 +5825,8 @@ class ClipEditor(Gtk.Box):
         self.player.show_status()
         if clip.stab_on:
             self.app.request_stab(clip, priority=1)
+        if not clip.is_image:
+            self._track_changed()  # (where the object was lost, if it was tracked before this panel was made)
         if main.editor_tab != "edit" and not clip.is_image:
             self.set_tab(main.editor_tab)
         self._apply_mode()
@@ -5174,7 +5872,15 @@ class ClipEditor(Gtk.Box):
             self.tab_buttons[name].set_active(True)
         if name == self.tab:
             return
+        if name != "stabilize":
+            self.set_marking(False)
         self.tab = self.main.editor_tab = name
+        root = self.get_root()
+        focus = root.get_focus() if root is not None else None
+        if focus is not None and focus.is_ancestor(self.side_stack):
+            # (Split Video, say: its page goes, and GTK would give the focus to the next box that takes it,
+            # which can be a trim time, whose frames then show over the picture until it loses the focus)
+            self.grab_focus()
         if split and self.split_tab is None:
             self.split_tab = SplitTab(self, self.main.split_state(self.clip))
             self.split_slot.append(self.split_tab.strip)
@@ -5192,10 +5898,10 @@ class ClipEditor(Gtk.Box):
         self.add_split_btn.set_visible(split)
         if split:
             self.split_tab.cuts_changed()
-        else:
-            self.timeline.update(marks=[])
+            self.timeline.update(lost=[])
         self.view.editable = not split
         self._sync_from_clip()
+        self._update_track_marks()
 
     def _build_controls(self):
         row = Gtk.Box(spacing=4)
@@ -5408,8 +6114,8 @@ class ClipEditor(Gtk.Box):
 
     def _build_stab_page(self):
         """ the Stabilize tab's side bar: the Trim section (moved here while it is shown), then the Stabilize
-        section: first the button that stabilizes the clip (or stops stabilizing it) and how it is going,
-        then its settings """
+        section: what the frames are moved for (to steady the camera, or to follow an object), the button
+        that does it (or stops), how it is going, the object's marks (following it), then the settings """
         c = self.clip
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin_start=12, margin_end=12,
                       margin_bottom=12, margin_top=6)
@@ -5425,7 +6131,23 @@ class ClipEditor(Gtk.Box):
                      + install_hint("vidstab"))
         else:
             about = "Not available: this ffmpeg has neither vid.stab nor deshake.\n" + install_hint("vidstab")
-        self._section(box, "Stabilize", help=about if method == "vidstab" else None)
+        self._section(box, "Stabilize", help=(
+            "Steady Camera: " + (about if method == "vidstab" else "smooth the camera's path.") + "\n\n"
+            "Follow Object: mark an object (drag a box around it) and it is kept in the middle of the picture, "
+            "or of the crop. It is tracked from each mark on, and back to the start from the first one: where "
+            "the box slips off it, go to that frame and mark it again (M)."))
+        row = Gtk.Box(css_classes=["linked", "mode-switch"], halign=Gtk.Align.START)
+        self.purpose_btns = {}
+        for key, text, tip in (("steady", "Steady Camera", "Smooth a shaky camera's path"),
+                               ("follow", "Follow Object", "Keep an object you mark in the middle of the picture "
+                                                           "(of the crop), as if the camera followed it")):
+            b = Gtk.ToggleButton(label=text, tooltip_text=tip)
+            if self.purpose_btns:
+                b.set_group(self.purpose_btns["steady"])
+            b.connect("toggled", lambda b, key=key: b.get_active() and self._purpose_picked(key))
+            row.append(b)
+            self.purpose_btns[key] = b
+        box.append(row)
         row = Gtk.Box(spacing=6)
         self.stab_btn = Gtk.Button(label="Stabilize Clip", sensitive=method is not None)
         self.stab_btn.connect("clicked", lambda *_: self._stab_toggle())
@@ -5436,8 +6158,25 @@ class ClipEditor(Gtk.Box):
         # (asking only for a narrow width, it wraps rather than widening the side bar)
         self.stab_status = label("", css="hint", wrap=True, max_width_chars=20)
         box.append(self.stab_status)
-        if method != "vidstab":
-            box.append(label(about, css="hint", wrap=True, selectable=True))
+        self.steady_about = label(about, css="hint", wrap=True, selectable=True, visible=method != "vidstab")
+        box.append(self.steady_about)
+        # following an object: its marks
+        self.follow_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        row = Gtk.Box(spacing=6)
+        self.mark_btn = Gtk.ToggleButton(label="Mark Object", tooltip_text="Drag a box around the object on "
+                                         "this frame (M). Esc stops.")
+        self.mark_btn.connect("toggled", lambda b: self.updating or self.set_marking(b.get_active()))
+        row.append(self.mark_btn)
+        self.clear_marks_btn = Gtk.Button(label="Clear Marks", tooltip_text="Forget every mark of the object")
+        self.clear_marks_btn.connect("clicked", lambda *_: self._clear_marks())
+        row.append(self.clear_marks_btn)
+        self.follow_box.append(row)
+        self.marks_list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        self.marks_key, self.marks_idle = None, None  # (what the list shows, _show_marks)
+        self.follow_box.append(self.marks_list)
+        self.follow_hint = label("", css="hint", wrap=True, selectable=True, max_width_chars=20, visible=False)
+        self.follow_box.append(self.follow_hint)
+        box.append(self.follow_box)
         g = self._grid(box)
         g.set_margin_top(6)
         st = c.stab
@@ -5454,14 +6193,37 @@ class ClipEditor(Gtk.Box):
                                  cb=lambda: self._stab_changed())
         self.shaky_spin = spin(1, 10, 1, value=st['shakiness'], width=5, cb=lambda: self._stab_changed())
         self.accuracy_spin = spin(1, 15, 1, value=st['accuracy'], width=5, cb=lambda: self._stab_changed())
-        rows = [("Smoothing", self.smooth_spin), ("Zoom", self.zoom_dd), ("Extra zoom %", self.extra_zoom),
-                ("Edges", self.edges_dd), ("Shakiness", self.shaky_spin), ("Accuracy", self.accuracy_spin)]
-        if method == "deshake":
-            rows = [("Edges", self.edges_dd)]
-        self.stab_controls = [w for _, w in rows]
-        for i, (name, w) in enumerate(rows):
-            g.attach(label(name), 0, i, 1, 1)
+        self.follow_smooth_spin = spin(0, MAX_SMOOTHING, 1, value=st['follow_smoothing'], width=5,
+                                       cb=lambda: self._stab_changed())
+        self.follow_smooth_spin.set_tooltip_text("Frames before and after used to smooth the path the picture "
+                                                 "follows. Higher = calmer, but it lags behind quick moves.")
+        self.hold_spin = spin(0, MAX_HOLD, 1, value=st['follow_hold'], width=5, cb=lambda: self._stab_changed())
+        self.hold_spin.set_tooltip_text("The picture holds still while the object stays this near the middle "
+                                        "(% of the picture's size), like a camera operator who only turns once "
+                                        "it moves off. 0: always exactly in the middle.")
+        self.follow_zooms = ["adaptive", "inside", "none"]
+        self.follow_zoom_dd = dropdown(["Zoom in to hide edges", "Stay inside the picture", "No zoom"],
+                                       self.follow_zooms.index(st['follow_zoom']), cb=lambda: self._stab_changed())
+        self.follow_zoom_dd.set_tooltip_text(
+            "Zoom in to hide edges: always in the middle, zooming in (gradually) as far as that needs.\n"
+            "Stay inside the picture: no more zoom than Extra zoom; near the frame's edges it stops following. "
+            "Crop the clip or zoom in to leave it room to move.\n"
+            "No zoom: always in the middle; the edges show.")
+        steady, follow, both = {"steady"}, {"follow"}, {"steady", "follow"}
+        rows = [("Smoothing", self.smooth_spin, steady), ("Smoothing", self.follow_smooth_spin, follow),
+                ("Hold still within %", self.hold_spin, follow),
+                ("Zoom", self.zoom_dd, steady), ("Zoom", self.follow_zoom_dd, follow),
+                ("Extra zoom %", self.extra_zoom, both), ("Edges", self.edges_dd, both),
+                ("Shakiness", self.shaky_spin, steady), ("Accuracy", self.accuracy_spin, steady)]
+        if method == "deshake":  # (deshake has only that setting)
+            rows = [(n, w, p if w is self.edges_dd else p - steady) for n, w, p in rows]
+        self.stab_rows = []  # (name label, widget, for which purposes)
+        for i, (name, w, purposes) in enumerate(rows):
+            lab = label(name)
+            g.attach(lab, 0, i, 1, 1)
             g.attach(w, 1, i, 1, 1)
+            self.stab_rows.append((lab, w, purposes))
+        self.stab_controls = [w for _, w, _ in self.stab_rows]
         self._section(box, "Preview")
         row = Gtk.Box(css_classes=["linked", "mode-switch"], halign=Gtk.Align.START)
         self.preview_btns = {}
@@ -5499,16 +6261,40 @@ class ClipEditor(Gtk.Box):
                 self.trim_out_spin.set_value(self._out())
                 self.trim_reset.set_sensitive(c.trim_in > 0 or c.trim_out is not None)
                 self._show_trim_length()
-                on = c.stab['enabled']
-                self.stab_btn.set_label("Stop Stabilizing" if on else "Stabilize Clip")
-                self.stab_btn.set_tooltip_text("Use the clip as recorded, not stabilized" if on else
-                                               "Steady the camera in this clip, with the settings below")
+                st = c.stab
+                on, follow = st['enabled'], st['mode'] == 'follow'
+                self.purpose_btns[st['mode']].set_active(True)
+                can = self.caps.can_follow if follow else self.caps.stab_method is not None
+                if follow:
+                    self.stab_btn.set_label("Stop Following" if on else "Start Following")
+                    self.stab_btn.set_tooltip_text(
+                        "Use the clip as recorded, not following the object" if on else
+                        "Keep the object marked in the middle of the picture" if track_marks(c) else
+                        "Mark the object first: drag a box around it on the picture")
+                else:
+                    self.stab_btn.set_label("Stop Stabilizing" if on else "Stabilize Clip")
+                    self.stab_btn.set_tooltip_text("Use the clip as recorded, not stabilized" if on else
+                                                   "Steady the camera in this clip, with the settings below")
+                self.stab_btn.set_sensitive(can)
                 if on:
                     self.stab_btn.remove_css_class("suggested-action")
                 else:
                     self.stab_btn.add_css_class("suggested-action")
-                for w in self.stab_controls:
-                    w.set_sensitive(self.caps.stab_method is not None)
+                for lab, w, purposes in self.stab_rows:
+                    lab.set_visible(st['mode'] in purposes)
+                    w.set_visible(st['mode'] in purposes)
+                    w.set_sensitive(can)
+                self.steady_about.set_visible(not follow and self.caps.stab_method != "vidstab")
+                self.follow_box.set_visible(follow)
+                self.mark_btn.set_sensitive(self.caps.can_follow)
+                self.mark_btn.set_active(self.marking)
+                self.clear_marks_btn.set_sensitive(bool(st['track']))
+                moved = "following the object" if follow else "stabilized"
+                self.preview_btns["stabilized"].set_label("Followed" if follow else "Stabilized")
+                self.preview_btns["compare"].set_tooltip_text(
+                    "The clip as recorded at the left, {} at the right (with the crop)".format(moved))
+                self.view.compare_caption = "Followed" if follow else "Stabilized"
+                self._show_marks()
                 self._apply_mode()
                 self._update_stab_status()
             self.timeline.update(duration=c.duration, trim_in=c.trim_in, trim_out=c.trim_out, position=self.position,
@@ -5518,6 +6304,9 @@ class ClipEditor(Gtk.Box):
 
     def _update_stab_status(self):
         c = self.clip
+        if c.stab['mode'] == 'follow':
+            self._update_follow_status()
+            return
         bar_visible = False
         if self.caps.stab_method is None:
             text = "Not available in this ffmpeg."
@@ -5581,6 +6370,64 @@ class ClipEditor(Gtk.Box):
                 if c.proxy_state == 'rendering' else "Stabilized preview failed; see the log."
                 if c.proxy_state == 'error' or c.stab_state == 'error' else self.view.message)
 
+    def _update_follow_status(self):
+        """ _update_stab_status, following an object: how it goes, in the Stabilize and Edit tabs and on the
+        picture (until it can be shown following it) """
+        c = self.clip
+        problem = self.caps.follow_problem() if self.caps.tracker_checked else None
+        marks = track_marks(c)
+        bar = None
+        hint = ""
+        if problem:
+            text, hint = problem.split("\n", 1) if "\n" in problem else (problem, "")
+            summary = "Following an object isn't available: see the Stabilize tab."
+        elif self.marking:
+            text = "Drag a box around the object on the picture (Esc: stop marking)."
+            summary = text
+        elif not marks:
+            text = ("Mark the object to follow: Mark Object (M), then drag a box around it on the picture."
+                    if not c.stab['track'] else "No mark is in the kept part of the clip: mark the object there.")
+            summary = "Follow an object: keep it in the middle of the picture."
+        elif not c.stab_on:
+            text = "Not following the object."
+            summary = "Follow an object: keep it in the middle of the picture."
+        elif c.stab_state == 'analyzing':
+            text = "Tracking the object…"
+            bar = c.stab_progress
+            summary = "{} {}%".format(text, int(100 * bar))
+        elif c.stab_state == 'error':
+            text = "Tracking failed: {}".format(c.stab_error)
+            summary = "Following the object failed: see the Stabilize tab."
+        elif c.proxy_state == 'error':
+            text = summary = "Following the object failed; see the log."
+        elif self._stab_moves() is None or c.stab_state != 'ready':
+            text = summary = "Working out how to follow the object…"
+        else:
+            lost = len(self.lost_spans)
+            text = "Following the object{}.".format(
+                "" if not lost else ": lost in {} place{} (red on the timeline). Mark it again there".format(
+                    lost, "" if lost == 1 else "s"))
+            if not self.stab_shown():
+                text += " Shown as recorded: see Preview below."
+            summary = "Following an object."
+        self.stab_status.set_text(text)
+        self.stab_bar.set_visible(bar is not None)
+        if bar is not None:
+            self.stab_bar.set_fraction(bar)
+        self.follow_hint.set_text(hint)
+        self.follow_hint.set_visible(bool(hint))
+        self.stab_summary.set_text(summary)
+        msg = None
+        if self.stab_shown() and c.stab_on and self._stab_moves() is None and not problem:
+            msg = ("Tracking the object… {}%".format(int(c.stab_progress * 100)) if c.stab_state == 'analyzing'
+                   else "Following the object failed; see the Stabilize tab."
+                   if c.stab_state == 'error' or c.proxy_state == 'error' else "Working out how to follow it…")
+        if msg is not None:
+            self.view.set_message(msg)
+        elif self.stab_message is not None and self.view.message == self.stab_message:
+            self.view.set_message("")
+        self.stab_message = msg
+
     def _on_clip_event(self, clip, what):
         if what is ClipEvent.STRIP:
             self.timeline.update(strip=clip.strip)
@@ -5590,6 +6437,7 @@ class ClipEditor(Gtk.Box):
             if self.stab_shown():
                 self._ensure_proxy()
         elif what is ClipEvent.PROXY:
+            self._track_changed()
             self._update_stab_status()
             if self.live_stab():
                 self.view.queue_draw()  # (the frames are moved as they are drawn)
@@ -5604,6 +6452,8 @@ class ClipEditor(Gtk.Box):
 
     def _changed(self):
         self.clip.emit(ClipEvent.EDIT)
+        if self.clip.following:
+            self._schedule_stab()  # (following an object, the moves go by the crop and the turn too)
 
     # ----- crop
 
@@ -5843,8 +6693,13 @@ class ClipEditor(Gtk.Box):
     # ----- stabilization
 
     def _stab_toggle(self):
-        """ Stabilize Clip / Stop Stabilizing: stabilized, the clip is shown so """
-        on = not self.clip.stab['enabled']
+        """ Stabilize Clip / Stop Stabilizing (Follow Object / Stop Following): stabilized, the clip is shown
+        so. Following an object that isn't marked yet, the next box drawn on the picture marks it. """
+        c = self.clip
+        on = not c.stab['enabled']
+        if on and c.stab['mode'] == 'follow' and not track_marks(c):
+            self.set_marking(True)
+            return
         self.clip.stab['enabled'] = on
         if on and self.main.stab_preview == "original":
             self.main.stab_preview = "stabilized"  # (to see what it does)
@@ -5861,6 +6716,9 @@ class ClipEditor(Gtk.Box):
         st['edges'] = 'keep' if self.edges_dd.get_selected() == 0 else 'black'
         st['shakiness'] = int(self.shaky_spin.get_value())
         st['accuracy'] = int(self.accuracy_spin.get_value())
+        st['follow_smoothing'] = int(self.follow_smooth_spin.get_value())
+        st['follow_hold'] = int(self.hold_spin.get_value())
+        st['follow_zoom'] = self.follow_zooms[self.follow_zoom_dd.get_selected()]
         self._sync_from_clip()
         self._changed()
         self._schedule_stab()
@@ -5912,20 +6770,25 @@ class ClipEditor(Gtk.Box):
                 mode = "stabilized"  # (deshake's small stabilized video can't play beside the clip)
         elif on and self.live_stab():
             mode = "stabilized"
+        if self.marking:  # the object is marked on the frame as recorded
+            mode = "original"
         self.set_mode(mode)
         if c.is_image:
             return
         with self.updating:
             self.preview_btns[mode].set_active(True)
         btns = self.preview_btns
-        btns["stabilized"].set_sensitive(on)
-        btns["compare"].set_sensitive(on and self.live_stab())
-        why = ("Not available in this ffmpeg" if self.caps.stab_method is None else
-               "Stabilize the clip first" if not on else
+        btns["stabilized"].set_sensitive(on and not self.marking)
+        btns["compare"].set_sensitive(on and self.live_stab() and not self.marking)
+        follow = c.stab['mode'] == 'follow'
+        moved = "following the object" if follow else "stabilized"
+        why = ("Not while marking the object" if self.marking and on else
+               "Not available in this ffmpeg" if self.caps.stab_method is None else
+               ("Follow the object first" if follow else "Stabilize the clip first") if not on else
                "Not with ffmpeg's deshake filter (this ffmpeg has no vid.stab)")
-        btns["stabilized"].set_tooltip_text("Show the clip stabilized" if on else why)
-        btns["compare"].set_tooltip_text("The clip as recorded at the left, stabilized at the right (with the crop)"
-                                         if btns["compare"].get_sensitive() else why)
+        btns["stabilized"].set_tooltip_text("Show the clip " + moved if btns["stabilized"].get_sensitive() else why)
+        btns["compare"].set_tooltip_text("The clip as recorded at the left, {} at the right (with the crop)"
+                                         .format(moved) if btns["compare"].get_sensitive() else why)
 
     def set_mode(self, mode):
         """ "original", "stabilized", or "compare" (both side by side) """
@@ -6152,22 +7015,9 @@ class ClipEditor(Gtk.Box):
         p = self._stab_moves()
         if p is None:
             return None
-        v = self.view
-        if v.paintable is not None and v.paintable.get_intrinsic_width() > 0:
-            t = v.paintable.get_timestamp() / 1e6  # (it plays the clip itself: its time is the clip's)
-        else:
-            t = self.stills.shown_pos
-        if t is None:
-            return None
-        fps, table = self._frame_times()
         moves = p['live']
-        # the frame shown at t: the last one starting by then (a played frame's time may be a little past its
-        # start). The moves start with the first frame from the analysis' start on.
-        if table is not None and len(table):
-            k = bisect.bisect_right(table.times, t + 1e-4) - 1 - table.at(p['start'])
-        else:
-            k = int(math.floor(t * fps + 1e-3)) - frame_at(p['start'], fps)
-        if not 0 <= k < len(moves):
+        k = self._shown_index(p['start'])
+        if k is None or not 0 <= k < len(moves):
             return None  # outside the kept part, which is all that was analysed: shown as it is
         x, y, a, z = moves[k]
         turn, mirror = c.orient
@@ -6179,6 +7029,234 @@ class ClipEditor(Gtk.Box):
             dx = -dx
         sw, sh = rotated_size(c.width * sar, c.height, c.rotate)
         return dx / sw, dy / sh, math.degrees(a if mirror else -a), 1.0 / max(0.05, 1.0 - z / 100.0)
+
+    def _shown_frame(self):
+        """ the number of the frame in the view, from the clip's first (None: not known) """
+        v = self.view
+        fps, table = self._frame_times()
+        if v.paintable is not None and v.paintable.get_intrinsic_width() > 0:
+            # it plays the clip itself: its time is the clip's, and may be a little past the frame's start, so
+            # the frame is the last one starting by then
+            t = v.paintable.get_timestamp() / 1e6
+            if table is not None and len(table):
+                return max(0, bisect.bisect_right(table.times, t + 1e-4) - 1)
+            return max(0, int(math.floor(t * fps + 1e-3)))
+        t = self.stills.shown_pos
+        # a still is of the playhead's time, which needn't be a frame's start: it shows the first frame from
+        # there on, as an accurate seek gives (StillFrames)
+        return None if t is None else frame_at(t, fps, table)
+
+    def _shown_index(self, start):
+        """ the frame in the view, counted from the first one from `start` on (as the moves and the track
+        are): None when not known """
+        k = self._shown_frame()
+        if k is None:
+            return None
+        fps, table = self._frame_times()
+        return k - frame_at(start, fps, table)
+
+    def _shown_start(self):
+        """ when the frame in the view starts: the time a mark of the object on it is kept at (None: not known) """
+        k = self._shown_frame()
+        if k is None:
+            return None
+        fps, table = self._frame_times()
+        return round(frame_start(k, fps, table, self.clip.duration), 6)
+
+    # ----- following an object
+
+    def _purpose_picked(self, key):
+        """ Steady Camera or Follow Object, picked """
+        c = self.clip
+        if self.updating or c.stab['mode'] == key:
+            return
+        self._set_purpose(key)
+        if key == 'follow' and not track_marks(c) and self.caps.can_follow:
+            self.set_marking(True)  # (the first thing to do)
+        elif key != 'follow':
+            self.set_marking(False)
+        self._stab_changed()
+        self._update_track_marks()
+
+    def _set_purpose(self, key):
+        """ steady the camera or follow an object: the work and the moves for the other are dropped. Following
+        starts with the first mark of the object (_marked); a clip with none isn't stabilized meanwhile. """
+        c = self.clip
+        c.stab['mode'] = key
+        if key == 'follow' and not track_marks(c):
+            c.stab['enabled'] = False
+        self.app.cancel_stab(c)
+        self.app.drop_proxy(c)
+        c.stab_state = 'off'
+        self.lost_spans = []
+        c.emit(ClipEvent.EDIT)  # (the list's row tells how it is stabilized)
+
+    def set_marking(self, on):
+        """ start (or stop) marking the object to follow: a box drawn on the picture (as recorded, in the
+        Stabilize tab) marks it on that frame """
+        on = bool(on) and self.caps.can_follow and not self.clip.is_image
+        if on == self.marking:
+            if hasattr(self, "mark_btn") and self.mark_btn.get_active() != on:
+                with self.updating:
+                    self.mark_btn.set_active(on)
+            return
+        if on:
+            self.pause()
+            if self.tab != "stabilize":
+                self.set_tab("stabilize")
+            if self.clip.stab['mode'] != 'follow':
+                with self.updating:
+                    self.purpose_btns['follow'].set_active(True)
+                self._set_purpose('follow')
+        self.marking = on
+        self.view.marking = on
+        self.view.mark_drag = None
+        self.view.editable = not on and self.tab != "split"  # (the crop's handles would be in the way)
+        if not on:
+            self.view.set_cursor_from_name("default")
+        self._sync_from_clip()
+
+    def _marked(self, x0, y0, x1, y1):
+        """ a box was drawn around the object (FrameView.on_mark; in the picture's pixels): it marks it on the
+        frame shown, replacing a mark there. The clip then follows it (it is tracked from here on). """
+        c = self.clip
+        t = self._shown_start()
+        start, length = clip_range(c)
+        if t is None or t < start - 1e-6 or (length is not None and t >= start + length - 1e-6):
+            self.view.set_message("Mark the object on a frame in the kept part of the clip.")  # (as track_marks)
+            return
+        box = shown_to_box(x0, y0, x1, y1, follow_geometry(c))
+        if box[2] < 0.004 or box[3] < 0.004:
+            return
+        c.stab['track'] = tuple(sorted([m for m in c.stab['track'] if abs(m[0] - t) > 1e-4] + [(t,) + box]))
+        c.stab['mode'], c.stab['enabled'] = 'follow', True
+        if self.main.stab_preview == "original":
+            self.main.stab_preview = "stabilized"  # (to see it followed)
+        self.set_marking(False)
+        self._stab_changed()
+        self._update_track_marks()
+
+    def _remove_mark(self, t):
+        c = self.clip
+        c.stab['track'] = tuple(m for m in c.stab['track'] if abs(m[0] - t) > 1e-6)
+        self._marks_changed()
+
+    def _clear_marks(self):
+        self.clip.stab['track'] = ()
+        self._marks_changed()
+
+    def _marks_changed(self):
+        """ a mark was removed: follow the object by the others, or (none left in the kept part) stop """
+        c = self.clip
+        if not track_marks(c):
+            c.stab['enabled'] = False
+            self.app.cancel_stab(c)
+            self.app.drop_proxy(c)
+            c.stab_state = 'off'
+            self.lost_spans = []
+        self._stab_changed()
+        self._update_track_marks()
+
+    def _track_changed(self):
+        """ the moves (and track) for the view came: where the object was lost """
+        c, spans = self.clip, []
+        p = c.proxy
+        if c.following and p and p.get('boxes'):
+            fps, table = self._frame_times()
+            first = frame_at(p['start'], fps, table)
+            end = self._out()
+            run = None
+            boxes = p['boxes']
+            for i, b in enumerate(boxes + [()]):  # (the end closes the last run)
+                if b is None and run is None:
+                    run = i
+                elif b is not None and run is not None:
+                    spans.append((frame_start(first + run, fps, table, end), frame_start(first + i, fps, table, end)))
+                    run = None
+        if spans != self.lost_spans:
+            self.lost_spans = spans
+            self._show_marks()
+        self._update_track_marks()
+
+    def _update_track_marks(self):
+        """ the timeline shows the object's marks, and where it was lost, in the Stabilize tab """
+        if self.tab == "split":
+            return
+        c = self.clip
+        follow = self.tab == "stabilize" and c.stab['mode'] == 'follow' and not c.is_image
+        self.timeline.update(marks=[(m[0], "track") for m in c.stab['track']] if follow else [],
+                             lost=list(self.lost_spans) if follow else [])
+
+    def _show_marks(self):
+        """ the list of the object's marks, each with a button to go there and one to remove it; then where it
+        was lost. It is made again only when one of those changes, and not at once: a button of the list
+        removing a mark is still handling its click. """
+        c = self.clip
+        fps, table = self._frame_times()
+        key = (tuple(sorted(c.stab['track'])), tuple(self.lost_spans), clip_range(c), table is not None)
+        if key == self.marks_key:
+            return
+        self.marks_key = key
+        if self.marks_idle is None:
+            self.marks_idle = GLib.idle_add(self._fill_marks)
+
+    def _fill_marks(self):
+        self.marks_idle = None
+        c = self.clip
+        box = self.marks_list
+        child = box.get_first_child()
+        while child is not None:
+            box.remove(child)
+            child = box.get_first_child()
+        fps, table = self._frame_times()
+        start, length = clip_range(c)
+
+        def row(text, t, remove=None, css=None):
+            r = Gtk.Box(spacing=4)
+            r.append(label(text, css=css, hexpand=True, ellipsize=Pango.EllipsizeMode.END))
+            go = Gtk.Button(label="Show", tooltip_text="Go to this frame", css_classes=["flat"])
+            go.connect("clicked", lambda *_: self.seek(t))
+            r.append(go)
+            if remove is not None:
+                r.append(icon_button("edit-delete-symbolic", "Remove this mark", remove))
+            box.append(r)
+        for m in sorted(c.stab['track']):
+            outside = m[0] < start - 1e-6 or (length is not None and m[0] >= start + length - 1e-6)  # (track_marks)
+            row("Marked at {}{}".format(time_text(m[0], fps, Units.frames, table),
+                                        " (trimmed off)" if outside else ""),
+                m[0], remove=lambda t=m[0]: self._remove_mark(t), css="numeric")
+        shown = self.lost_spans[:8]
+        for t0, t1 in shown:
+            row("Lost {} – {}".format(time_text(t0, fps, Units.frames, table), time_text(t1, fps, Units.frames, table)),
+                t0, css="error-text")
+        if len(self.lost_spans) > len(shown):
+            box.append(label("… lost in {} more places".format(len(self.lost_spans) - len(shown)), css="hint"))
+        return False
+
+    def _track_box(self):
+        """ for the view (FrameView.track_at): the box around the object on the frame shown, in the Stabilize
+        tab: where it was marked on this frame, or where it was tracked to (or last seen, where it was lost) """
+        c = self.clip
+        if self.tab != "stabilize" or c.stab['mode'] != 'follow' or c.is_image or self.marking:
+            return None
+        at = self._shown_start()
+        if at is None:
+            return None
+        geo = follow_geometry(c)
+        for m in c.stab['track']:
+            if abs(m[0] - at) < 1e-4:
+                return box_to_shown(m[1:], geo) + ("mark",)
+        p = c.proxy
+        if not c.following or not p or not p.get('boxes'):
+            return None
+        boxes = p['boxes']
+        k = self._shown_index(p['start'])
+        if k is None or not 0 <= k < len(boxes):
+            return None
+        if boxes[k] is not None:
+            return box_to_shown(boxes[k], geo) + ("tracked",)
+        seen = next((boxes[i] for i in range(k - 1, -1, -1) if boxes[i] is not None), None)
+        return box_to_shown(seen, geo) + ("lost",) if seen is not None else None
 
     def media_source(self):
         """ (path, clip time at its start) of what GStreamer plays: the clip, or its stabilized preview
@@ -6303,6 +7381,10 @@ class ClipEditor(Gtk.Box):
             if not self.clip.is_image:  # a split point here, in the Split tab
                 self.set_tab("split")
                 self.split_tab.place_at_playhead()
+        elif keyval in (Gdk.KEY_m, Gdk.KEY_M) and not self.clip.is_image and self.caps.can_follow:
+            self.set_marking(not self.marking)  # (mark the object to follow, in the Stabilize tab)
+        elif keyval == Gdk.KEY_Escape and self.marking:
+            self.set_marking(False)
         elif keyval == Gdk.KEY_Home:
             self.seek(self.clip.trim_in)
         elif keyval == Gdk.KEY_End:
@@ -6350,9 +7432,10 @@ class ClipEditor(Gtk.Box):
         self.middle_frames.stop()  # (pictures of the clip turned another way must not come after)
         self.side_frames.stop()
         self.player.release()
-        for t in (self.stab_timer, self.zoom_timer):
+        for t in (self.stab_timer, self.zoom_timer, self.marks_idle):
             if t:
                 GLib.source_remove(t)
+        self.marks_idle = None
         if self.stab_timer:
             self._stab_settled()
         self.clip.unlisten(self._on_clip_event)
@@ -6498,7 +7581,11 @@ class ClipRow(Gtk.ListBoxRow):
         if not c.is_image and (c.trim_in > 0 or c.trim_out is not None):
             badges.append("trimmed {}–{} ({})".format(fmt_time(c.trim_in), fmt_time(c.trim_out or c.duration),
                                                       fmt_time(c.effective_duration)))
-        if c.stab_on:
+        if c.following:
+            state = {"analyzing": " (tracking {}%)".format(int(c.stab_progress * 100)),
+                     "error": " (tracking failed)"}.get(c.stab_state, "")
+            badges.append("following an object" + state)
+        elif c.stab_on:
             state = {"analyzing": " (analyzing {}%)".format(int(c.stab_progress * 100)),
                      "error": " (analysis failed)"}.get(c.stab_state, "")
             badges.append("stabilized" + state)
@@ -6837,6 +7924,15 @@ class MainWindow(Gtk.ApplicationWindow):
             self.show_panel(self.panel.clip)  # it was built before knowing what ffmpeg can do
         self.on_clips_changed()
 
+    def tracker_ready(self):
+        """ whether an object can be followed is known (Caps.check_tracker, after caps_ready) """
+        for c in self.clips:
+            if c.following:
+                self.app.request_stab(c, priority=1)  # (it failed meanwhile: not known yet)
+        if self.panel is not None:
+            self.show_panel(self.panel.clip)
+        self.on_clips_changed()
+
     # ----- clips
 
     ROW_BATCH = 25
@@ -7044,6 +8140,7 @@ class MainWindow(Gtk.ApplicationWindow):
         end = c.trim_out  # None: to the video's real end
         full = end if end is not None else c.duration
         st = self.split_states.get(c.id)
+        tracked = self._tracked_box_at(c)  # (before c is trimmed to its first piece)
         news = []
         for a, b in pieces[1:]:
             n = c.duplicate()
@@ -7064,6 +8161,12 @@ class MainWindow(Gtk.ApplicationWindow):
                 ns = self.split_states[n.id] = SplitState(self, n, st.analysis)
                 ns.threshold, ns.min_len = st.threshold, st.min_len
         for clip in [c] + news:
+            # following an object: a piece with no mark of it of its own is marked where it starts, where the
+            # whole clip's track has it
+            if tracked is not None and clip.stab['mode'] == 'follow' and not track_marks(clip):
+                got = tracked(clip.trim_in)
+                if got is not None:
+                    clip.stab['track'] = tuple(sorted(clip.stab['track'] + (got,)))
             clip.emit(ClipEvent.EDIT)
             self.app.request_stab(clip, priority=1)  # each piece is analysed for itself
         if st is not None:
@@ -7074,6 +8177,25 @@ class MainWindow(Gtk.ApplicationWindow):
             self.listbox.select_row(row)
         self.show_panel(c)
         self.on_clips_changed()
+
+    def _tracked_box_at(self, c):
+        """ for a clip that follows an object, once it has been tracked: t -> a mark of the object on the frame
+        shown at t ((time, x, y, w, h), see DEFAULT_STAB), from its track (where it was lost, from the nearest
+        frame it wasn't); None otherwise """
+        p = c.proxy
+        if not c.following or not p or not p.get('boxes') or not any(p['boxes']):
+            return None
+        boxes = p['boxes']
+        fps = float(c.fps or 30)
+        table = frame_table(self.caps, c.path, c.video_index)
+        first = frame_at(p['start'], fps, table)
+
+        def at(t):
+            k = frame_at(t, fps, table)
+            i = min(max(k - first, 0), len(boxes) - 1)
+            near = min((j for j, b in enumerate(boxes) if b is not None), key=lambda j: abs(j - i))
+            return (round(frame_start(k, fps, table), 6),) + tuple(boxes[near])
+        return at
 
     def move_clip(self, c, delta, to=None):
         if self.render_job:
@@ -7413,7 +8535,7 @@ class MainWindow(Gtk.ApplicationWindow):
             self.status.set_text(" · ".join(parts) or "No clips yet")
         exporting = any(st.save_job is not None for st in self.split_states.values())
         can = bool(ok) and not waiting and self.caps.checked and self.caps.ok and self.render_job is None \
-            and not exporting
+            and not exporting and (self.caps.tracker_checked or not any(c.following for c in ok))
         self.combine_btn.set_sensitive(can)
         self.combine_btn.set_tooltip_text("Not while pieces of a clip are being exported" if exporting else None)
 
@@ -7567,7 +8689,7 @@ class MainWindow(Gtk.ApplicationWindow):
                 keep.add(c.proxy['path'])
             if c.state == 'ok' and c.stab_on and self.caps.stab_method == "vidstab":
                 try:
-                    keep.add(stab_analysis_spec(c)['trf'])
+                    keep.add(analysis_spec(self.caps, c)['trf'])
                 except (UserError, Cancelled):
                     pass
         return keep, [session_dir(d) for d in ("parts", "stab", "proxy")]
@@ -7578,7 +8700,8 @@ class MainWindow(Gtk.ApplicationWindow):
                    for c, p in zip(clips, parts) if not os.path.exists(p['out']))
         # vid.stab's motion data: about 2-3 KB per frame
         need += sum(3000 * float(c.fps or 30) * c.effective_duration
-                    for c, p in zip(clips, parts) if p['analysis'] and not os.path.exists(p['analysis']['trf']))
+                    for c, p in zip(clips, parts) if p['analysis'] and p['analysis']['kind'] == 'motion'
+                    and not os.path.exists(p['analysis']['trf']))
         if preview:  # the joined preview is kept in RAM as well
             need += sum(estimate_part_bytes(self.caps, c, s, True) for c in clips)
         keep, keep_dirs = self._ram_keep(parts)
@@ -7631,10 +8754,11 @@ class MainWindow(Gtk.ApplicationWindow):
                 failed_clip = cid
                 spec = p['analysis']
                 if spec and not os.path.exists(spec['trf']):
-                    idle(self._render_status, "Analyzing camera motion in {}…".format(which))
-                    run_stab_analysis(self.caps, spec, job,
-                                      lambda f, cid=cid: idle(self._row_status, cid,
-                                                              "analyzing camera motion {}%".format(int(f * 100))))
+                    what = "tracking the object" if spec['kind'] == 'track' else "analyzing camera motion"
+                    idle(self._render_status, "{} in {}…".format(what.capitalize(), which))
+                    run_analysis(self.caps, spec, job,
+                                 lambda f, cid=cid, what=what: idle(self._row_status, cid,
+                                                                    "{} {}%".format(what, int(f * 100))))
                 if p['moves']:
                     write_stab_moves(self.caps, p['moves'], job)
                 idle(self._render_status, ("Previewing " if preview else "Encoding ") + which + "…")
@@ -8741,7 +9865,7 @@ class SplitState:
             # one piece at a time is in RAM: its part; and the motion data, which is the whole clip's
             need = max([estimate_part_bytes(self.caps, c, s)
                         for c, p in zip(clips, parts) if not os.path.exists(p['out'])] or [0])
-            if any(p['analysis'] for p in parts):
+            if any(p['analysis'] and p['analysis']['kind'] == 'motion' for p in parts):
                 need += 3000 * float(self.clip.fps or 30) * self.clip.effective_duration
             warning = ram_warning(need, 0, os.path.dirname(session_dir()))
             if warning:
@@ -8787,8 +9911,9 @@ class SplitState:
                 length = part['duration']
                 spec = part['analysis']
                 if spec and not os.path.exists(spec['trf']):
-                    run_stab_analysis(self.caps, spec, job, lambda f, piece=piece: idle(
-                        self._piece_status, piece, "analyzing motion {} %".format(int(f * 100))))
+                    what = "tracking the object" if spec['kind'] == 'track' else "analyzing motion"
+                    run_analysis(self.caps, spec, job, lambda f, piece=piece, what=what: idle(
+                        self._piece_status, piece, "{} {} %".format(what, int(f * 100))))
                 if part['moves'] and not os.path.exists(part['out']):
                     write_stab_moves(self.caps, part['moves'], job)
                 encoded = part['out']
@@ -8911,6 +10036,8 @@ class SplitTab:
         self.thumb_jobs = {}
         self.frames = FrameCache(48, "split-frames-{}".format(clip.id), cancel_superseded=True)
         self.hover = None     # the split point under the pointer (its index): its frames are shown meanwhile
+        self.select_joined = None  # (start, end) of a piece being joined: selected in the list once it is there
+        self.refocus = False  # the list had the focus as its pieces changed: it gets it back (cuts_changed)
         self.shown_at = None  # (time, title) the frames shown are around
         self.graph = CutGraph(ed.timeline, self)
         self.strip = CutFrames()
@@ -8981,7 +10108,11 @@ class SplitTab:
         # "N · M kept": as wide whatever the numbers, so ticking pieces doesn't change the side bar's width
         self.pieces_title = label("", xalign=1.0, css="hint", width_chars=18, max_width_chars=18,
                                   ellipsize=Pango.EllipsizeMode.START)
-        ed._section(box, "Pieces", end=[self.pieces_title])
+        ed._section(box, "Pieces", end=[self.pieces_title], help=(
+            "Click a piece to see the frames either side of the split point it starts at; then ← and → move "
+            "that split point a frame (Shift: 10), as they do above the timeline.\n\n"
+            "The arrows at the right of a piece join it with the piece before it (up) or after it (down): "
+            "the split point between them is left out, or removed if it was placed by hand."))
         self.store = Gio.ListStore.new(PieceItem)
         self.selection = Gtk.SingleSelection(model=self.store, autoselect=False, can_unselect=True)
         self.selection.connect("notify::selected-item", lambda *_: self._piece_selected())
@@ -8990,6 +10121,10 @@ class SplitTab:
         factory.connect("bind", self._row_bind)
         factory.connect("unbind", self._row_unbind)
         self.piece_view = Gtk.ListView(model=self.selection, factory=factory)
+        # (before the list's own keys and the panel's, which would move the playhead)
+        keys = Gtk.EventControllerKey(propagation_phase=Gtk.PropagationPhase.CAPTURE)
+        keys.connect("key-pressed", self._list_key)
+        self.piece_view.add_controller(keys)
         sw = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True, height_request=130)
         sw.set_child(self.piece_view)
         frame = Gtk.Frame(vexpand=True)
@@ -9002,18 +10137,25 @@ class SplitTab:
         box.append(Gtk.Separator())
         ed._sections = 0  # (the separator above is its line)
         ed._section(box, "Make")
-        foot = Gtk.Box(spacing=6)
+        # the buttons, or while saving how far it is: as wide either way, and whatever the number of clips
+        # (when they are the widest thing in the side bar, it would change width with them)
+        self.foot = Gtk.Stack()
+        ready, saving = Gtk.Box(spacing=6), Gtk.Box(spacing=6)
         self.export_btn = Gtk.Button(label="Export Separate Clips")
         self.export_btn.connect("clicked", lambda *_: st.start_export())
-        self.save_bar = Gtk.ProgressBar(visible=False, hexpand=True, valign=Gtk.Align.CENTER)
-        self.foot_gap = Gtk.Box(hexpand=True)
-        self.cancel_btn = Gtk.Button(label="Cancel", visible=False)
-        self.cancel_btn.connect("clicked", lambda *_: st.cancel_save())
         self.make_btn = Gtk.Button(label="Make Clips", css_classes=["suggested-action"])
+        self.make_btn.get_child().set_width_chars(len("Make 999 Clips"))
         self.make_btn.connect("clicked", lambda *_: st.make_clips())
-        for w in (self.export_btn, self.save_bar, self.foot_gap, self.cancel_btn, self.make_btn):
-            foot.append(w)
-        box.append(foot)
+        for w in (self.export_btn, Gtk.Box(hexpand=True), self.make_btn):
+            ready.append(w)
+        self.save_bar = Gtk.ProgressBar(hexpand=True, valign=Gtk.Align.CENTER)
+        self.cancel_btn = Gtk.Button(label="Cancel")
+        self.cancel_btn.connect("clicked", lambda *_: st.cancel_save())
+        saving.append(self.save_bar)
+        saving.append(self.cancel_btn)
+        self.foot.add_named(ready, "ready")
+        self.foot.add_named(saving, "saving")
+        box.append(self.foot)
         note = Gtk.Box(spacing=6)
         self.make_note = label("", css="hint", wrap=True, hexpand=True, max_width_chars=20)
         # (not scrolled: asking only for a narrow width, it wraps rather than widening the side bar)
@@ -9099,8 +10241,20 @@ class SplitTab:
         g.selected = st.index(st.selected)
         g.queue_draw()
         if st.pieces != self.pieces:
+            # a row of the list with the focus, gone, would leave it to the first row, and the list would
+            # scroll back to the top: it waits on the panel meanwhile, then goes to the piece selected
+            root = self.piece_view.get_root()
+            focus = root.get_focus() if root is not None else None
+            if focus is not None and (focus is self.piece_view or focus.is_ancestor(self.piece_view)):
+                self.ed.grab_focus()
+                self.refocus = True
             self._set_pieces(st.pieces)
         self._sync_list()
+        if self.select_joined is not None:
+            self._select_joined()
+        if self.refocus:
+            # (once the list has made the rows for its new pieces: before, it can't focus one)
+            GLib.idle_add(self._focus_selected, priority=GLib.PRIORITY_DEFAULT_IDLE)
         if self.ed.tab == "split":  # (kept up to date in the Edit tab too, but not shown there)
             self.ed.timeline.update(marks=[(t, k) for t, k in st.shown if k in ("auto", "manual")])
             self._refresh_frames()
@@ -9109,6 +10263,7 @@ class SplitTab:
 
     def on_select(self, i):
         st = self.st
+        self.select_joined = None
         st.selected = st.cuts[i][0] if i is not None and i < len(st.cuts) else None
         self.graph.selected = st.index(st.selected)
         self.graph.queue_draw()
@@ -9159,10 +10314,17 @@ class SplitTab:
 
     # ----- the frames either side of a split point
 
-    def _refresh_frames(self):
+    def shown_split(self):
+        """ the split point whose frames are shown above the timeline (its index), or None: the one under the
+        pointer, else the one selected (where the piece selected in the list starts) """
         st = self.st
         i = self.hover if self.hover is not None and self.hover < len(st.shown) else st.index(st.selected)
-        if i is not None and i < len(st.shown):
+        return i if i is not None and i < min(len(st.shown), len(st.cuts)) else None
+
+    def _refresh_frames(self):
+        st = self.st
+        i = self.shown_split()
+        if i is not None:
             t, kind = st.shown[i]
             what = {"auto": "Found cut", "off": "Found cut, left out", "manual": "Split point"}[kind]
             self._show_frames_at(t, "{} at {}  ·  the 3 frames before it | the 3 from it on".format(what, fmt_time(t)))
@@ -9226,26 +10388,43 @@ class SplitTab:
         tail = 0
         while tail < min(len(old), len(pieces)) - head and old[-1 - tail] == pieces[-1 - tail]:
             tail += 1
-        items = []
-        for i, p in enumerate(pieces[head:len(pieces) - tail], head):
-            item = self.items.get(p) or PieceItem(p)
-            item.number = i + 1
-            items.append(item)
-        if tail and len(pieces) != len(old):  # the pieces after the change have new numbers
-            for i in range(len(pieces) - tail, len(pieces)):
-                self.items[pieces[i]].number = i + 1
-        keep = set(pieces)
-        self.items = {p: item for p, item in self.items.items() if p in keep}
-        self.items.update((item.piece, item) for item in items)
+        gone, came = old[head:len(old) - tail], pieces[head:len(pieces) - tail]
+        # As many items as there were pieces stay, each changed to the piece in its place (a split point
+        # moved: the two pieces either side of it; two pieces joined: the first), and their rows show it
+        # (when they are on screen). Rows on screen taken away lose the list its place: it can go back to
+        # the top. So does telling it items changed (it makes their rows again).
+        same = min(len(gone), len(came))
+        # (all the pieces gone are taken out first: one can come back further on, as when a split point
+        # goes and another comes after it, and taking it out then would lose the item just put there)
+        kept = [self.store.get_item(i) for i in range(head, head + same)]
+        boxes = [self.bound.pop(item.piece, None) for item in kept]
+        for p in gone:
+            self.items.pop(p, None)
+        for p in gone[same:]:
+            self.bound.pop(p, None)
+        for i, item, box in zip(range(head, head + same), kept, boxes):
+            item.piece, item.number = pieces[i], i + 1
+            self.items[item.piece] = item
+            if box is not None and box.item is item:
+                self.bound[item.piece] = box
+                self._fill_row(box)
+        items = [PieceItem(p) for p in came[same:]]
+        for i, item in enumerate(items, head + same + 1):
+            item.number = i
+            self.items[item.piece] = item
         self.splicing = True
         try:
-            self.store.splice(head, len(old) - head - tail, items)
-            if tail and len(pieces) != len(old):
-                # their rows show the numbers: re-made by telling the list these items changed
-                self.store.items_changed(len(pieces) - tail, tail, tail)
+            self.store.splice(head + same, len(gone) - same, items)
             self.selection.set_selected(Gtk.INVALID_LIST_POSITION)
         finally:
             self.splicing = False
+        if tail and len(pieces) != len(old):  # the pieces after the change have new numbers
+            for i in range(len(pieces) - tail, len(pieces)):
+                item = self.items[pieces[i]]
+                item.number = i + 1
+                box = self.bound.get(item.piece)
+                if box is not None and box.item is item:
+                    self._show_title(box)
         self.graph.piece = None
         self.pieces_title.set_text("{} · {} kept".format(len(pieces), len(self.st.kept())))
 
@@ -9268,20 +10447,41 @@ class SplitTab:
         box.append(texts)
         box.status = label("", css="subtitle")
         box.append(box.status)
+        joins = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, valign=Gtk.Align.CENTER, css_classes=["join-buttons"])
+        box.join_before = icon_button("go-top-symbolic", "Join with the piece before")
+        box.join_after = icon_button("go-bottom-symbolic", "Join with the piece after")
+        for b, before in ((box.join_before, True), (box.join_after, False)):
+            b.set_focus_on_click(False)  # (the keys stay with the list)
+            b.connect("clicked", lambda _b, box=box, before=before:
+                      box.item is not None and self.join(box.item.piece, before))
+            joins.append(b)
+        box.append(joins)
         li.set_child(box)
 
     def _row_bind(self, factory, li):
         box, item = li.get_child(), li.get_item()
         box.item = item
-        a, b = item.piece
         self.bound[item.piece] = box
+        self._fill_row(box)
+
+    def _fill_row(self, box):
+        """ the row shows its piece (box.item.piece) """
+        item = box.item
+        a, b = item.piece
         box.binding = True
         box.check.set_active(self.st.key(item.piece) not in self.st.skipped)
         box.binding = False
-        box.title.set_markup("<b>{}</b>  {} – {}".format(item.number, fmt_time(a), fmt_time(b)))
+        self._show_title(box)
         box.length.set_text(fmt_time(b - a))
         box.status.set_text(self.st.status.get(item.piece, ""))
         box.pic.set_paintable(self._small_texture(a))
+        lo, end = self.st.bounds()  # (the first piece starts there, the last ends there: nothing to join with)
+        box.join_before.set_sensitive(a > lo + 1e-3)
+        box.join_after.set_sensitive(b < end - 1e-3)
+
+    def _show_title(self, box):
+        a, b = box.item.piece
+        box.title.set_markup("<b>{}</b>  {} – {}".format(box.item.number, fmt_time(a), fmt_time(b)))
 
     def _row_unbind(self, factory, li):
         box = li.get_child()
@@ -9293,9 +10493,80 @@ class SplitTab:
         item = self.selection.get_selected_item()
         return item.piece if item is not None else None
 
+    def _list_key(self, ctrl, keyval, keycode, state):
+        """ ← and → in the list of pieces: the split point whose frames are shown (where the piece selected
+        starts) moves a frame (Shift: 10), as on the timeline. The first piece starts at none. """
+        if keyval not in (Gdk.KEY_Left, Gdk.KEY_Right, Gdk.KEY_KP_Left, Gdk.KEY_KP_Right):
+            return False
+        i = self.shown_split()
+        if i is not None:
+            n = (10 if state & Gdk.ModifierType.SHIFT_MASK else 1) * (
+                -1 if keyval in (Gdk.KEY_Left, Gdk.KEY_KP_Left) else 1)
+            st = self.st
+            self.select_joined = None
+            self.ed.seek(st.move(i, st.step(st.cuts[i][0], n)))
+        return True
+
+    def join(self, piece, before):
+        """ join the piece with the one before it (or after it): the split point between them is left out,
+        or removed if it was placed by hand. The piece they make is selected once it is worked out. """
+        st = self.st
+        if piece not in self.pieces:
+            return
+        n = self.pieces.index(piece)
+        other = n - 1 if before else n + 1
+        if not 0 <= other < len(self.pieces):
+            return
+        t = piece[0] if before else piece[1]
+        i = next((i for i, (ct, kind) in enumerate(st.cuts) if kind != "off" and abs(ct - t) < 1e-3), None)
+        if i is None:
+            return
+        joined = (self.pieces[other][0], piece[1]) if before else (piece[0], self.pieces[other][1])
+        self.select_joined = joined
+        st.toggle(i)
+
+    def _focus_selected(self):
+        """ the keys go back to the list (cuts_changed), to the row of the piece selected, scrolled to (as
+        little as needed); or once one is, when a piece being joined is still to come """
+        root = self.ed.get_root()
+        if not self.refocus or self.st.view is not self or root is None or root.get_focus() is not self.ed:
+            self.refocus = False  # (the panel has gone, or the focus has been put somewhere else meanwhile)
+            return False
+        k = self.selection.get_selected()
+        if k == Gtk.INVALID_LIST_POSITION:
+            self.refocus = self.select_joined is not None
+            return False
+        self.refocus = False
+        if hasattr(self.piece_view, "scroll_to"):  # GTK 4.12
+            self.piece_view.scroll_to(k, Gtk.ListScrollFlags.FOCUS, None)  # (the row the list focuses…)
+            self.piece_view.grab_focus()  # (…when it has the focus)
+        else:
+            box = self.bound.get(self.pieces[k])
+            if box is not None and box.get_parent() is not None:
+                box.get_parent().grab_focus()
+        return False
+
+    def _select_joined(self):
+        """ the piece made by join, once it is in the list, is selected (as a click on it does). A cut found
+        that comes back inside it is left out too: a split point removed can let one back that was too close
+        to it to be used (Shortest piece). """
+        st = self.st
+        a, b = self.select_joined
+        k = next((k for k, p in enumerate(self.pieces) if abs(p[0] - a) < 1e-3 and abs(p[1] - b) < 1e-3), None)
+        if k is not None:
+            self.select_joined = None
+            self.selection.set_selected(k)  # (_piece_selected: its split point is selected, and shown)
+            return
+        back = [round(t, 3) for t, kind in st.cuts if kind == "auto" and a + 1e-3 < t < b - 1e-3
+                and round(t, 3) not in st.off]
+        if back:
+            st.off.update(back)
+            st._changed()
+
     def _piece_selected(self):
         if self.splicing or self.syncing:
             return
+        self.select_joined = None
         piece = self._selected_piece()
         st = self.st
         self.graph.piece = piece
@@ -9389,11 +10660,8 @@ class SplitTab:
         busy = st.save_job is not None
         for w in self.busy_widgets:
             w.set_sensitive(not busy)
-        self.save_bar.set_visible(busy)
+        self.foot.set_visible_child_name("saving" if busy else "ready")
         self.save_bar.set_fraction(st.save_fraction)
-        self.cancel_btn.set_visible(busy)
-        for w in (self.export_btn, self.foot_gap, self.make_btn):
-            w.set_visible(not busy)
         self.folder_btn.set_visible(not busy and bool(st.result_paths))
         if not busy:
             for piece, box in self.bound.items():
@@ -9453,9 +10721,12 @@ class App(BaseApp):
             self.caps.check(job)
         finally:
             self.caps_known.set()
-        log("ffmpeg:", self.caps.describe().replace("\n", "; "))
         if self.window is not None:
             idle(self.window.caps_ready)
+        self.caps.check_tracker(job)  # (after: only following an object waits for it)
+        log("ffmpeg:", self.caps.describe().replace("\n", "; "))
+        if self.window is not None:
+            idle(self.window.tracker_ready)
 
     def do_shutdown(self):
         kill_all_children()  # also stops anything new from starting
@@ -9488,16 +10759,21 @@ class App(BaseApp):
     # ----- stabilization work shared by the editor and the render
 
     def request_stab(self, c, priority=3):
-        """ start the vid.stab analysis for a clip in the background, if it is needed """
+        """ start the vid.stab analysis for a clip in the background, if it is needed; or for a clip that
+        follows an object, the tracking of it """
         if not c.stab_on:
             return
-        if self.caps.stab_method != "vidstab":
+        if self.caps.stab_method != "vidstab" and not c.following:
             c.stab_state = 'ready'
             c.emit(ClipEvent.STAB)
             return
         try:
-            spec = stab_analysis_spec(c)
+            if c.following and not self.caps.can_follow:
+                raise UserError(self.caps.follow_problem() if self.caps.tracker_checked
+                                else "Not known yet whether objects can be tracked.")
+            spec = analysis_spec(self.caps, c)
         except (UserError, Cancelled) as e:
+            self.cancel_stab(c)  # (the work for what was asked before)
             c.stab_state, c.stab_error = 'error', str(e)
             c.emit(ClipEvent.STAB)
             return
@@ -9519,10 +10795,12 @@ class App(BaseApp):
 
         def work(job):
             try:
-                run_stab_analysis(caps, spec, job, lambda f: idle(progress, f))
+                run_analysis(caps, spec, job, lambda f: idle(progress, f))
                 idle(done, job, None)
             except UserError as e:
                 idle(done, job, e)
+            except OSError as e:  # (the RAM folder full, say)
+                idle(done, job, UserError(str(e.strerror or e)))
 
         def done(job, err):
             if c.stab_job is not job:
@@ -9530,12 +10808,14 @@ class App(BaseApp):
             c.stab_job = None
             if err:
                 c.stab_state, c.stab_error = 'error', str(err)
-                log("stabilization analysis failed", c.path, err, err.details or "")
+                log("tracking the object failed" if spec['kind'] == 'track' else "stabilization analysis failed",
+                    c.path, err, err.details or "")
             else:
                 c.stab_state, c.stab_progress = 'ready', 1.0
             c.emit(ClipEvent.STAB)
         job_ref = [None]
-        c.stab_job = job_ref[0] = self.heavy.submit(work, priority, name="vidstabdetect")
+        c.stab_job = job_ref[0] = self.heavy.submit(work, priority, name="track" if spec['kind'] == 'track'
+                                                    else "vidstabdetect")
         c.stab_job.key = spec['key']
         c.emit(ClipEvent.STAB)
 
@@ -9561,7 +10841,9 @@ class App(BaseApp):
         c.proxy is then {'live': the moves, 'start': the time of their first frame, 'key'}; it is kept while
         the moves for changed settings are worked out, so the picture keeps its stabilization meanwhile. """
         try:
-            analysis = stab_analysis_spec(c)
+            if c.following and not self.caps.can_follow:
+                raise UserError(self.caps.follow_problem())
+            analysis = analysis_spec(self.caps, c)
         except (UserError, Cancelled) as e:
             c.proxy_state = 'error'
             log("no stabilized preview:", e)
@@ -9570,7 +10852,12 @@ class App(BaseApp):
             self.request_stab(c, priority=1)
             return  # the "stab" event brings us back here when the analysis is done
         st, w, h = dict(c.stab), c.width, c.height
-        key = (analysis['key'], st['smoothing'], st['zoom_mode'], st['zoom'], w, h)
+        follow = analysis['kind'] == 'track'
+        if follow:  # (the moves go by the crop and turn too)
+            geo = follow_geometry(c)
+            key = (analysis['key'], tuple(st[k] for k in FOLLOW_SETTINGS), tuple(sorted(geo.items())))
+        else:
+            key = (analysis['key'], st['smoothing'], st['zoom_mode'], st['zoom'], w, h)
         if c.proxy and c.proxy.get('key') == key:
             c.proxy_state = 'ready'
             return
@@ -9584,8 +10871,13 @@ class App(BaseApp):
 
         def work(job):
             try:
-                moves = stab_path(stab_motions(caps, analysis['trf'], w, h, job), st, w, h)
-                idle(done, job, moves, None)
+                if follow:
+                    boxes = read_track(analysis['trf'])
+                    moves = follow_path(boxes, st, geo)
+                    idle(done, job, (moves, boxes), None)
+                else:
+                    moves = stab_path(stab_motions(caps, analysis['trf'], w, h, job), st, w, h)
+                    idle(done, job, (moves, None), None)
             except UserError as e:
                 idle(done, job, None, e)
             except OSError as e:  # (the RAM folder full, say)
@@ -9596,15 +10888,15 @@ class App(BaseApp):
                 report_exception(*sys.exc_info(), context="stab path")
                 idle(done, job, None, UserError(str(e)))
 
-        def done(job, moves, err):
+        def done(job, got, err):
             if c.proxy_job is not job:
                 return
             c.proxy_job = None
             if err:
                 c.proxy_state = 'error'
                 log("stabilized preview failed", c.path, err, err.details or "")
-            else:
-                c.proxy = {'key': key, 'live': moves, 'start': analysis['start']}
+            else:  # (following an object, its track too: the editor draws its box)
+                c.proxy = {'key': key, 'live': got[0], 'boxes': got[1], 'start': analysis['start']}
                 c.proxy_state = 'ready'
             c.emit(ClipEvent.PROXY)
         c.proxy_job = self.light.submit(work, 0, name="stab path")
@@ -9625,9 +10917,9 @@ class App(BaseApp):
     def request_proxy(self, c):
         """ make the stabilized preview of the clip (after the analysis, if needed): with vid.stab, how to move
         each frame (live_stab); with deshake, a small video of the kept part """
-        if not c.stab_on or self.caps.stab_method is None:
+        if not c.stab_on or (self.caps.stab_method is None and not c.following):
             return
-        if self.caps.stab_method == "vidstab":
+        if self.caps.stab_method == "vidstab" or c.following:
             self._request_live(c)
             return
         try:

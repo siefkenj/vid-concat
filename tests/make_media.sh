@@ -47,6 +47,12 @@ make pic.jpg -f lavfi -i "testsrc2=size=4032x3024:rate=1" -frames:v 1 -q:v 3
 make shaky.mp4 -f lavfi -i "testsrc2=size=900x700:rate=30:duration=6" \
     -vf "crop=640:480:x='130+60*sin(t*11)+20*sin(t*37)':y='110+45*sin(t*13+1)+15*sin(t*29)'" \
     -c:v libx264 -preset veryfast -pix_fmt yuv420p
+# an object to follow: an orange square with a blue middle, moving right along a wave over a grid, no audio.
+# Its corner is at x = 40 + 120 t, y = 156 + 90 sin(1.5 t) (in the 640x360 frame), rounded down to an even pixel
+make moving.mp4 -f lavfi -i "color=c=0x203040:size=640x360:rate=30:duration=4" \
+    -f lavfi -i "color=c=0xff8000:size=48x48:rate=30,drawbox=x=12:y=12:w=24:h=24:color=0x1030c0:t=fill" \
+    -filter_complex "[0:v]drawgrid=width=40:height=40:color=0x5a6a7a[bg];[bg][1:v]overlay=x='40+120*t':y='156+90*sin(1.5*t)':eval=frame:shortest=1,format=yuv420p" \
+    -c:v libx264 -preset veryfast -pix_fmt yuv420p
 # black bars top and bottom, for "Find black borders"
 make letterbox.mp4 -f lavfi -i "testsrc2=size=1280x536:rate=25:duration=3" -f lavfi -i "$(tone 550 3)" \
     -vf "pad=1280:720:0:92:black" -c:v libx264 -preset veryfast -pix_fmt yuv420p -c:a aac -shortest

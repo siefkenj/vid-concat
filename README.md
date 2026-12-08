@@ -12,6 +12,15 @@ over ffmpeg. It runs from a terminal or from the Files (Nautilus) **Scripts** me
     smoothing or zoom shows at once. The video is saved with those very moves, and with a crisp
     edge where the picture has moved away (vid.stab on its own blurs it). The Stabilize tab's
     **Preview** shows it **Original**, **Stabilized**, or **Side by Side**.
+  - Follow an object (the Stabilize tab's **Follow Object**): drag a box around it on the
+    picture (**Mark Object**, or M) and it is kept in the middle of the picture, or of the crop,
+    as if the camera followed it. It is tracked with OpenCV from each mark on, and back to the
+    start from the first one. Where the box slips off it (or where it was lost: red on the
+    timeline), go to that frame and mark it again: only from there to the next mark is tracked
+    again. The settings: how smoothly it follows, whether the picture holds still while the
+    object stays near the middle, and the zoom (in as far as hiding the edges needs, or stay
+    inside the picture and stop following at its edges, or show the edges). It is saved with the
+    same moves the window shows, as a stabilized clip is.
   - Set a trim's start or end to the frame shown with **Use Current** (or I / O). While a
     trimmed clip plays, its time counts from the start of the trim; hover over it for the time
     in the whole video.
@@ -24,7 +33,10 @@ over ffmpeg. It runs from a terminal or from the Files (Nautilus) **Scripts** me
     proposes a split point at each; the search can be cancelled and carried on later. Split
     points can also be placed by hand (S).
   - Drag a split point, or move it a frame at a time with ← / →, while the three frames before it
-    and the three from it on are shown.
+    and the three from it on are shown. Clicking a piece in the Pieces list shows the split point
+    it starts at, and ← / → there move that one too (Shift: 10 frames).
+  - Each piece in the list has a ⤒ and a ⤓ button that join it with the piece before or after it
+    (the split point between them is left out, or removed if it was placed by hand).
   - **Make N Clips** turns the pieces into clips in the list (each keeping the clip's crop and
     settings). **Export Separate Clips** saves each piece as a video of its own, made as Export
     Video would make it (the clip's crop and settings, and the window's size, frame rate, quality
@@ -39,15 +51,18 @@ over ffmpeg. It runs from a terminal or from the Files (Nautilus) **Scripts** me
 - Python 3.8 or newer, with PyGObject
 - GTK 4 (libadwaita is optional)
 - ffmpeg
+- to follow an object: OpenCV for Python (optional; its CSRT tracker, else KCF or MIL). It is
+  loaded only in a process of its own that tracks the object, never in the window's.
 
 On Debian or Ubuntu:
 
 ```sh
 sudo apt install ffmpeg python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 \
-    libgtk-4-media-gstreamer gstreamer1.0-plugins-good gstreamer1.0-libav
+    libgtk-4-media-gstreamer gstreamer1.0-plugins-good gstreamer1.0-libav \
+    python3-opencv
 ```
 
-Run `./vid-combine.py --check` to see what your ffmpeg supports.
+Run `./vid-combine.py --check` to see what your ffmpeg (and OpenCV) supports.
 
 ## Use
 
@@ -70,7 +85,7 @@ When started from Files, the app closes once the video is saved.
 
 ```sh
 tests/run.sh                # everything (about a minute)
-tests/run.sh cli split      # some: cli, pipeline, frames, split, editor, gui
+tests/run.sh cli split      # some: cli, pipeline, follow, frames, times, split, editor, gui
 ```
 
 The tests make their own media with ffmpeg the first time (`tests/make_media.sh`, into
@@ -81,6 +96,11 @@ The tests make their own media with ffmpeg the first time (`tests/make_media.sh`
   missing Python, PyGObject or ffmpeg.
 - `test_pipeline.py`: combining end to end: crop, trim, turn and mirror, stabilization, pictures,
   no-audio and odd-named clips, non-square pixels, part reuse, and A/V sync.
+- `test_follow.py`: following an object: the object lands in the middle of the crop however the
+  clip is cropped, turned, mirrored or has non-square pixels, and each zoom mode keeps the crop
+  inside the frame; it is tracked from its marks (forwards and backwards, and again only from a
+  changed mark); and in the saved video it stays in the middle. The tracking part is skipped
+  without OpenCV.
 - `test_frames.py`: the editor's frames are exact: the frame times read from a video's packets are
   those of the frames ffmpeg decodes, and seeking to a frame gives that very picture, also with an
   uneven frame rate, a missing frame, or a file that starts after 0.
@@ -90,7 +110,8 @@ The tests make their own media with ffmpeg the first time (`tests/make_media.sh`
   must come out exact.
 - `test_editor.py`: drives the clip editor in the real window: playing with GStreamer, with ffmpeg's
   frames (alone, with GStreamer's sound, and with GStreamer on trial), pausing, seeking, a trim
-  changed while playing, the stabilized view (drawn as vid.stab makes it), the hover preview and
+  changed while playing, the stabilized view (drawn as vid.stab makes it), following an object
+  (marking it, the picture keeping it in the middle, splitting the clip), the hover preview and
   the Split tab; stepping frame by frame (each frame shown at once, unevenly spaced ones exactly),
   and a trimmed clip stopping on its last frame.
   Fails on a wrong playhead or play button, a stale picture, or an ffmpeg process left behind.

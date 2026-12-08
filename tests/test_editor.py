@@ -2,6 +2,7 @@
 frames with GStreamer's sound, and GStreamer on trial beside them. Only what can be seen is checked (the
 playhead, the play button, the picture, the ffmpeg processes left), so the code behind it can change.
 Run under a display (xvfb-run). """
+import math
 import os
 import shutil
 import subprocess
@@ -15,13 +16,14 @@ GLib = vc.GLib
 logged = []
 vc.log = lambda *a: logged.append(" ".join(str(x) for x in a))
 
-caps_ready = []  # the window has heard what ffmpeg can do (and rebuilt the panel for it)
-_caps_ready = vc.MainWindow.caps_ready
-vc.MainWindow.caps_ready = lambda self: (_caps_ready(self), caps_ready.append(True))
+caps_ready = []  # the window has heard what ffmpeg and OpenCV can do (and rebuilt the panel for it)
+_tracker_ready = vc.MainWindow.tracker_ready  # (after caps_ready)
+vc.MainWindow.tracker_ready = lambda self: (_tracker_ready(self), caps_ready.append(True))
 LONG, SHORT = vctest.media("long.mp4"), vctest.media("a.mp4")  # 20 s and 5 s, 30 fps, with sound
 VFR = vctest.media("vfr.mp4")  # 3 s, about 30 fps, its frames unevenly spaced, one missing
 SHAKY = vctest.media("shaky.mp4")  # 6 s, 640 x 480, the camera shaking hard
-app = vc.App([LONG, SHORT, VFR, SHAKY], [])
+MOVING = vctest.media("moving.mp4")  # 4 s, 640 x 360: an orange square moving right along a wave
+app = vc.App([LONG, SHORT, VFR, SHAKY], [])  # (MOVING is added by follow_object)
 PLAYING, PAUSED = "media-playback-pause-symbolic", "media-playback-start-symbolic"
 failures = []
 
@@ -60,6 +62,24 @@ def ffmpeg_on(path, flag=""):
     """ the ffmpeg processes reading `path` (with `flag` in their command line) """
     out = subprocess.run(["pgrep", "-af", "ffmpeg"], capture_output=True, text=True).stdout
     return [line for line in out.splitlines() if path in line and flag in line]
+
+
+def children(widget):
+    w = widget.get_first_child()
+    while w is not None:
+        yield w
+        w = w.get_next_sibling()
+
+
+def find_widget(widget, pred):
+    """ the first widget in `widget` (or itself) that pred is true of, or None """
+    if pred(widget):
+        return widget
+    for w in children(widget):
+        found = find_widget(w, pred)
+        if found is not None:
+            return found
+    return None
 
 
 def panel_for(path):
@@ -539,6 +559,126 @@ def stabilized_view():
             app.window.panel._sync_from_clip()
 
 
+def square_at(t):
+    """ where the middle of the orange square in moving.mp4 is at time t, in its pixels (see test_follow) """
+    return (int(40 + 120 * t) & ~1) + 24, (int(156 + 90 * math.sin(1.5 * t)) & ~1) + 24
+
+
+def bright_middle(picture):
+    """ the middle of what is bright in a gray() picture (the square; and the box drawn around it), as fractions
+    of it: clear of the crop's outline and handles at its edges, and the labels """
+    xs = ys = n = 0
+    for y in range(10, 100):
+        for x in range(10, 150):
+            if picture[y * 160 + x] > 130:
+                xs, ys, n = xs + x + 0.5, ys + y + 0.5, n + 1
+    assert n > 5, "nothing bright in the picture"
+    return xs / n / 160, ys / n / 120
+
+
+def follow_object():
+    """ following an object: Follow Object asks for it to be marked; a box drawn around it marks it (on the
+    frame shown), and it is tracked. The picture then keeps it in the middle, the timeline shows the mark, the
+    box goes with it, and the list says so; it says where it was lost, also in a panel made again. Picking
+    Follow Object stops a stabilized clip until something is marked. Splitting the clip marks the second piece
+    where the track has it; removing the last mark stops following. """
+    if not app.caps.can_follow:
+        print("     (can't follow an object here: {}; skipped)".format(app.caps.follow_problem().split(chr(10))[0]))
+        return
+    win = app.window
+    win.add_paths([MOVING])  # (only now: another clip in the list would change how the others are laid out)
+    yield from wait(lambda: any(c.path == MOVING and c.state == 'ok' for c in win.clips), 10, "moving.mp4 read")
+    p = panel_for(MOVING)
+    fresh(p)
+    c = p.clip
+    win.stab_preview = "original"  # (a mark shows it followed)
+    p.set_tab("stabilize")
+    try:
+        # stabilized, then M (Follow Object) and Esc, nothing marked: it is neither stabilized nor followed
+        p.stab_btn.emit("clicked")
+        assert c.stab['mode'] == 'steady' and c.stab['enabled'], c.stab
+        p.set_marking(True)
+        assert c.stab['mode'] == 'follow' and not c.stab['enabled'] and not c.following, c.stab
+        p.set_marking(False)
+        p.purpose_btns["steady"].set_active(True)
+        p.stab_btn.emit("clicked")
+        assert c.stab['mode'] == 'steady' and c.stab['enabled'], c.stab
+        p.purpose_btns["follow"].set_active(True)
+        assert c.stab['mode'] == 'follow' and p.marking and p.view.marking and p.mode == "original", \
+            (c.stab['mode'], p.marking, p.mode)
+        assert not c.stab['enabled'] and "Drag a box" in p.stab_status.get_text(), p.stab_status.get_text()
+        p.set_marking(False)  # (Esc)
+        assert not p.marking and not p.view.marking
+        p.stab_btn.emit("clicked")  # Follow Object, with nothing marked yet: marking again
+        assert p.marking and not c.stab['enabled']
+        # the playhead between two frames' starts (a click on the timeline puts it anywhere): the still is of
+        # the first frame from there on, and that is the frame marked
+        p.seek(1.01)
+        yield from stopped_still(p)
+        x, y = square_at(31 / 30)
+        p.view.on_mark(x - 30, y - 30, x + 30, y + 30)  # as a drag around it on the picture does
+        assert not p.marking and c.stab['enabled'] and c.following, (p.marking, c.stab)
+        (t, bx, by, bw, bh), = c.stab['track']
+        assert abs(t - 31 / 30) < 1e-4 and abs((bx + bw / 2) * 640 - x) < 1 and abs((by + bh / 2) * 360 - y) < 1, \
+            c.stab['track']
+        assert p.timeline.marks == [(t, "track")], p.timeline.marks
+        yield from wait(lambda: p._stab_moves() is not None and c.stab_state == 'ready', 60, "the object tracked")
+        assert p.mode == "stabilized" and "Following the object" in p.stab_status.get_text(), \
+            (p.mode, p.stab_status.get_text())
+        assert "following an object" in app.window.rows[c.id].badges.get_text()
+        assert p._track_box()[4] == "mark"  # (on the marked frame: the mark)
+        for t in (0.5, 3.0):  # before the mark (tracked backwards) and after it
+            p.seek(t)
+            yield from stopped_still(p)
+            yield from sleep(0.2)
+            box = p._track_box()
+            sx, sy = square_at(t)
+            assert box and box[4] == "tracked", box
+            assert math.hypot((box[0] + box[2]) / 2 - sx, (box[1] + box[3]) / 2 - sy) < 6, (t, box, (sx, sy))
+            mx, my = bright_middle(drawn(p))
+            assert abs(mx - 0.5) < 0.03 and abs(my - 0.5) < 0.03, ("not in the middle", t, mx, my)
+            p.preview_btns["original"].set_active(True)
+            yield from sleep(0.2)
+            mx, my = bright_middle(drawn(p))
+            assert abs(mx - sx / 640) < 0.03 and abs(my - sy / 360) < 0.03, ("as recorded", t, mx, my, sx, sy)
+            p.preview_btns["stabilized"].set_active(True)
+            yield from sleep(0.1)
+        # where it was lost (here, as if it were lost for a while): on the timeline and in the list, also in
+        # a panel made again for the clip, with the track there already
+        boxes = c.proxy['boxes']
+        c.proxy['boxes'] = boxes[:10] + [None] * 10 + boxes[20:]
+        try:
+            win.show_panel(c)
+            p = win.panel
+            assert p.tab == "stabilize" and len(p.lost_spans) == 1 and p.timeline.lost == p.lost_spans, \
+                (p.tab, p.lost_spans, p.timeline.lost)
+            yield from sleep(0.1)  # (the list is filled when idle)
+            texts = [w.get_first_child().get_text() for w in children(p.marks_list)]
+            assert len(texts) == 2 and texts[1].startswith("Lost"), texts
+        finally:
+            c.proxy['boxes'] = boxes
+        # split in two: the second piece has no mark of its own, so it gets one where the track has the object
+        win.break_clip(c, [(0.0, 2.0), (2.0, c.duration)])
+        piece = next(n for n in win.clips if n.path == MOVING and n is not c)
+        try:
+            (t2, *box2), = vc.track_marks(piece)
+            sx, sy = square_at(2.0)
+            assert abs(t2 - 2.0) < 1e-6 and abs((box2[0] + box2[2] / 2) * 640 - sx) < 6, (t2, box2, sx)
+            assert piece.following and vc.track_marks(c) == [c.stab['track'][0]]
+        finally:
+            win.remove_clip(piece)
+        p = panel_for(MOVING)
+        p.set_tab("stabilize")
+        # the mark removed: it stops following
+        p._remove_mark(c.stab['track'][0][0])
+        assert not c.stab['enabled'] and not c.stab['track'] and p.mode == "original", (c.stab, p.mode)
+        assert p.timeline.marks == [], p.timeline.marks
+    finally:
+        if win.panel is not None:
+            win.panel.set_tab("edit")
+        win.remove_clip(c)
+
+
 def latest_only():
     """ a newer task (when asked to) or stop() cancels the running one, killing its process """
     for cancel_superseded in (True, False):
@@ -609,6 +749,17 @@ def split_tab():
     tab.pieces_title.set_text("1234 · 1234 kept")
     assert natural() == narrow, (narrow, natural())
     tab.pieces_title.set_text(shown)
+    # so is the row of Make buttons (it can be the widest thing in the side bar), and as wide while saving
+    label = tab.make_btn.get_label()
+    widths = set()
+    for text in ("Make 1 Clip", "Make 0 Clips", "Make 13 Clips", "Make 999 Clips"):
+        tab.make_btn.set_label(text)
+        widths.add(tab.foot.measure(vc.Gtk.Orientation.HORIZONTAL, -1)[1])
+    tab.foot.set_visible_child_name("saving")
+    widths.add(tab.foot.measure(vc.Gtk.Orientation.HORIZONTAL, -1)[1])
+    tab.foot.set_visible_child_name("ready")
+    tab.make_btn.set_label(label)
+    assert len(widths) == 1, widths
     tab.on_nudge(1)
     t1 = st.selected
     assert abs(t1 - t0 - 1 / 30) < 0.002, (t0, t1)
@@ -670,6 +821,138 @@ def split_tab():
     for c in made:
         win.remove_clip(c)
     yield from wait(lambda: not ffmpeg_on(cuts), 10, "ffmpeg reading cuts.mp4 to stop")
+
+
+def split_list_keys():
+    """ the Split tab's list of pieces: a piece clicked, ← and → move the split point it starts at (the one
+    whose frames are shown) a frame, Shift 10; the first piece starts at none. Its arrows join it with the
+    piece before or after it (not the first with one before, nor the last with one after), and the piece
+    they make is selected. """
+    cuts = vctest.media("cuts.mp4")
+    win = app.window
+    win.open_split(cuts)
+    yield from wait(lambda: win.panel is not None and win.panel.clip.path == cuts and win.panel.tab == "split",
+                    20, "the Split tab of cuts.mp4")
+    p = win.panel
+    c = p.clip
+    tab, st = p.split_tab, p.split_tab.st
+    Gdk = vc.Gdk
+    starts = lambda: [a for a, b in tab.pieces]
+    try:
+        yield from wait(lambda: st.searched() and len(st.pieces) == 4, 30, "the cuts")
+        tab.selection.set_selected(1)  # (a click on the second piece)
+        a = tab.pieces[1][0]
+        i = tab.shown_split()
+        assert i is not None and abs(st.shown[i][0] - a) < 1e-3, (i, a, st.shown)
+        assert tab._list_key(None, Gdk.KEY_Right, 0, 0)
+        yield from wait(lambda: any(abs(x - a - 1 / 30) < 2e-3 for x in starts()), 5, "the piece a frame later")
+        a1 = tab._selected_piece()[0]
+        assert abs(a1 - a - 1 / 30) < 2e-3 and abs(p.position - a1) < 1e-6, (a, a1, p.position)
+        assert tab._list_key(None, Gdk.KEY_Left, 0, Gdk.ModifierType.SHIFT_MASK)
+        yield from wait(lambda: any(abs(x - a1 + 10 / 30) < 2e-3 for x in starts()), 5, "the piece 10 frames earlier")
+        assert abs(tab._selected_piece()[0] - (a1 - 10 / 30)) < 2e-3, tab._selected_piece()
+        assert not tab._list_key(None, Gdk.KEY_Up, 0, 0)  # (the list's own: to the piece above)
+        before = list(tab.pieces)
+        tab.selection.set_selected(0)  # the first piece: no split point to move
+        yield from sleep(0.1)
+        position = p.position
+        assert tab._list_key(None, Gdk.KEY_Right, 0, 0)  # (taken, so the playhead doesn't move instead)
+        yield from sleep(0.3)
+        assert tab.pieces == before and p.position == position, (tab.pieces, before)
+
+        # the first piece can't be joined with one before it, nor the last with one after it
+        yield from sleep(0.2)
+        first, last = tab.bound[tab.pieces[0]], tab.bound[tab.pieces[-1]]
+        assert not first.join_before.get_sensitive() and first.join_after.get_sensitive()
+        assert last.join_before.get_sensitive() and not last.join_after.get_sensitive()
+        # the second with the first: one piece from the start to the second's end, selected
+        p1, p2, p3 = tab.pieces[:3]
+        tab.bound[p2].join_before.emit("clicked")
+        yield from wait(lambda: len(tab.pieces) == 3, 5, "two pieces joined")
+        assert tab.pieces[0] == (p1[0], p2[1]) and tab._selected_piece() == tab.pieces[0], \
+            (tab.pieces, tab._selected_piece())
+        # that one with the one after it: the cut there (found) is left out, not lost
+        tab.join(tab.pieces[0], before=False)
+        yield from wait(lambda: len(tab.pieces) == 2, 5, "joined with the next")
+        assert tab.pieces[0] == (p1[0], p3[1]) and tab._selected_piece() == tab.pieces[0], tab.pieces
+        assert any(abs(t - p3[0]) < 1e-3 and k == "off" for t, k in st.cuts), st.cuts
+
+        # a list long enough to scroll, scrolled to its end, a row there with the focus: joining, and moving
+        # a split point, leave it where it was (GTK takes a list whose focused row goes back to the top),
+        # the piece selected in sight, the keys with the list
+        for t in (0.5, 1.0, 1.5, 2.0, 2.5, 3.5, 4.0, 4.5, 6.0, 6.5, 8.0, 9.0):
+            st.place(t)
+        yield from wait(lambda: len(tab.pieces) >= 12, 5, "more pieces")
+        adj = tab.piece_view.get_parent().get_vadjustment()
+        tab.scroller.get_vadjustment().set_value(1e6)  # (the side bar to its end: the list in sight)
+        yield from sleep(0.3)
+        assert adj.get_upper() > adj.get_page_size() + 100, "the list doesn't scroll"
+
+        def in_list():
+            f = p.get_root().get_focus()
+            return f is not None and f.is_ancestor(tab.piece_view)
+
+        def in_sight():
+            k = tab.selection.get_selected()
+            row = adj.get_upper() / len(tab.pieces)
+            return adj.get_value() - 1 <= k * row and (k + 1) * row <= adj.get_value() + adj.get_page_size() + 1
+
+        adj.set_value(adj.get_upper())
+        yield from sleep(0.3)
+        tab.selection.set_selected(len(tab.pieces) - 1)
+        tab.bound[tab.pieces[-1]].get_parent().grab_focus()  # (as a click on the row gives it)
+        yield from sleep(0.2)
+        assert in_list()
+        for step in ("join", "right", "join"):
+            n, top = len(tab.pieces), adj.get_upper() - adj.get_page_size()
+            if step == "join":
+                tab.bound[tab._selected_piece()].join_before.emit("clicked")
+                yield from wait(lambda: len(tab.pieces) == n - 1 and tab._selected_piece() is not None, 5, "joined")
+            else:
+                assert tab._list_key(None, Gdk.KEY_Right, 0, 0)
+                yield from wait(lambda: tab._selected_piece() is not None and tab.pieces != before, 5, "moved")
+            yield from sleep(0.3)
+            assert adj.get_value() > top - 2 * adj.get_upper() / n, (step, "the list scrolled", adj.get_value(), top)
+            assert in_list() and in_sight(), (step, p.get_root().get_focus(), adj.get_value())
+            before = list(tab.pieces)
+
+        # a piece of the list coming back further on (a split point gone, another after it): every piece
+        # keeps its item, and the next change, renumbering the pieces at the end, finds them
+        lo, end = st.bounds()
+
+        def pieces(*bounds):
+            bounds = [lo, *bounds, end]
+            return list(zip(bounds, bounds[1:]))
+        for new in (pieces(1, 2, 3, 4), pieces(2, 3, 4, 5), pieces(1, 2, 3, 4, 5), st.pieces):
+            tab._set_pieces(new)
+            shown = [tab.store.get_item(i) for i in range(tab.store.get_n_items())]
+            assert [it.piece for it in shown] == new and [it.number for it in shown] == list(range(1, len(new) + 1))
+            assert tab.items == {it.piece: it for it in shown}, (new, sorted(tab.items))
+    finally:
+        p.set_tab("edit")  # (the tab is kept from clip to clip: the next one shown would search for its cuts)
+        win.remove_clip(c)
+    yield from wait(lambda: not ffmpeg_on(cuts), 10, "ffmpeg reading cuts.mp4 to stop")
+
+
+def tab_buttons_no_preview():
+    """ Split Video and Stabilize Video, in the Edit tab's side panel, open their tabs; their page goes, and
+    the focus with it, but not to a trim time, whose frames would show over the picture until it was taken
+    away. The focus is on the panel, so its keys work. """
+    p = panel_for(LONG)
+    fresh(p)
+    p.set_tab("edit")
+    for label, tab in (("Split Video", "split"), ("Stabilize Video", "stabilize")):
+        btn = find_widget(p, lambda w: isinstance(w, vc.Gtk.Button) and w.get_label() == label)
+        btn.grab_focus()  # (as a click, or the keyboard, gives it)
+        assert btn.has_focus(), label
+        btn.emit("clicked")
+        yield from sleep(0.3)
+        assert p.tab == tab, (label, p.tab)
+        assert not p.scrub_preview.get_visible() and not p.timeline.selected, \
+            (label, "the hover preview showed", p.timeline.selected)
+        assert p.has_focus(), (label, p.get_root().get_focus())
+        p.set_tab("edit")
+        yield from sleep(0.1)
 
 
 def hover_preview():
@@ -736,9 +1019,9 @@ def trim_zoom():
     assert abs(2 * tl.box_half() - tl.GRAB) < 1e-6, tl.box_half()
 
 
-SCENARIOS = [latest_only, hover_preview, trim_zoom, split_tab, gstreamer_alone, frames_alone, frames_end_moved, frames_paused_for_saving, frames_with_sound,
+SCENARIOS = [latest_only, tab_buttons_no_preview, hover_preview, trim_zoom, split_tab, split_list_keys, gstreamer_alone, frames_alone, frames_end_moved, frames_paused_for_saving, frames_with_sound,
              on_trial, another_clip_while_playing, scrubbing, stepping, stepping_uneven, trimmed_end, tabs_and_time, start_cancelled,
-             stabilized, stabilized_view]
+             stabilized, stabilized_view, follow_object]
 
 
 def driver():

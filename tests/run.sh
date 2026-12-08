@@ -4,7 +4,7 @@
 # VC_TEST_DISPLAY=1 to use the current display instead (to watch them).
 #
 #   tests/run.sh              all tests
-#   tests/run.sh cli split    only these (cli, pipeline, frames, times, split, editor, gui)
+#   tests/run.sh cli split    only these (cli, pipeline, follow, frames, times, split, editor, gui)
 
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
@@ -19,7 +19,7 @@ if [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; then
 fi
 
 "$here/make_media.sh" || exit 1
-tests=${*:-cli pipeline frames times split editor gui}
+tests=${*:-cli pipeline follow frames times split editor gui}
 failed=""
 for t in $tests; do
     echo
@@ -27,6 +27,7 @@ for t in $tests; do
     case $t in
         cli) sh "$here/test_cli.sh" ;;
         pipeline) python3 "$here/test_pipeline.py" ;;
+        follow) python3 "$here/test_follow.py" ;;
         frames) python3 "$here/test_frames.py" ;;
         times) python3 "$here/test_times.py" ;;
         split) python3 "$here/test_split.py" ;;
