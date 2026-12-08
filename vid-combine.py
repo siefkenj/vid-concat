@@ -51,6 +51,7 @@ exit 1
 import os
 import re
 import sys
+import enum
 import json
 import math
 import time
@@ -67,12 +68,13 @@ import threading
 import traceback
 import subprocess
 import collections
+import dataclasses
 from collections import deque
 from fractions import Fraction
 
 APP_NAME = "Vid Combine"
 APP_ID = "io.github.vidcombine.CombineVideos"
-VERSION = "2.5"  # a minor bump for every change
+VERSION = "2.28"  # a minor bump for every change
 TITLE = "{} ({})".format(APP_NAME, VERSION)  # the main window's title
 # nothing is kept here any more (everything temporary is in RAM, see session_dir, and messages go to the
 # console); earlier versions left a log and temporary files, which are removed at start-up
@@ -143,6 +145,12 @@ INSTALL_HINTS = {
         ("debian", "sudo apt install libgtk-4-media-gstreamer gstreamer1.0-plugins-good gstreamer1.0-libav"),
         ("fedora", "sudo dnf install gstreamer1-plugins-good gstreamer1-plugin-libav"),
         ("arch", "sudo pacman -S gst-plugins-good gst-libav"),
+    ],
+    # GStreamer can play the file but not decode its picture (AV1, often): it would play only the sound
+    "codecs": [
+        ("debian", "sudo apt install gstreamer1.0-plugins-bad gstreamer1.0-libav"),
+        ("other", "the GStreamer plugins that decode it, e.g. from gst-plugins-bad (AV1: aom), "
+                  "gst-plugins-rs (AV1: dav1d) or gst-libav"),
     ],
 }
 
@@ -404,23 +412,35 @@ class JobQueue:
 
 
 class LatestOnly:
-    """ a single worker thread that only ever runs the most recently requested task """
-    def __init__(self, name):
+    """ a single worker thread that only ever runs the most recently requested task: fn(job), whose
+    processes are started with that Job. A task asked for while another runs waits for it, unless
+    cancel_superseded: then the running one is cancelled (its ffmpeg killed), for tasks whose result
+    nobody wants once a newer one is asked for. stop() always cancels the running task. """
+    def __init__(self, name, cancel_superseded=False):
         self._cv = threading.Condition()
         self._task = None
+        self._running = None  # the Job of the task running
         self._stopped = False
+        self._name = name
+        self._cancel_superseded = cancel_superseded
         threading.Thread(target=self._loop, daemon=True, name=name).start()
 
     def request(self, fn):
         with self._cv:
             self._task = fn
+            running = self._running if self._cancel_superseded else None
             self._cv.notify()
+        if running is not None:
+            running.cancel()
 
     def stop(self):
         with self._cv:
             self._stopped = True
             self._task = None
+            running = self._running
             self._cv.notify()
+        if running is not None:
+            running.cancel()
 
     def _loop(self):
         while True:
@@ -430,12 +450,16 @@ class LatestOnly:
                 if self._stopped:
                     return
                 fn, self._task = self._task, None
+                job = self._running = Job(name=self._name)
             try:
-                fn()
+                fn(job)
             except Cancelled:
                 pass
             except Exception:
-                report_exception(*sys.exc_info(), context="frame fetch")
+                report_exception(*sys.exc_info(), context=self._name)
+            finally:
+                with self._cv:
+                    self._running = None
 
 
 # ---------------------------------------------------------------- numbers & formatting
@@ -493,6 +517,108 @@ def fmt_secs_short(t, words=False):
     if t < 59.5:
         return "{:.0f}s".format(t)
     return "{:.0f}m".format(t / 60) if t < 3570 else "{:.0f}h".format(t / 3600)
+
+
+# ---------------------------------------------------------------- times as frame numbers
+
+class Units:
+    """ how the time boxes show a time, and read a bare whole number typed in them: as seconds, or (frames) as
+    a frame number. App-wide: the Time / Frames switch in the main window's title bar sets it. """
+    frames = False
+
+
+def frame_at(t, fps, table=None):
+    """ the number (from 0) of the frame shown at t: the first one starting at or after it, as an accurate seek
+    to t gives. `table`, the video's FrameTable once it has been read, makes it exact; else it goes by `fps`. """
+    if table is not None and len(table):
+        return table.at(t)
+    return max(0, math.ceil(t * float(fps or 30) - 1e-3))
+
+
+def frame_start(k, fps, table=None, end=None):
+    """ when frame k starts; for k past the last frame in `table`, `end` (where the video ends) """
+    if table is not None and len(table):
+        k = min(max(k, 0), len(table))
+        return table.times[k] if k < len(table) else (end if end is not None else table.times[-1])
+    return max(0, k) / float(fps or 30)
+
+
+def nearest_frame_start(t, fps, table=None, end=None):
+    """ the start of the frame nearest t, or `end` (where the video ends) when that is nearer """
+    if table is not None and len(table):
+        k = table.at(t)
+        near = [table.times[j] for j in (k - 1, k) if 0 <= j < len(table)] + ([end] if end is not None else [])
+        return min(near, key=lambda x: abs(x - t))
+    fps = float(fps or 30)
+    return round(t * fps) / fps
+
+
+_NUMBER = r"[0-9]+\.?[0-9]*|\.[0-9]+"
+
+
+def read_time_text(text, fps, frames=False):
+    """ what was typed in a time box, as (sign, amount, unit): unit "f" (a number of frames) or "s" (seconds);
+    sign "+" or "-" for an amount to move by, else "". None if it isn't a time. It takes seconds (12.5, 12.5s),
+    m:s and h:m:s (1:05.5, 0:01:05.5), a timecode h:m:s:frame (0:01:05:12) and a frame number (300f, f300).
+    A bare whole number (no colon or decimal point) is a frame number when `frames`, else seconds. A comma
+    does for a decimal point. """
+    s = text.strip().lower().replace(" ", "").replace(",", ".")
+    sign = ""
+    if s[:1] in ("+", "-"):
+        sign, s = s[0], s[1:]
+    if not s:
+        return None
+    if s[0] == "f" or s[-1] == "f":
+        body = s[1:] if s[0] == "f" else s[:-1]
+        return (sign, int(body), "f") if re.fullmatch("[0-9]+", body) else None
+    if s[-1] == "s":
+        body = s[:-1]
+        return (sign, float(body), "s") if re.fullmatch(_NUMBER, body) else None
+    if ":" in s:
+        parts = s.split(":")
+        if len(parts) == 4:  # a timecode: its last part is the frame in that second
+            if not all(re.fullmatch("[0-9]+", p) for p in parts):
+                return None
+            h, m, sec, f = (int(p) for p in parts)
+            return sign, h * 3600 + m * 60 + sec + f / float(fps or 30), "s"
+        *whole, last = parts
+        if len(parts) > 3 or not all(re.fullmatch("[0-9]+", p) for p in whole) or not re.fullmatch(_NUMBER, last):
+            return None
+        v = 0
+        for p in whole:
+            v = v * 60 + int(p)
+        return sign, v * 60 + float(last), "s"
+    if not re.fullmatch(_NUMBER, s):
+        return None
+    if frames and "." not in s:
+        return sign, int(s), "f"
+    return sign, float(s), "s"
+
+
+def time_from_text(text, fps, frames=False, table=None, end=None, current=None, length=False):
+    """ the time in seconds that was typed in a time box (read_time_text), or None if it isn't one. A frame
+    number is the time that frame starts (by `table`, the video's frame times, once read; past its last frame,
+    `end`), another time the start of the nearest frame; an amount after + or - moves from `current`. A length
+    (`length`) is not a place in the video: a number of frames is that many times 1 / fps, and isn't snapped. """
+    got = read_time_text(text, fps, frames)
+    if got is None or (got[0] and current is None):
+        return None
+    sign, amount, unit = got
+    d = -1 if sign == "-" else 1
+    if length:
+        v = amount / float(fps or 30) if unit == "f" else amount
+        return current + d * v if sign else v
+    if unit == "f":
+        return frame_start(frame_at(current, fps, table) + d * amount if sign else amount, fps, table, end)
+    return nearest_frame_start(current + d * amount if sign else amount, fps, table, end)
+
+
+def time_text(t, fps, frames=False, table=None, length=False, digits=2):
+    """ a time as a time box shows it: in seconds, or (frames) as the number of the frame shown at it; a length
+    (`length`) as a number of frames """
+    if not frames:
+        return "{:.{}f}".format(t, digits)
+    return str(int(round(t * float(fps or 30)))) if length else str(frame_at(t, fps, table))
 
 
 def aspect_text(w, h):
@@ -1131,7 +1257,65 @@ DEFAULT_STAB = {
 }
 
 
+class ClipEvent(enum.Enum):
+    """ what a clip tells its listeners (Clip.listen) has changed """
+    PROBE = "probe"  # the file was read: its streams, length… are known, or it can't be used
+    EDIT = "edit"    # an edit: crop, trim, turn, mute, stabilization settings…
+    STAB = "stab"    # the stabilization analysis: started, progressed, done or failed
+    PROXY = "proxy"  # the stabilized preview: the same
+    STRIP = "strip"  # a filmstrip frame came
+    THUMB = "thumb"  # a thumbnail came (or couldn't be made)
+
+
+SPLIT_MIN = 0.05  # the shortest part a split leaves (as short as a trim may make a clip)
+
+
+@dataclasses.dataclass(frozen=True)
+class FileInfo:
+    """ what reading the file found (parse_probe): it never changes, so copies of a clip share it, and
+    background threads may read it at any time """
+    width: int = 0
+    height: int = 0
+    sar: Fraction = Fraction(1)
+    rotation: int = 0
+    fps: Fraction = None
+    duration: float = 0.0
+    start: float = 0.0  # ffmpeg's times are counted from here
+    is_image: bool = False
+    video_index: int = None
+    audio_index: int = None
+    vcodec: str = ""
+    color: dict = dataclasses.field(default_factory=dict)  # color_info: whether it is HDR, its colour space
+
+
+@dataclasses.dataclass
+class Edits:
+    """ what the user did to a clip: a copy of the clip (see Clip.duplicate) gets a copy of these """
+    crop: tuple = None  # (x, y, w, h) in pixels of the upright frame
+    trim_in: float = 0.0
+    trim_out: float = None
+    image_duration: float = 3.0
+    muted: bool = False
+    rotate: float = 0  # degrees clockwise, any angle in [0, 360)
+    hflip: bool = False  # then mirrored left-right (any other mix of turns and mirrors comes to this)
+    mirror_v: bool = False  # only for showing it: the mirror is shown as top-bottom (see view_turn)
+    stab: dict = dataclasses.field(default_factory=lambda: dict(DEFAULT_STAB))
+
+    def copy(self):
+        return dataclasses.replace(self, stab=dict(self.stab))  # (the crop is a tuple: it is never changed)
+
+
 class Clip:
+    """ a video or picture in the list: its file (path, info: FileInfo), its edits (Edits), and the work and
+    pictures made for it. The fields of info and edits read as the clip's own (clip.width, clip.trim_in…);
+    those of edits can be set the same way. Every attribute is declared here (__slots__): a misspelt one
+    fails at once instead of quietly being a new one. """
+    __slots__ = ("id", "path", "name", "state", "error", "removed", "info", "edits", "_listeners",
+                 "stab_state", "stab_progress", "stab_error", "stab_job",
+                 "proxy", "proxy_state", "proxy_progress", "proxy_job",
+                 "play_fallback", "play_failures", "play_ok",
+                 "thumb", "thumb_orient", "list_thumb", "list_thumb_for", "thumb_failed",
+                 "edit_position", "strip", "strip_requested", "strip_jobs")
     _ids = itertools.count(1)
 
     def __init__(self, path):
@@ -1142,27 +1326,10 @@ class Clip:
         self.state = 'probing'  # probing | ok | error
         self.error = None
         self.removed = False
-        self.width = self.height = 0
-        self.sar = Fraction(1)
-        self.fps = None
-        self.duration = 0.0
-        self.is_image = False
-        self.video_index = None
-        self.audio_index = None
-        self.rotation = 0
-        self.vcodec = ""
-        self.color = {}  # color_info: whether it is HDR, and its colour space
-        # edits
-        self.crop = None  # (x, y, w, h) in pixels of the upright frame
-        self.trim_in = 0.0
-        self.trim_out = None
-        self.image_duration = 3.0
-        self.muted = False
-        self.rotate = 0  # degrees clockwise, any angle in [0, 360)
-        self.hflip = False  # then mirrored left-right (any other mix of turns and mirrors comes to this)
-        self.mirror_v = False  # only for showing it: the mirror is shown as top-bottom (see view_turn)
-        self.stab = dict(DEFAULT_STAB)
-        # background work
+        self.info = FileInfo()  # until the file is read
+        self.edits = Edits()
+        self._listeners = []
+        # background work: the stabilization analysis and preview are of the kept part
         self.stab_state = 'off'  # off | analyzing | ready | error
         self.stab_progress = 0.0
         self.stab_error = None
@@ -1171,20 +1338,71 @@ class Clip:
         self.proxy_state = 'none'  # none | rendering | ready | error
         self.proxy_progress = 0.0
         self.proxy_job = None
+        # when GTK can't play the video's picture (no decoder for it, or too slow: only the sound would
+        # play), the editor plays the frames ffmpeg decodes instead
+        self.play_fallback = None  # GStreamer can't play its picture in real time: None, or why:
+                                   # "no decoder" | "too slow" | "error" (the last two only once they
+                                   # have happened PLAY_TRIES times: until then each play tries again)
+        self.play_failures = 0
+        self.play_ok = False       # GStreamer has shown it plays its picture in real time
+        # pictures
         self.thumb = None  # the whole (turned) frame; the editor draws the crop on top of it
         self.thumb_orient = (0, False)
         self.list_thumb = None  # what the list shows: cropped like the clip, from its kept part
         self.list_thumb_for = None  # the (crop, time) list_thumb was made for
         self.thumb_failed = False
         self.edit_position = None  # where the editor panel was, to return there
-        self.strip = {}  # filmstrip: key (its time in ms) -> (time, texture)
-        self.strip_requested = set()  # the keys asked for
-        self._listeners = []
+        self.strip = {}  # filmstrip: key (its time in ms, exact) -> (time, texture, exact: the frame at that
+                         # time, not the keyframe near it)
+        self.strip_requested = set()  # the keys asked for (made, or on their way)
+        self.strip_jobs = {}  # key -> the Job making it, while it is on its way
 
     def apply_probe(self, info):
-        for k, v in info.items():
-            setattr(self, k, v)
+        self.info = FileInfo(**info)
         self.state = 'ok'
+
+    def duplicate(self):
+        """ another clip of the same file: the same file info (it is shared) and a copy of the edits.
+        What is known about how it plays and the pictures already made are taken over too (they don't
+        change); everything else (background work, listeners) is its own, as new. """
+        c = Clip(self.path)
+        c.state, c.error = self.state, self.error
+        c.info = self.info
+        c.edits = self.edits.copy()
+        c.play_fallback, c.play_failures, c.play_ok = self.play_fallback, self.play_failures, self.play_ok
+        c.thumb, c.thumb_orient, c.thumb_failed = self.thumb, self.thumb_orient, self.thumb_failed
+        c.list_thumb, c.list_thumb_for = self.list_thumb, self.list_thumb_for
+        c.strip = dict(self.strip)  # only those made: the ones on their way go to this clip
+        c.strip_requested = set(c.strip)
+        return c
+
+    def drop_strip(self):
+        """ forget the filmstrip, and stop making the frames on their way """
+        for job in self.strip_jobs.values():
+            job.cancel()
+        self.strip, self.strip_requested, self.strip_jobs = {}, set(), {}
+
+    def snapshot(self):
+        """ a detached copy of the file info and edits, with the same properties (vw, orient, display_size…),
+        for work in another thread: it doesn't change while the work runs, whatever the user does """
+        c = object.__new__(Clip)
+        c.id, c.path, c.name, c.state, c.error = self.id, self.path, self.name, self.state, self.error
+        c.info, c.edits = self.info, self.edits.copy()
+        return c
+
+    def split_point(self, t):
+        """ where splitting the kept part at about t would cut: the start of the frame shown at t (each part
+        keeps at least SPLIT_MIN), or None when that is too near an end """
+        if self.is_image or self.state != 'ok':
+            return None
+        fps = float(self.fps or 30)
+        # on a frame, so the frame there begins the second part: the first one starting at or after t, as
+        # the still at t is (an accurate seek to t gives that frame), give or take a rounding error
+        t = math.ceil(t * fps - 1e-3) / fps
+        end = self.trim_out if self.trim_out is not None else self.duration
+        if t - self.trim_in < SPLIT_MIN - 1e-6 or end - t < SPLIT_MIN - 1e-6:
+            return None
+        return t
 
     @property
     def orient(self):
@@ -1272,8 +1490,27 @@ class Clip:
             self._listeners.remove(fn)
 
     def emit(self, what):
+        if not isinstance(what, ClipEvent):  # a misspelt event would reach nobody, unnoticed
+            raise TypeError("not a ClipEvent: {!r}".format(what))
         for fn in list(self._listeners):
             fn(self, what)
+
+
+def _clip_fields():
+    """ clip.width (and the other FileInfo fields) reads clip.info.width; clip.trim_in (and the other Edits
+    fields) reads and sets clip.edits.trim_in """
+    def read(part, name):
+        return lambda self: getattr(getattr(self, part), name)
+
+    def write(part, name):
+        return lambda self, v: setattr(getattr(self, part), name, v)
+    for f in dataclasses.fields(FileInfo):
+        setattr(Clip, f.name, property(read("info", f.name)))
+    for f in dataclasses.fields(Edits):
+        setattr(Clip, f.name, property(read("edits", f.name), write("edits", f.name)))
+
+
+_clip_fields()
 
 
 def file_identity(path):
@@ -1476,11 +1713,9 @@ def render_proxy(caps, spec, job, on_progress):
 
 # ---------------------------------------------------------------- frames
 
-def extract_rgb(caps, path, stream_index, t, w, h, job, accurate=True, background=False, crop=None,
-                orient=(0, False), color=None):
-    """ one frame (turned and mirrored per `orient`, then cropped to (x, y, w, h)) as raw RGB bytes
-    of exactly w x h pixels. An HDR frame (per `color`, the video's color_info) is made SDR, as it
-    would look washed out shown as it is. """
+def frame_filter(caps, w, h, orient=(0, False), color=None, crop=None):
+    """ ffmpeg filters that make a video's frames into the RGB pictures the editor shows: turned and
+    mirrored, cropped, w x h, and SDR """
     vf = "scale={}:{}:flags=area".format(w, h)
     if needs_sdr(caps, color, None):
         vf += "," + sdr_filter(color, rgb=True)  # after the scale, so only the small picture is converted
@@ -1488,6 +1723,15 @@ def extract_rgb(caps, path, stream_index, t, w, h, job, accurate=True, backgroun
         vf = "crop={2}:{3}:{0}:{1}:exact=1,".format(*crop) + vf
     if orient_filter(orient):
         vf = orient_filter(orient) + "," + vf
+    return vf
+
+
+def extract_rgb(caps, path, stream_index, t, w, h, job, accurate=True, background=False, crop=None,
+                orient=(0, False), color=None):
+    """ one frame (turned and mirrored per `orient`, then cropped to (x, y, w, h)) as raw RGB bytes
+    of exactly w x h pixels. An HDR frame (per `color`, the video's color_info) is made SDR, as it
+    would look washed out shown as it is. """
+    vf = frame_filter(caps, w, h, orient, color, crop)
     seek = ["-ss", secs(t)] if t else []
     attempts = []
     if not accurate:
@@ -1512,6 +1756,175 @@ def extract_rgb(caps, path, stream_index, t, w, h, job, accurate=True, backgroun
         if len(out) == w * h * 3:
             return out
     raise UserError("Couldn't read a frame from {}.".format(os.path.basename(path)))
+
+
+def extract_run(caps, path, stream_index, start, count, w, h, job, on_frame, orient=(0, False), color=None,
+                fps_mode=True):
+    """ `count` frames in a row, from the first one at or after `start` on (an accurate seek, as extract_rgb
+    makes, so each is the picture extract_rgb gives for its time), made as extract_rgb makes them. Each is
+    passed on as it is decoded: on_frame(time, rgb bytes) in this thread, time the frame's own (from the
+    video's start). Returns how many came: fewer than count at the video's end. """
+    vf = (frame_filter(caps, w, h, orient, color)
+          + ",metadata=mode=add:key=vc.frame:value=1,metadata=mode=print:key=vc.frame")  # prints each one's time
+    cmd = [caps.ffmpeg, "-nostdin", "-hide_banner", "-nostats", "-loglevel", "info"]
+    cmd += (["-ss", secs(start)] if start > 0 else []) + ["-i", path, "-map", "0:{}".format(stream_index),
+                                                          "-frames:v", str(count), "-vf", vf]
+    # without this, raw output is padded with copies to a constant frame rate
+    cmd += ["-fps_mode", "passthrough"] if fps_mode else ["-vsync", "0"]
+    cmd += ["-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]
+    p = job.popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    times, ended, tail, cv = [], [], deque(maxlen=40), threading.Condition()
+
+    def read_times():
+        try:
+            for raw in p.stderr:
+                line = raw.decode("utf-8", "replace")
+                m = re.search(r"\] frame:\s*\d+\s+pts:\s*\S+\s+pts_time:\s*(-?[0-9.]+(?:e[-+]?\d+)?)", line)
+                if m:
+                    with cv:
+                        times.append(round(float(m.group(1)) + max(start, 0.0), 6))  # (-ss: from there)
+                        cv.notify()
+                elif "vc.frame=" not in line:
+                    tail.append(line.rstrip())
+        finally:
+            with cv:
+                ended.append(True)
+                cv.notify()
+    reader = threading.Thread(target=read_times, daemon=True, name="frame-run-times")
+    reader.start()
+    n, size, eof = 0, w * h * 3, False
+    try:
+        while n < count:
+            data = p.stdout.read(size)
+            if len(data) < size:
+                eof = True
+                break
+            with cv:  # its time is printed before it is written; wait for the line all the same
+                cv.wait_for(lambda: len(times) > n or ended, timeout=10)
+                t = times[n] if len(times) > n else None
+            if t is None:
+                break
+            on_frame(t, data)
+            n += 1
+        if eof:
+            p.wait()
+    finally:
+        _kill(p)
+        p.wait()
+        job._release(p)
+    reader.join(5)
+    job.check()
+    if n < count and p.returncode:
+        err = "\n".join(tail)
+        if fps_mode and n == 0 and "fps_mode" in err:  # an ffmpeg older than 5.1
+            return extract_run(caps, path, stream_index, start, count, w, h, job, on_frame, orient, color, False)
+        raise UserError(ffmpeg_summary(err) or "Couldn't read frames from {}.".format(os.path.basename(path)),
+                        err + "\n\n$ " + shlex.join(cmd))
+    return n
+
+
+class FrameTable:
+    """ the times of a video's frames, exact: from the timestamps of its packets (read without decoding
+    them), counted as ffmpeg's -ss counts them (from the file's start), in the order they are shown.
+    Frames are numbered by where they are in it. """
+
+    def __init__(self, times):
+        self.times = times  # rising
+
+    def __len__(self):
+        return len(self.times)
+
+    def at(self, t):
+        """ the frame shown at t: the first one starting at or after t, as an accurate seek to t gives
+        (len(self) past the last one) """
+        return bisect.bisect_left(self.times, t - 1e-6)
+
+    def seek_time(self, k):
+        """ where to seek to for frame k: half way from the frame before, so however ffmpeg rounds the time,
+        the first frame from there on is k """
+        return 0.0 if k <= 0 else (self.times[k - 1] + self.times[k]) / 2
+
+    def frame_of(self, t):
+        """ the frame a time ffmpeg printed is of, give or take its rounding (None: none is that near) """
+        times = self.times
+        if not times:
+            return None
+        i = bisect.bisect_left(times, t)
+        k = min((j for j in (i - 1, i) if 0 <= j < len(times)), key=lambda j: abs(times[j] - t))
+        gaps = ([times[k] - times[k - 1]] if k > 0 else []) + ([times[k + 1] - times[k]] if k + 1 < len(times) else [])
+        return k if abs(t - times[k]) < min(gaps or [1.0]) / 4 else None
+
+
+def read_frame_table(caps, path, stream_index, job):
+    """ the FrameTable of a video stream, or None when its packets have no timestamps to go by. ffprobe
+    reads the packets without decoding them: quick, but it reads the whole file. """
+    out, _ = job.run([caps.ffprobe, "-v", "error", "-select_streams", str(stream_index), "-show_entries",
+                      "format=start_time:stream=time_base:packet=pts,flags", "-of", "compact", path],
+                     timeout=900, background=True)
+    tb, start, pts = None, 0.0, set()
+    for line in out.decode("utf-8", "replace").splitlines():
+        kind, _, rest = line.partition("|")
+        fields = dict(f.partition("=")[::2] for f in rest.split("|"))
+        try:
+            if kind == "packet":
+                # (D: a frame an edit list leaves out, which ffmpeg doesn't show)
+                if fields.get('pts', 'N/A') != 'N/A' and 'D' not in fields.get('flags', ''):
+                    pts.add(int(fields['pts']))
+            elif kind == "stream":
+                tb = Fraction(fields['time_base'])
+            elif kind == "format" and fields.get('start_time', 'N/A') != 'N/A':
+                start = float(fields['start_time'])
+        except (ValueError, ZeroDivisionError):
+            continue
+    if not tb or len(pts) < 2:
+        return None
+    num, den = tb.numerator, tb.denominator
+    times = [p * num / den - start for p in sorted(pts)]
+    return FrameTable([t for t in times if t >= -1e-6])
+
+
+_frame_tables = collections.OrderedDict()  # (file identity, stream) -> FrameTable, None (none to be had), or
+#                                            while it is being read, the [on_ready] waiting for it. Main thread.
+FRAME_TABLES_KEPT = 16
+
+
+def frame_table(caps, path, stream_index, on_ready=None):
+    """ the FrameTable of a video stream once it has been read, else None: it is read in the background (once
+    per file), and on_ready(table) is called on the main thread when it has been """
+    if not caps.ffprobe:
+        return None
+    key = (file_identity(path), stream_index)
+    have = _frame_tables.get(key, ())
+    if isinstance(have, list):
+        if on_ready is not None and on_ready not in have:
+            have.append(on_ready)
+        return None
+    if have != ():
+        _frame_tables.move_to_end(key)
+        return have
+    _frame_tables[key] = [on_ready] if on_ready is not None else []
+
+    def work():
+        table = None
+        try:
+            table = read_frame_table(caps, path, stream_index, Job(name="frame times"))
+        except (UserError, Cancelled) as e:
+            log("couldn't read the frame times of {}: {}".format(os.path.basename(path), e))
+        except Exception:
+            report_exception(*sys.exc_info(), context="frame times")
+        idle(_frame_table_read, key, table)
+    threading.Thread(target=work, daemon=True, name="frame-times").start()
+    return None
+
+
+def _frame_table_read(key, table):
+    waiting = _frame_tables.get(key)
+    _frame_tables[key] = table
+    _frame_tables.move_to_end(key)
+    for old in [k for k, v in _frame_tables.items() if not isinstance(v, list)][:-FRAME_TABLES_KEPT]:
+        del _frame_tables[old]
+    for cb in waiting if isinstance(waiting, list) else []:
+        cb(table)
 
 
 def frame_size(w, h, max_side):
@@ -1805,8 +2218,9 @@ HELP = """Usage: {prog} [OPTIONS] [FILES or FOLDERS...]
 Join video clips and still images into one video, with per-clip crop,
 trim, stabilization and mute. Opens a window; files can also be added there.
 
-  --split        split each video at its cuts instead (also when this script's
-                 name contains "split", e.g. a link named "Split video")
+  --split        open the first video in the Split tab, to split it at its cuts
+                 (also when this script's name contains "split", e.g. a link
+                 named "Split video")
   --check        print what the installed ffmpeg supports and exit
   --version      print the version and exit
   -h, --help     show this help
@@ -1922,6 +2336,11 @@ scrolledwindow.scroll-shade > undershoot.bottom {
 .hint { font-size: smaller; opacity: 0.7; }
 .frameview { background-color: #1e1e1e; }
 .drop-zone { border: 2px dashed alpha(currentColor, 0.25); border-radius: 12px; padding: 12px 12px 12px 18px; }
+/* Original / Stabilized: the chosen view in the accent colour. The theme only shades it darker, which
+   reads as the unchosen one beside a paler, greyed-out (disabled) "Stabilized" */
+.mode-switch > button.toggle:checked { background-color: @vc_accent; color: white; }
+.mode-switch > button.toggle:checked:hover { background-color: shade(@vc_accent, 1.08); }
+.mode-switch > button.toggle:checked:active { background-color: shade(@vc_accent, 0.92); }
 """
 
 
@@ -1953,6 +2372,20 @@ def draw_checker(snap, rect, tile=10):
     snap.pop()
 
 
+def draw_hatch(snap, rect, color, spacing=7, width=2):
+    """ diagonal stripes over rect: the sign for "cut off, not in the video" """
+    x, y, w, h = rect.get_x(), rect.get_y(), rect.get_width(), rect.get_height()
+    snap.push_clip(rect)
+    snap.save()
+    snap.translate(P(x + w / 2, y + h / 2))
+    snap.rotate(45)
+    reach = int(w + h)
+    for k in range(-reach, reach, spacing):
+        snap.append_color(C(color), R(k, -reach, width, 2 * reach))
+    snap.restore()
+    snap.pop()
+
+
 def load_css(provider, css):
     """ GTK 4.12 has load_from_string; before that load_from_data, which takes bytes in older bindings
     (Ubuntu 22.04's GTK 4.6) and a string with its length in newer ones """
@@ -1976,8 +2409,92 @@ def idle(fn, *args):
     GLib.idle_add(cb)
 
 
+class Quiet:
+    """ held (`with self.updating:`) while code sets widgets to match the model, so the handlers that
+    check it (`if self.updating: return`) don't take those changes for the user's. It nests, and is let
+    go however the block ends. """
+    def __init__(self):
+        self.depth = 0
+
+    def __enter__(self):
+        self.depth += 1
+        return self
+
+    def __exit__(self, *exc):
+        self.depth -= 1
+
+    def __bool__(self):
+        return self.depth > 0
+
+
 def rgb_texture(w, h, data):
     return Gdk.MemoryTexture.new(w, h, Gdk.MemoryFormat.R8G8B8, GLib.Bytes.new(data), w * 3)
+
+
+class FrameCache:
+    """ pictures of frames (textures), the `limit` used last kept. With a name, it fetches them too: in a
+    LatestOnly worker of that name, so a newer request replaces the one waiting (and, with
+    cancel_superseded, stops the one under way). Lives on the main thread; only fetch_one runs in the
+    worker. """
+
+    def __init__(self, limit, name=None, cancel_superseded=False):
+        self.limit = limit
+        self.pictures = collections.OrderedDict()  # key -> texture, the one used last at the end
+        self.worker = LatestOnly(name, cancel_superseded=cancel_superseded) if name else None
+        self.wanted = None  # the keys of the newest request, while it is wanted
+        self.closed = False
+
+    def get(self, key):
+        tex = self.pictures.get(key)
+        if tex is not None:
+            self.pictures.move_to_end(key)
+        return tex
+
+    def put(self, key, tex):
+        self.pictures[key] = tex
+        self.pictures.move_to_end(key)
+        while len(self.pictures) > self.limit:
+            self.pictures.popitem(last=False)
+        return tex
+
+    def request(self, items, fetch_one, on_ready):
+        """ fetch the pictures of items [(key, what fetch_one needs to make it)] that aren't here yet, in
+        that order. fetch_one(job, arg) runs in the worker and returns (w, h, rgb bytes); on_ready(key,
+        texture) is called on the main thread as each comes. Asked for the same keys again, it carries on;
+        a newer request makes it stop before the next picture. """
+        keys = [k for k, _ in items]
+        if keys == self.wanted:
+            return
+        self.wanted = keys
+        todo = [(k, arg) for k, arg in items if k not in self.pictures]
+        if not todo:
+            return
+
+        def task(job):
+            for key, arg in todo:
+                if self.wanted is not keys:  # (asked for something else meanwhile)
+                    return
+                try:
+                    w, h, data = fetch_one(job, arg)
+                except UserError:
+                    continue
+                idle(self._ready, key, w, h, data, on_ready)
+        self.worker.request(task)
+
+    def _ready(self, key, w, h, data, on_ready):
+        if not self.closed:
+            on_ready(key, self.put(key, rgb_texture(w, h, data)))
+
+    def forget(self):
+        """ what was asked for isn't wanted any more: the worker stops before its next picture """
+        self.wanted = None
+
+    def stop(self):
+        """ for good: the work under way is stopped, and nothing more comes """
+        self.closed = True
+        self.wanted = None
+        if self.worker is not None:
+            self.worker.stop()
 
 
 def label(text="", xalign=0.0, css=None, wrap=False, **kw):
@@ -2016,6 +2533,130 @@ def spin(lo, hi, step, digits=0, value=None, cb=None, width=None):
     if cb:
         s.connect("value-changed", lambda *_: cb())
     return s
+
+
+class TimeBox(Gtk.Box):
+    """ a number box for a time in a video, or a length of time (`length`). It shows seconds, or a frame number
+    (a number of frames) while Units.frames, and takes either typed: see time_from_text. − and + and the ↑ ↓
+    keys move it a frame (with Shift, ten); a length shown in seconds moves by `step` instead. frames() gives
+    (fps, the video's FrameTable or None), asked each time, so the box goes by the frames' times once they are
+    known. on_change() is called when the value changes, as a SpinButton's value-changed; on_typing(value,
+    text) while something is typed (value None: not understood), and on_typing(None, None) once it is done.
+    (Not a SpinButton: from Python, its "input" signal can't hand back the value read.) """
+
+    def __init__(self, lo, hi, value=None, on_change=None, frames=None, length=False, step=None, digits=2,
+                 width=8, on_typing=None):
+        super().__init__()
+        self.add_css_class("linked")
+        self.lo, self.hi = lo, hi
+        self.value = min(max(lo, value if value is not None else lo), hi)
+        self.on_change, self.on_typing = on_change, on_typing
+        self.frames = frames or (lambda: (30.0, None))
+        self.length, self.step_secs, self.digits = length, step, digits
+        self.showing = False  # the text is being set, not typed
+        self.typed = False    # the text was typed, and not yet taken
+        self.entry = Gtk.Entry(width_chars=width)
+        self.entry.connect("activate", lambda *_: self.commit())
+        self.entry.connect("changed", lambda *_: self._changed())
+        focus = Gtk.EventControllerFocus()
+        focus.connect("leave", lambda *_: self.commit(leaving=True))
+        self.entry.add_controller(focus)
+        keys = Gtk.EventControllerKey()
+        keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        keys.connect("key-pressed", self._key)
+        self.entry.add_controller(keys)
+        self.append(self.entry)
+        for icon, n, tip in (("list-remove-symbolic", -1, "Back a frame (↓)"),
+                             ("list-add-symbolic", 1, "On a frame (↑)")):
+            b = Gtk.Button(icon_name=icon, focus_on_click=False, tooltip_text=tip)
+            b.connect("clicked", lambda *_, n=n: (self.commit(), self.step(n)))
+            self.append(b)
+        self._show_value()
+
+    def get_value(self):
+        return self.value
+
+    def set_value(self, v):
+        v = min(max(self.lo, v), self.hi)
+        changed = v != self.value
+        self.value, self.typed = v, False
+        self._show_value()
+        if changed and self.on_change:
+            self.on_change()
+
+    def set_range(self, lo, hi):
+        self.lo, self.hi = lo, hi
+        self.set_value(self.value)
+
+    def refresh(self):
+        """ show the value again: the units, or the frames' times, changed """
+        if not self.typed:
+            self._show_value()
+
+    def step(self, n):
+        fps, table = self.frames()
+        fps = float(fps or 30)
+        if not self.length:
+            self.set_value(frame_start(frame_at(self.value, fps, table) + n, fps, table, end=self.hi))
+        elif Units.frames or not self.step_secs:
+            self.set_value((round(self.value * fps) + n) / fps)
+        else:
+            self.set_value(self.value + n * self.step_secs)
+
+    def parse(self):
+        """ the value the text typed gives, or None """
+        fps, table = self.frames()
+        v = time_from_text(self.entry.get_text(), fps, Units.frames, table, end=self.hi, current=self.value,
+                           length=self.length)
+        return None if v is None else min(max(self.lo, v), self.hi)
+
+    def commit(self, leaving=False):
+        """ take what was typed (Enter, or the focus leaving). Enter on what can't be read keeps it, marked,
+        to be put right; leaving puts the value back. """
+        if not self.typed:
+            return
+        v = self.parse()
+        if v is None and not leaving:
+            self.entry.add_css_class("error")
+            return
+        self.typed = False
+        self.entry.remove_css_class("error")
+        if self.on_typing:
+            self.on_typing(None, None)
+        if v is None:
+            self._show_value()
+        else:
+            self.set_value(v)
+            self._show_value()  # (as it is shown, though the value is the same: 1:05 becomes 65.00)
+
+    def _show_value(self):
+        fps, table = self.frames()
+        self.showing = True
+        self.entry.set_text(time_text(self.value, fps, Units.frames, table, self.length, self.digits))
+        self.showing = False
+
+    def _changed(self):
+        if self.showing:
+            return
+        self.typed = True
+        self.entry.remove_css_class("error")
+        if self.on_typing:
+            self.on_typing(self.parse(), self.entry.get_text())
+
+    def _key(self, ctrl, keyval, keycode, state):
+        n = 10 if state & Gdk.ModifierType.SHIFT_MASK else 1
+        if keyval in (Gdk.KEY_Up, Gdk.KEY_KP_Up, Gdk.KEY_Down, Gdk.KEY_KP_Down):
+            self.commit(leaving=True)
+            self.step(n if keyval in (Gdk.KEY_Up, Gdk.KEY_KP_Up) else -n)
+        elif keyval == Gdk.KEY_Escape and self.typed:
+            self.typed = False
+            self.entry.remove_css_class("error")
+            self._show_value()
+            if self.on_typing:
+                self.on_typing(None, None)
+        else:
+            return False
+        return True
 
 
 def typing_in(widget):
@@ -2233,6 +2874,7 @@ class FrameView(Gtk.Widget):
         self.src_w = self.src_h = 0
         self.sar = 1.0
         self.texture = None
+        self.blank = False   # the still is of another time than the playhead's: a checkerboard instead
         self.paintable = None
         self.paintable_orient = (0, False)  # textures arrive turned and mirrored; a playing video is done here
         self.paintable_natural = None  # (w, h) of the video before turning, in square pixels
@@ -2274,7 +2916,14 @@ class FrameView(Gtk.Widget):
     def set_texture(self, texture):
         self._set_paintable(None)
         self.texture = texture
+        self.blank = False
         self.queue_draw()
+
+    def set_blank(self, blank):
+        """ hide the still (the crop stays), when it is known to be the wrong frame """
+        if blank != self.blank:
+            self.blank = blank
+            self.queue_draw()
 
     def set_paintable(self, paintable):
         self._set_paintable(paintable)
@@ -2556,7 +3205,7 @@ class FrameView(Gtk.Widget):
             snap.translate(P(-pw / 2, -ph / 2))
             self.paintable.snapshot(snap, pw, ph)
             snap.restore()
-        elif self.texture is not None:
+        elif self.texture is not None and not self.blank:
             if self.nearest:
                 f = Gsk.ScalingFilter.NEAREST if nearest else Gsk.ScalingFilter.TRILINEAR
                 snap.append_scaled_texture(self.texture, f, rect)
@@ -2724,16 +3373,23 @@ class FrameView(Gtk.Widget):
 
 # ---------------------------------------------------------------- timeline (scrubber + filmstrip)
 
+STRIP_COUNT = 24  # filmstrip frames over the whole clip, and again over the kept part when it is trimmed
+
+
 class Timeline(Gtk.Widget):
     """ the clip's filmstrip with the kept part marked, and the scrubber: an outlined box to drag.
     Clicking elsewhere jumps there. While the pointer is over it, on_preview(t, x) is told the time
-    and place it points at (or None, None when it leaves), for the enlarged frames either side.
-    The start and end of the kept part are handles: a click selects one (its frames are previewed
-    until it is let go, and the arrow keys move it a frame, Shift: 10), a drag moves it; either way
+    and place it points at (or None, None when it leaves), for the enlarged frames either side; for a
+    trim handle's frames it is also told handle="in" or "out".
+    The start and end of the kept part are handles: a click selects one (until it is let go its frames
+    are previewed while the pointer is over the timeline or after the arrow keys move it a frame,
+    Shift: 10), a drag moves it; either way
     on_trim("in" or "out", t) is told where it should go. """
     HANDLE = 8  # how close (in px) to a start or end line a press must be to take hold of it
     SLOP = 6    # how far a press on a handle must move before it drags: a click only selects
     CUT = 30    # px: the band a part cut off an end is squeezed into
+    GRAB = 2 * HANDLE + 12  # px: the narrowest the scrubber gets: on a handle it still has 6 px each side to grab
+    ZOOM_MS = 250  # how long the timeline takes to zoom to a changed trim
 
     def __init__(self, on_seek, on_preview, on_trim):
         super().__init__()
@@ -2741,9 +3397,11 @@ class Timeline(Gtk.Widget):
         self.set_size_request(200, 56)
         self.set_focusable(True)
         self.on_seek, self.on_preview, self.on_trim = on_seek, on_preview, on_trim
+        self.frame_step = None  # (t, n) -> the time n frames on from the one at t, when the frames' times are known
         self.fps = 30.0
         self.selected = None  # "in" or "out": the trim handle the arrow keys move
         self.selected_by = None  # "timeline", or "spin" while its number box has the focus
+        self.keyed = False  # the arrow keys have moved the selected handle since the pointer left
         self.handle_drag = None  # while pressing on a handle: {"x0": its line then, "moving": past SLOP}
         self.duration = 0.0
         self.position = 0.0
@@ -2754,6 +3412,11 @@ class Timeline(Gtk.Widget):
         self.hover_x = None
         self.drag_offset = None  # while dragging: from the pointer to the middle of the box
         self.frozen = None  # while a handle is dragged: the _layout() from when it began
+        self.zoom = None  # while zooming to a changed trim: {"from": the _layout() then, "t0", "p": 0..1}
+        self.zoom_tick = None
+        self.marks = []  # split points to show on it: [(time, "auto" or "manual")]
+        self.followers = []  # widgets drawn on its scale (the Split tab's graph): redrawn with it
+        self.connect("unmap", lambda *_: self._zoom_done(quiet=True))
         drag = Gtk.GestureDrag()
         drag.connect("drag-begin", self._drag_begin)
         drag.connect("drag-update", self._drag_update)
@@ -2774,26 +3437,76 @@ class Timeline(Gtk.Widget):
         self.connect("query-tooltip", self._tooltip)
 
     def _layout(self):
-        """ where times go: (a, b, ka, kb, W). The kept part a..b is spread over ka..kb, inset by half the
-        box from where it ends, so the box is always wholly inside the timeline and can be grabbed even
-        at the start or end of the kept part. A part cut off an end is squeezed into a band of CUT px
-        there (0..ka, kb..W), so trimming zooms in on what is kept. While a handle is dragged this stays
-        as it was when the drag began, so the handle keeps up with the pointer. """
+        """ where times go: (a, b, ka, kb, m, W). The kept part a..b is spread over ka..kb, inset by half
+        the box (m) from where it ends, so the box is always wholly inside the timeline and can be grabbed
+        even at the start or end of the kept part. A part cut off an end is squeezed into a band of CUT px
+        there (0..ka, kb..W), so trimming zooms in on what is kept. The box is one frame wide, or GRAB px
+        if a frame is narrower than that. While a handle is dragged this stays as it was when the drag
+        began, so the handle keeps up with the pointer; after a trim it moves to the new one over ZOOM_MS,
+        so the zoom can be seen. """
         W = self.get_width()
         if self.frozen is not None and self.frozen[-1] == W:
             return self.frozen
-        m = self.box_half()
+        to = self._target_layout()
+        z = self.zoom
+        if z is None or z["from"][-1] != W:
+            return to
+        e = 1 - (1 - z["p"]) ** 3  # eased out
+        return tuple(f + (t - f) * e for f, t in zip(z["from"][:-1], to[:-1])) + (W,)
+
+    def _target_layout(self):
+        """ _layout() for the trim as it is now, without zooming to it """
+        W = self.get_width()
         a, b = self.trim_in, self._trim_t("out")
         band = min(self.CUT, W * 0.12)
         left = band if a > 0.001 else 0.0
         right = band if b < self.duration - 0.001 else 0.0
-        return a, b, left + m, max(left + m + 1, W - right - m), W
+        # n frames over ka..kb, with half a box either side: a box of one frame is room / (n + 1)
+        room = max(0.0, W - left - right)
+        m = max(self.GRAB, room / (max(0.0, b - a) * self.fps + 1)) / 2
+        return a, b, left + m, max(left + m + 1, W - right - m), m, W
+
+    def _zoom_from(self, shown):
+        """ move from the layout `shown` to the one for the trim now, over ZOOM_MS """
+        if not self.get_mapped() or self.get_width() <= 0 or shown == self._target_layout():
+            return
+        self.zoom = {"from": shown, "t0": None, "p": 0.0}
+        if self.zoom_tick is None:
+            self.zoom_tick = self.add_tick_callback(self._zoom_step)
+        self.queue_draw()
+
+    def _zoom_step(self, widget, clock):
+        z = self.zoom
+        if z is None:
+            self.zoom_tick = None
+            return GLib.SOURCE_REMOVE
+        now = clock.get_frame_time()
+        if z["t0"] is None:
+            z["t0"] = now
+        z["p"] = min(1.0, (now - z["t0"]) / (self.ZOOM_MS * 1000.0))
+        self.queue_draw()
+        if z["p"] < 1.0:
+            return GLib.SOURCE_CONTINUE
+        self.zoom_tick = None
+        self._zoom_done()
+        return GLib.SOURCE_REMOVE
+
+    def _zoom_done(self, quiet=False):
+        if self.zoom_tick is not None:
+            self.remove_tick_callback(self.zoom_tick)
+            self.zoom_tick = None
+        if self.zoom is not None:
+            self.zoom = None
+            if quiet:
+                return
+            self._update_cursor()
+            self._update_preview()  # what is under the pointer (or where the handle is) has moved
+            self.queue_draw()
 
     def _cut_bands(self):
         """ the bands the cut-off ends are squeezed into, from the end of the timeline to the kept part:
         [(x0, x1, seconds cut, "start" or "end")] """
-        a, b, ka, kb, W = self._layout()
-        m = self.box_half()
+        a, b, ka, kb, m, W = self._layout()
         bands = []
         if ka > m + 0.5:
             bands.append((0.0, ka, a, "start"))
@@ -2801,27 +3514,36 @@ class Timeline(Gtk.Widget):
             bands.append((kb, W, self.duration - b, "end"))
         return bands
 
+    def queue_draw(self):
+        Gtk.Widget.queue_draw(self)
+        for w in self.followers:
+            w.queue_draw()
+
     def _x(self, t):
+        return self._x_in(self._layout(), t)
+
+    def _x_in(self, L, t):
+        """ _x(t) for the layout L: to place many times at once """
+        a, b, ka, kb, m, W = L
         if self.duration <= 0:
-            return self.box_half()
-        a, b, ka, kb, W = self._layout()
+            return m
         if t < a:
-            return ka * max(t, 0.0) / a if ka > self.box_half() + 0.5 else ka
+            return ka * max(t, 0.0) / a if ka > m + 0.5 else ka
         if t > b:
             rest = self.duration - b
-            return kb + (W - kb) * min(t - b, rest) / rest if W - kb > self.box_half() + 0.5 else kb
+            return kb + (W - kb) * min(t - b, rest) / rest if W - kb > m + 0.5 else kb
         return ka + (t - a) / (b - a) * (kb - ka) if b > a else ka
 
     def _t(self, x):
-        a, b, ka, kb, W = self._layout()
+        a, b, ka, kb, m, W = self._layout()
         if x < ka:
-            return a * max(x, 0.0) / ka if ka > self.box_half() + 0.5 else a
+            return a * max(x, 0.0) / ka if ka > m + 0.5 else a
         if x > kb:
-            return b + (self.duration - b) * min(x - kb, W - kb) / (W - kb) if W - kb > self.box_half() + 0.5 else b
+            return b + (self.duration - b) * min(x - kb, W - kb) / (W - kb) if W - kb > m + 0.5 else b
         return a + (x - ka) / max(1e-9, kb - ka) * (b - a)
 
     def box_half(self):
-        return max(7, min(self.get_height() * self.aspect * 0.6, 90)) / 2
+        return self._layout()[4]
 
     def _box(self):
         px = self._x(self.position)
@@ -2841,13 +3563,14 @@ class Timeline(Gtk.Widget):
         return which if d[which] <= self.HANDLE else None
 
     def select(self, which, by="timeline"):
-        """ select a trim handle (None: none). While one is, the preview shows its frames. """
+        """ select a trim handle (None: none). While one is, the preview shows its frames (see
+        _update_preview). """
         self.selected_by = by if which else None
-        if which == self.selected:
-            return
-        self.selected = which
-        self._update_preview()
-        self.queue_draw()
+        self.keyed = False
+        if which != self.selected:
+            self.selected = which
+            self.queue_draw()
+        self._update_preview()  # also when only `by` changed: that decides whether the preview shows
 
     def unselect(self, which, by):
         """ let go of the handle `by` selected, unless something else has selected one since """
@@ -2855,8 +3578,12 @@ class Timeline(Gtk.Widget):
             self.select(None)
 
     def _update_preview(self):
-        if self.selected:
-            self.on_preview(self._trim_t(self.selected), self._trim_x(self.selected))
+        # a selected handle's frames show while it is dragged, the pointer is over the timeline, its number
+        # box has the focus or the arrow keys have moved it since the pointer left; otherwise the preview
+        # goes when the pointer leaves, so it isn't left covering the picture after a handle is clicked
+        if self.selected and (self.hover_x is not None or self.handle_drag is not None
+                              or self.selected_by == "spin" or self.keyed):
+            self.on_preview(self._trim_t(self.selected), self._trim_x(self.selected), handle=self.selected)
         elif self.hover_x is not None and self.drag_offset is None:
             self.on_preview(self._t(self.hover_x), self.hover_x)
         else:
@@ -2874,7 +3601,10 @@ class Timeline(Gtk.Widget):
         if keyval not in (Gdk.KEY_Left, Gdk.KEY_Right):
             return False
         frames = (10 if state & Gdk.ModifierType.SHIFT_MASK else 1) * (-1 if keyval == Gdk.KEY_Left else 1)
-        self._move_handle(self._trim_t(self.selected) + frames / self.fps)
+        self.keyed = True  # show where it is now, even with the pointer elsewhere
+        t = self._trim_t(self.selected)
+        to = self.frame_step(t, frames) if self.frame_step else None
+        self._move_handle(to if to is not None else t + frames / self.fps)
         return True
 
     def _drag_begin(self, g, x, y):
@@ -2912,7 +3642,9 @@ class Timeline(Gtk.Widget):
     def _drag_end(self, g, dx, dy):
         self.drag_offset = None
         self.handle_drag = None
-        self.frozen = None  # now zoom in on the new kept part
+        shown, self.frozen = self.frozen, None  # now zoom in on the new kept part
+        if shown is not None:
+            self._zoom_from(shown)
         self._update_cursor()
         self._update_preview()
         self.queue_draw()
@@ -2941,6 +3673,7 @@ class Timeline(Gtk.Widget):
 
     def _leave(self, ctrl):
         self.hover_x = None
+        self.keyed = False
         if self.drag_offset is None and self.handle_drag is None:
             self._update_preview()
         self.queue_draw()
@@ -2959,10 +3692,15 @@ class Timeline(Gtk.Widget):
         self.set_cursor_from_name(name)
 
     def update(self, **kw):
-        moved = self.selected and any(k in kw and kw[k] != getattr(self, k) for k in ("trim_in", "trim_out"))
+        trimmed = any(k in kw and kw[k] != getattr(self, k) for k in ("trim_in", "trim_out"))
+        # a new trim of the same clip zooms to it (unless a handle is being dragged: that waits for the end)
+        shown = (self._layout() if trimmed and self.frozen is None and self.duration > 0
+                 and kw.get("duration", self.duration) == self.duration else None)
         for k, v in kw.items():
             setattr(self, k, v)
-        if moved:
+        if shown is not None:
+            self._zoom_from(shown)
+        if trimmed and self.selected:
             self._update_preview()
         self.queue_draw()
 
@@ -2971,18 +3709,30 @@ class Timeline(Gtk.Widget):
         snap.append_color(C("#111"), R(0, 0, W, H))
         if self.duration <= 0:
             return
-        a, b, ka, kb, _ = self._layout()
-        if self.strip:  # the filmstrip, over the part zoomed in on, from its start
-            tile = max(8, H * self.aspect)
-            frames = sorted(self.strip.values(), key=lambda f: f[0])
-            times = [f[0] for f in frames]
-            snap.push_clip(R(ka, 0, kb - ka, H))
-            for i in range(int(math.ceil((kb - ka) / tile))):
-                t = self._t(min(ka + (i + 0.5) * tile, kb))
-                j = bisect.bisect_left(times, t)
-                near = min((k for k in (j - 1, j) if 0 <= k < len(frames)), key=lambda k: abs(times[k] - t))
-                snap.append_texture(frames[near][1], R(ka + i * tile, 0, tile, H))
-            snap.pop()
+        a, b, ka, kb, _, _ = self._layout()
+        # the filmstrip, over the part zoomed in on, from its start. A tile only shows a frame from its own
+        # stretch of time; until one comes (a new trim zooms in on frames not made yet) it is a checkerboard,
+        # not a frame from elsewhere that is known to be wrong. Zoomed in, only exact frames will do: the
+        # quick ones of the whole clip are the keyframe before their time, which can be far off at that scale
+        # (while zooming to a new trim they will do: it is over in a moment, and checkerboards would flicker)
+        tile = max(8, H * self.aspect)
+        zoomed = (a > 0.001 or b < self.duration - 0.001) and self.zoom is None
+        frames = sorted((f for f in self.strip.values() if f[2] or not zoomed), key=lambda f: f[0])
+        times = [f[0] for f in frames]
+        per_tile = tile / max(1.0, kb - ka) * (b - a)
+        tol = 0.5 * max(per_tile, (b - a) / STRIP_COUNT) + 0.002
+        snap.push_clip(R(ka, 0, kb - ka, H))
+        for i in range(int(math.ceil((kb - ka) / tile))):
+            t = self._t(min(ka + (i + 0.5) * tile, kb))
+            j = bisect.bisect_left(times, t)
+            near = min((k for k in (j - 1, j) if 0 <= k < len(frames)), key=lambda k: abs(times[k] - t),
+                       default=None)
+            box = R(ka + i * tile, 0, tile, H)
+            if near is not None and abs(times[near] - t) <= tol:
+                snap.append_texture(frames[near][1], box)
+            else:
+                draw_checker(snap, box, tile=6)
+        snap.pop()
         x_in = self._x(self.trim_in)
         x_out = self._x(self.trim_out if self.trim_out is not None else self.duration)
         shade = C("rgba(0,0,0,0.65)")
@@ -2992,6 +3742,12 @@ class Timeline(Gtk.Widget):
             self._draw_cut_band(snap, x0, x1, H, secs, end)
         snap.append_color(C("#ffd400"), R(x_in, 0, x_out - x_in, 2))
         snap.append_color(C("#ffd400"), R(x_in, H - 2, x_out - x_in, 2))
+        L = self._layout()
+        for t, kind in self.marks:  # split points (in the Split tab)
+            if a < t < b:
+                mx = self._x_in(L, t)
+                snap.append_color(C("rgba(0,0,0,0.7)"), R(mx - 1.5, 0, 3, H))
+                snap.append_color(C("#4fd1ff") if kind == "manual" else C("#ffd400"), R(mx - 0.5, 0, 1, H))
         x0, x1 = self._box()
         hovered = self._handle_at(self.hover_x) if self.hover_x is not None and self.drag_offset is None else None
         if self.hover_x is not None and self.drag_offset is None and not hovered and not x0 <= self.hover_x <= x1:
@@ -3023,16 +3779,8 @@ class Timeline(Gtk.Widget):
         """ a band standing for a part cut off the start or end: diagonal stripes, a zigzag where it meets
         the kept part (the timeline is broken there: its scale changes), and how long the cut part is """
         w = x1 - x0
-        snap.push_clip(R(x0, 0, w, H))
         snap.append_color(C("#1a1a1a"), R(x0, 0, w, H))
-        snap.save()
-        snap.translate(P(x0 + w / 2, H / 2))
-        snap.rotate(45)
-        reach = int(w + H)
-        for k in range(-reach, reach, 7):
-            snap.append_color(C("rgba(255,255,255,0.13)"), R(k, -reach, 2, 2 * reach))
-        snap.restore()
-        snap.pop()
+        draw_hatch(snap, R(x0, 0, w, H), "rgba(255,255,255,0.13)")
         # the part nearest the kept part is under the scrubber when it is at that end: the zigzag and the
         # length go in the rest
         m = self.box_half()
@@ -3076,12 +3824,14 @@ class ScrubPreview(Gtk.Widget):
         self.timeline = timeline  # it sits just above this, centred on the pointer
         self.x = 0
         self.aspect = 16 / 9
-        self.middle = None  # (texture, caption)
+        self.middle = None  # (texture, caption, cut out?)
         self.before = []    # (texture, cut out?) oldest first; texture False: past the start of the clip
         self.after = []     # likewise; False: past the end
+        self.hatch = False  # stripe the frames that are cut out (not for a trim handle's frames)
 
-    def show_at(self, x, aspect, middle, before, after):
+    def show_at(self, x, aspect, middle, before, after, hatch=False):
         self.x, self.aspect, self.middle, self.before, self.after = x, aspect, middle, before, after
+        self.hatch = hatch
         self.set_visible(True)
         self.queue_draw()
 
@@ -3104,7 +3854,7 @@ class ScrubPreview(Gtk.Widget):
         return th
 
     @staticmethod
-    def _frame(snap, texture, x, y, w, h, cut=False):
+    def _frame(snap, texture, x, y, w, h, cut=False, hatch=False):
         if texture is False:  # nothing there: before the start or after the end of the clip
             line = C("rgba(255,255,255,0.25)")
             for r in (R(x, y, w, 1), R(x, y + h - 1, w, 1), R(x, y, 1, h), R(x + w - 1, y, 1, h)):
@@ -3116,6 +3866,10 @@ class ScrubPreview(Gtk.Widget):
             snap.append_texture(texture, R(x, y, w, h))
         if cut:  # trimmed away: shown dim, like on the timeline
             snap.append_color(C("rgba(0,0,0,0.6)"), R(x, y, w, h))
+        if hatch:  # and striped, like the timeline's cut-off bands
+            s = max(8, int(min(w, h) / 12))
+            draw_hatch(snap, R(x, y, w, h), "rgba(0,0,0,0.55)", spacing=s, width=s / 3)
+            draw_hatch(snap, R(x, y, w, h), "rgba(255,255,255,0.35)", spacing=s, width=1)
 
     def do_snapshot(self, snap):
         if self.middle is None:
@@ -3146,13 +3900,13 @@ class ScrubPreview(Gtk.Widget):
 
         xs = x0
         for texture, cut in self.before:
-            self._frame(snap, texture, xs, ys, ws, hs, cut)
+            self._frame(snap, texture, xs, ys, ws, hs, cut, hatch=cut and self.hatch)
             xs += ws + self.GAP
         self._caption(snap, "\u2190 {:g} s before".format(self.SPAN), x0, ys, strip, above=True)
 
         xm = x0 + strip + self.SEP
-        texture, caption = self.middle
-        self._frame(snap, texture, xm, ym, wm, hm)
+        texture, caption, cut = self.middle
+        self._frame(snap, texture, xm, ym, wm, hm, hatch=cut and self.hatch)  # large: striped, not dimmed
         for rx, ry, rw, rh in ((xm - 2, ym - 2, wm + 4, 2), (xm - 2, ym + hm, wm + 4, 2),
                                (xm - 2, ym, 2, hm), (xm + wm, ym, 2, hm)):
             snap.append_color(C("white"), R(rx, ry, rw, rh))
@@ -3161,7 +3915,7 @@ class ScrubPreview(Gtk.Widget):
         xa = xm + wm + self.SEP
         xs = xa
         for texture, cut in self.after:
-            self._frame(snap, texture, xs, ys, ws, hs, cut)
+            self._frame(snap, texture, xs, ys, ws, hs, cut, hatch=cut and self.hatch)
             xs += ws + self.GAP
         self._caption(snap, "{:g} s after \u2192".format(self.SPAN), xa, ys, strip, above=True)
 
@@ -3184,30 +3938,846 @@ def fit_to_screen(win, width, height, near=None):
     win.set_default_size(width, height)
 
 
+class StillFrames:
+    """ the sharp still frame of the editor's playhead while it isn't playing: taken by ffmpeg from the clip
+    (or from its stabilized preview), only the newest one asked for. A picture of another time than the
+    playhead's gives way to a checkerboard if the right one takes long, so a wrong frame is never shown
+    for long. Used by ClipEditor (ed), whose view it draws in.
+    Once the times of the video's frames are known (its FrameTable), frames are found by their number, so
+    each is exactly the one shown at the playhead, and stepping goes from one frame to the next, however
+    unevenly they are spaced. Then too, once a still has come, the frames around it are decoded (a run of
+    them, in one go), so stepping a frame or two shows the next one at once; stepping on, the next run is
+    fetched before it is needed. """
+
+    NEAR = 9                 # frames in a run: the still's and those around it
+    NEAR_BYTES = 128 << 20   # but no more pictures in one than this (a 4K one is 25 MB)
+    RUNS = 3                 # runs kept: the one stepped through and those before it
+
+    def __init__(self, ed):
+        self.ed = ed
+        self.worker = LatestOnly("frames-{}".format(ed.clip.id), cancel_superseded=True)
+        self.gen = 0             # a still that was asked for before this changed is not wanted any more
+        self.shown = None        # (source, time sought) of the still in the view, when it is one taken here
+        self.shown_pos = None    # the playhead's time the picture in the view is of (None: not known)
+        self.wanted_pos = None   # and the one the still on its way is of
+        self.scrub_timer = None  # until the still of where the playhead was moved to is asked for
+        self.blank_timer = None  # until the picture, now of the wrong time, gives way to a checkerboard
+        self.runs = []           # frames in a row: {key, table, at, first, count, pictures, last, done, came}
+        self.pending = None      # (gen, key, frame, time sought) of the still a run under way is to bring
+        self.last = None         # (key, frame) of the still asked for last: which way stepping goes
+        self.direction = 0       # 1 stepping on, -1 back, 0 neither
+        self.closed = False
+
+    def cancel(self):
+        """ playing starts: a still on its way would take the video's place when it came """
+        self.gen += 1
+        self.pending = None
+        if self.scrub_timer:
+            GLib.source_remove(self.scrub_timer)
+            self.scrub_timer = None
+        if any(not r['done'] for r in self.runs):  # frames being decoded are wanted no more than the still
+            self._abandon_runs()
+            self.worker.request(lambda job: None)
+
+    def forget(self):
+        """ the still in the view was replaced (or may be): asked for its time again, it is fetched again """
+        self.shown = None
+
+    def showing(self, pos):
+        """ another picture of the playhead's frame at pos is in the view (a played frame, a filmstrip one) """
+        self.shown = None
+        self.shown_pos = pos
+
+    def is_current(self):
+        """ is the picture in the view the frame at the playhead? """
+        return self.shown_pos is not None and abs(self.shown_pos - self.ed.position) <= self._half_frame()
+
+    def _half_frame(self):
+        return 0.5 / float(self.ed.clip.fps or 30)
+
+    def moved(self):
+        """ the playhead moved while nothing plays: a frame already decoded (or a filmstrip picture of this
+        very frame) is shown at once; otherwise the picture, now of another time, gives way to a checkerboard
+        if the frame takes long (not at once: stepping a frame or two would flicker). The still follows once
+        the playhead rests. """
+        ed, c = self.ed, self.ed.clip
+        if ed.view.paintable is None:
+            where = self._where()
+            k = self._frame_at(*where) if where is not None else None
+            if k is not None and self._find(self._key(where[0]), k)[0] == "have":
+                if self.scrub_timer:
+                    GLib.source_remove(self.scrub_timer)
+                    self.scrub_timer = None
+                self.request()
+                return
+            current = self.is_current()
+            exact = [f for f in c.strip.values() if f[2] and abs(f[0] - ed.position) <= self._half_frame()] \
+                if ed.mode == "original" and not current else []
+            if exact:
+                ed.view.set_texture(exact[0][1])
+                self.showing(ed.position)  # a small picture: the sharp frame is still to be fetched
+            elif not current and self.blank_timer is None:
+                self.blank_timer = GLib.timeout_add(150, self._blank_stale)
+        if self.scrub_timer:
+            GLib.source_remove(self.scrub_timer)
+        self.scrub_timer = GLib.timeout_add(40, self._scrub_fire)
+
+    def _scrub_fire(self):
+        self.scrub_timer = None
+        self.request()
+        return False
+
+    def _blank_stale(self):
+        self.blank_timer = None
+        if self.ed.view.paintable is None and not self.is_current():
+            self.ed.view.set_blank(True)
+        return False
+
+    def source(self):
+        """ (path, stream index, width, height, clip time at its start) to take still frames from """
+        c = self.ed.clip
+        if self.ed.mode == "stabilized":
+            if c.proxy_state != 'ready':
+                return None
+            p = c.proxy  # made without the turn; it is turned as frames are taken from it
+            w, h = rotated_size(p['width'], p['height'], c.rotate)
+            return p['path'], 0, w, h, p['start']
+        w, h = frame_size(c.vw, c.vh, MAX_FRAME_SIDE)
+        return c.path, c.video_index, w, h, 0.0
+
+    def _where(self):
+        """ (source, time in it) of the playhead's still (the time None for a picture), or None when there
+        is nothing to take it from """
+        ed, c = self.ed, self.ed.clip
+        src = self.source()
+        if src is None or not ed.caps.ffmpeg:
+            return None
+        if c.is_image:
+            return src, None
+        if ed.mode == "stabilized":
+            # the stabilized preview starts at the trim start; outside the kept part show its nearest end
+            return src, min(max(ed.position - src[4], 0.0), max(0.0, c.effective_duration - 0.05))
+        return src, ed.position
+
+    def _key(self, src):
+        """ what the pictures of a run depend on """
+        return src, self.ed.clip.orient
+
+    def table(self, src=None):
+        """ the frame times of `src` (by default what stills are taken from now): None until they have been
+        read, and for a picture or a video whose packets have no timestamps """
+        src = src or self.source()
+        if src is None or self.ed.clip.is_image:
+            return None
+        return frame_table(self.ed.caps, src[0], src[1], self._table_ready)
+
+    def _table_ready(self, table):
+        # the still in the view was found by its time: now it can be by its frame, and those around it come
+        if not self.closed and table is not None and self.ed.view.paintable is None and not self.ed.player.busy:
+            self.request()
+
+    def _frame_at(self, src, t):
+        """ the frame shown at time t of src (None: a picture, or the times of its frames aren't known) """
+        table = self.table(src) if t is not None else None
+        return None if table is None else min(table.at(t), len(table) - 1)
+
+    def step_target(self, n):
+        """ the time of the frame n frames on from the playhead's (back when n < 0), within the kept part;
+        None while the times of the frames aren't known """
+        ed, c = self.ed, self.ed.clip
+        where = self._where()
+        k = self._frame_at(*where) if where is not None else None
+        if k is None:
+            return None
+        table, off = self.table(where[0]), where[0][4]
+        first = table.at(c.trim_in - off)
+        last = min(table.at(ed._out() - off), len(table)) - 1  # (a frame from the end of the kept part on isn't in it)
+        if last < first:
+            return None
+        return table.times[min(max(k + n, first), last)] + off
+
+    def request(self, force=False):
+        """ the still of the playhead's frame, unless it is in the view already (or force) """
+        ed, c = self.ed, self.ed.clip
+        where = self._where()
+        if where is None:
+            return
+        src, t = where
+        path, index, w, h, offset = src
+        key = self._key(src)
+        k = self._frame_at(src, t)
+        seek = t if k is None else self.table(src).seek_time(k)
+        if not force and self.shown == (src, seek) and ed.view.paintable is None:
+            # the still already shown (in Stabilized mode, the positions near an end share one): it is
+            # the frame here, so it isn't blanked as stale
+            self.wanted_pos = self.shown_pos = ed.position
+            ed.view.set_blank(False)
+            ed.update_outside_message()
+            return
+        self.gen += 1
+        gen = self.gen
+        self.wanted_pos = ed.position
+        self.pending = None
+        caps, orient = ed.caps, c.orient
+        color = None if ed.mode == "stabilized" else c.color  # the stabilized preview is SDR
+        run = None
+        if k is not None:
+            self._note_direction(key, k)
+            kind, tex = self._find(key, k)
+            if kind == "have":
+                if not ed.player.busy:
+                    self._show(src, seek, tex)
+                self._fetch_near(key, k)
+                return
+            if kind == "coming":  # the run being decoded brings it
+                self.pending = (gen, key, k, seek)
+                return
+            run = self._new_run(key, k)
+        decode = self._decoder(run, caps, path, index, w, h, orient, color)
+
+        def fetch(job):
+            if gen == self.gen:
+                try:
+                    data = extract_rgb(caps, path, index, seek, w, h, job, orient=orient, color=color)
+                    idle(self._ready, gen, src, seek, w, h, data, None)
+                except UserError as e:
+                    idle(self._ready, gen, src, seek, w, h, None, e)
+            decode(job)  # then the frames around it
+        self.worker.request(fetch)
+
+    def _ready(self, gen, src, seek, w, h, data, err):
+        # a still that was asked for before play was pressed must not take the playing video's place
+        if gen != self.gen or self.ed.player.busy:
+            return
+        if err:
+            self.ed.view.set_message("Couldn't show this frame: {}".format(err))
+            return
+        self._show(src, seek, rgb_texture(w, h, data))
+
+    def _show(self, src, seek, tex):
+        self.shown = (src, seek)
+        self.shown_pos = self.wanted_pos
+        self.ed.view.set_texture(tex)
+        self.ed.update_outside_message()
+
+    # ----- the frames around the still
+
+    def _note_direction(self, key, k):
+        """ a step of up to ten frames (Shift+arrow) from the still asked for last sets the direction """
+        last, self.last = self.last, (key, k)
+        if last is not None and last[0] == key and 0 < abs(k - last[1]) <= 10:
+            self.direction = 1 if k > last[1] else -1
+        else:
+            self.direction = 0
+
+    def _find(self, key, k):
+        """ is frame k in a run? ("have", its picture); ("coming", None) while a run being decoded is to
+        bring it; else (None, None) """
+        for r in reversed(self.runs):
+            if r['key'] != key:
+                continue
+            tex = r['pictures'].get(k)
+            if tex is not None:
+                return "have", tex
+            if not r['done'] and r['last'] < k < r['first'] + r['count']:
+                return "coming", None
+        return None, None
+
+    def _fetch_near(self, key, k):
+        """ frame k was decoded: when the run it is in ends within two frames of it (the way stepping goes),
+        fetch the next one """
+        table = self.table(key[0])
+        if table is None:
+            return
+        for d in ((self.direction,) if self.direction else (1, -1)):
+            if 0 <= k + 2 * d < len(table) and self._find(key, k + 2 * d)[0] is None:
+                ed, src = self.ed, key[0]
+                run = self._new_run(key, k)
+                color = None if ed.mode == "stabilized" else ed.clip.color
+                self.worker.request(self._decoder(run, ed.caps, src[0], src[1], src[2], src[3], key[1], color))
+                return
+
+    def _abandon_runs(self):
+        """ the worker is given new work: the run under way stops (what it decoded is kept), and one
+        waiting to start never will """
+        for r in self.runs:
+            r['done'] = True
+
+    def _new_run(self, key, k):
+        """ a run of frames around frame k, more of them the way stepping goes; the worker is to decode it """
+        self._abandon_runs()
+        table = self.table(key[0])
+        w, h = key[0][2], key[0][3]
+        n = max(3, min(self.NEAR, self.NEAR_BYTES // (w * h * 3)))
+        before = {1: 1, -1: n - 2}.get(self.direction, n // 2)
+        first = max(0, k - before)
+        run = {'key': key, 'table': table, 'at': k, 'first': first, 'count': min(n, len(table) - first),
+               'pictures': {}, 'last': first - 1, 'done': False, 'came': None}
+        self.runs.append(run)
+        del self.runs[:-self.RUNS]
+        return run
+
+    def _decoder(self, run, caps, path, index, w, h, orient, color):
+        """ the worker's part in decoding a run (None: nothing) """
+        def decode(job):
+            if run is None or run['done']:
+                return
+            came = None
+            try:
+                came = extract_run(caps, path, index, run['table'].seek_time(run['first']), run['count'], w, h,
+                                   job, lambda ft, data: idle(self._run_frame, run, w, h, ft, data),
+                                   orient=orient, color=color)
+            except UserError as e:
+                log("couldn't decode the frames around the still:", e)
+            finally:
+                idle(self._run_done, run, came)
+        return decode
+
+    def _run_frame(self, run, w, h, ft, data):
+        if self.closed or not any(r is run for r in self.runs):
+            return
+        k = run['table'].frame_of(ft)
+        if k is None or k <= run['last']:  # not a frame it knows (one ffmpeg made up?): not to be trusted
+            return
+        run['last'] = k
+        tex = run['pictures'][k] = rgb_texture(w, h, data)
+        p = self.pending
+        if p is not None and p[1] == run['key'] and p[2] == k:
+            self.pending = None
+            if p[0] == self.gen and not self.ed.player.busy:
+                self._show(p[1][0], p[3], tex)
+                self._fetch_near(p[1], k)
+
+    def _run_done(self, run, came):
+        if self.closed:
+            return
+        if not run['done'] or came is not None:
+            run['came'] = came
+        run['done'] = True
+        p = self.pending
+        if p is not None and p[0] == self.gen and self._find(p[1], p[2])[0] != "coming":
+            self.pending = None  # it didn't bring the still waited for: fetch it on its own
+            self.request(force=True)
+        elif p is None and came and self.last is not None and self.runs and self.runs[-1] is run \
+                and run['at'] != self.last[1] and self.is_current() and not self.ed.player.busy:
+            # it was the frames the still came in, not ones fetched for it: are more wanted now?
+            self._fetch_near(*self.last)
+
+    def stop(self):
+        self.closed = True
+        self.runs = []
+        self.pending = None
+        self.worker.stop()
+        for t in (self.scrub_timer, self.blank_timer):
+            if t:
+                GLib.source_remove(t)
+        self.scrub_timer = self.blank_timer = None
+
+
+class Player:
+    """ plays the clip in the editor's view. GStreamer (GTK's media player) plays it when it is known to
+    keep up with the picture. When it isn't known, ffmpeg's frames play (shown as they are decoded) while
+    GStreamer is tried beside them, unseen: it takes over once it shows it keeps up. When it is known not
+    to, ffmpeg's frames play, with GStreamer for the sound when it decodes only that. What it is doing is
+    always one of these states, and only _set changes it (and the play button with it): """
+    IDLE = "idle"          # not playing: the view shows a still, or GStreamer's paused picture
+    STARTING = "starting"  # GStreamer alone, getting ready: it plays from `pending` once it is
+    GST = "gst"            # GStreamer plays the picture and the sound
+    FRAMES = "frames"      # ffmpeg's frames play, without sound
+    TRIAL = "trial"        # ffmpeg's frames play, and GStreamer beside them on trial (only its sound heard)
+    SOUND = "sound"        # ffmpeg's frames play, and GStreamer only the sound (it can't decode the picture)
+    WITH_FRAMES = (FRAMES, TRIAL, SOUND)
+
+    PLAY_CHECK_MIN = 0.5   # GStreamer is trusted once it has kept up for this long,
+    PLAY_CHECK_SECS = 2.0  # and given up on if it hasn't by this long
+    MIN_PLAY_FPS = 12      # fewer pictures a second than this (or than 40 % of the clip's) is not keeping up
+    PLAY_TRIES = 3         # GStreamer too slow or failing this often: it isn't tried again for the clip
+    PLAY_SIDE = 960        # frames played from ffmpeg are at most this big: decoding is what takes the time;
+                           # this keeps piping and drawing each one cheap
+
+    def __init__(self, ed):
+        """ ed: the ClipEditor. Its view shows what plays; the player reads its clip, mode, playhead and
+        kept part, and tells it where the playhead is (player_moved) and whether it plays (player_state) """
+        self.ed = ed
+        self.clip = ed.clip
+        self.state = self.IDLE
+        self.media = None        # GStreamer's player (a Gtk.MediaFile), kept while paused
+        self.media_path = None   # the file it plays: the clip's, or its stabilized preview
+        self.media_offset = 0.0  # clip time at the start of that file
+        self.pending = None      # where GStreamer starts once it is ready (STARTING, or beside the frames)
+        self.ended = False       # GStreamer stopped at the end of the kept part: the still takes over
+        self.frames = None       # ffmpeg's frames playing: see _start_frames
+        self.check = None        # in TRIAL: how GStreamer keeps up, {"t0", "frames"}
+        self.banner = None       # the text of the banner about playing from ffmpeg's frames, while it shows
+
+    @property
+    def busy(self):
+        """ playing, or about to: a still mustn't take its place """
+        return self.state != self.IDLE
+
+    @property
+    def playing_preview(self):
+        """ GStreamer has the stabilized preview, not the clip """
+        return self.media is not None and self.media_path != self.clip.path
+
+    def _set(self, state):
+        self.state = state
+        self.ed.player_state(state != self.IDLE)
+
+    # ----- what the editor asks for
+
+    def toggle(self):
+        if self.state in self.WITH_FRAMES:
+            self._stop_frames()
+        elif self.state == self.GST:
+            self.media.pause()  # (notify::playing makes it IDLE)
+        elif self.state == self.STARTING:  # pressed again before it began: don't start after all
+            self.pending = None
+            self.ed.view.set_paintable(None)  # back to the still
+            self._set(self.IDLE)
+            self.ed.stills.request(force=True)
+        else:
+            self._start()
+
+    def seek(self, t):
+        """ the playhead was moved to t. ffmpeg's frames stop (the still from there follows); GStreamer
+        playing, or getting ready to, goes on from t: then True (no still is wanted) """
+        self._stop_frames(show=False)
+        if self.state == self.GST:
+            self.media.seek(self._media_us(t))
+            return True
+        if self.state == self.STARTING:
+            self.pending = t
+            return True
+        return False
+
+    def pause(self):
+        self._stop_frames(show=False)
+        self.pending = None
+        if self.media is not None:
+            self.media.pause()
+        self._set(self.IDLE)
+
+    def release(self):
+        """ let GStreamer's player go (and stop ffmpeg's frames): the clip or its preview changed, or the
+        editor closes """
+        self._drop_media()
+
+    def update_mute(self):
+        if self.media is not None:
+            self.media.set_muted(self.clip.muted or self.ed.main.mute_all)
+
+    def show_status(self, reason=None, detail=None):
+        """ the banner that says the clip has no real-time playback (and why) """
+        c = self.clip
+        reason = reason or c.play_fallback
+        if not reason or c.is_image:
+            return
+        codec = (c.vcodec or "unknown").upper()
+        if reason == "no decoder":
+            text = ("GStreamer has no decoder for this video's picture ({}), so it plays from the frames ffmpeg "
+                    "decodes, which may be less smooth.\n{}".format(codec, install_hint("codecs")))
+        elif reason == "too slow":
+            text = ("GStreamer couldn't play this video's picture ({}) in real time, so it plays from the "
+                    "frames ffmpeg decodes{}.".format(codec, ", without sound" if c.play_fallback else
+                                                      " (GStreamer is tried again next time)"))
+        else:
+            text = ("GStreamer couldn't play this video{}, so it plays from the frames ffmpeg decodes, without "
+                    "sound{}.".format(" ({})".format(detail) if detail else "", "" if c.play_fallback else
+                                      " (GStreamer is tried again next time)"))
+        self.banner = text
+        self.ed.show_problem(text)
+
+    # ----- starting
+
+    def _start_time(self):
+        """ from the playhead, or from the start of the kept part when it is at its end """
+        start = self.ed.position
+        last = self.ed._kept_bounds()[1]
+        return start if self.clip.trim_in <= start < min(self.ed._out() - 0.05, last - 1e-3) else self.clip.trim_in
+
+    def _start(self):
+        c = self.clip
+        if self.ed.mode == "original" and not c.play_ok and self.ed.caps.ffmpeg:
+            # not known whether GStreamer plays this picture in real time: ffmpeg's frames start at once,
+            # and GStreamer plays beside them (its sound only) until it shows it keeps up. Known not to,
+            # it still plays the sound when it has no decoder for the picture (so decodes only the sound)
+            trial = c.play_fallback is None
+            sound = trial or (c.play_fallback == "no decoder" and c.has_audio)
+            m = self._ensure_media(beside_frames=True) if sound else None  # (first: it stops any playing)
+            self._start_frames(trial=trial and m is not None)
+            if m is None or self.frames is None:
+                return
+            if trial:
+                self.check = {"t0": None, "frames": 0}
+            self._set(self.TRIAL if trial else self.SOUND)
+            self._play_media(m, self.frames["start"])
+            return
+        m = self._ensure_media()
+        if m is None:
+            return
+        self.ed.stills.cancel()
+        self.ed.view.set_paintable(m)
+        self._set(self.STARTING)
+        self._play_media(m, self._start_time())
+
+    def _play_media(self, m, t):
+        """ GStreamer plays from t: now, or once it is ready (_on_media_prepared) """
+        if m.is_prepared():
+            self.pending = None
+            m.seek(self._media_us(t))
+            m.play()
+        else:
+            self.pending = t
+
+    def _media_us(self, t):
+        """ clip time -> position in the playing file, in microseconds """
+        return int(max(0.0, t - self.media_offset) * 1e6)
+
+    # ----- GStreamer
+
+    def _ensure_media(self, beside_frames=False):
+        """ GStreamer's player for the clip (or its stabilized preview), or None when it can't be made.
+        With beside_frames, ffmpeg's frames are about to play: they play alone then, and the banner says so """
+        src = self.ed.media_source()
+        if src is None:
+            return None
+        path, offset = src
+        if self.media is not None and self.media_path == path:
+            return self.media
+        self._drop_media()
+        try:
+            m = Gtk.MediaFile.new_for_filename(path)
+        except Exception as e:
+            m = None
+            err = str(e)
+        else:
+            err = m.get_error()
+            err = err.message if err else None
+            if type(m).__gtype__.name == "GtkNoMediaFile":
+                err = err or "GTK was built without video playback support"
+        if m is None or err:
+            if beside_frames:
+                self._gst_failed("error", err)
+            else:
+                self.ed.show_problem("Playback isn't available ({}). You can still scrub through the clip with "
+                                     "the bar below.\n{}".format(err, install_hint("media")))
+            return None
+        m.connect("notify::timestamp", self._on_media_time)
+        m.connect("notify::prepared", self._on_media_prepared)
+        m.connect("notify::playing", self._on_media_playing)
+        m.connect("notify::error", self._on_media_error)
+        m.connect("invalidate-contents", self._on_media_frame)
+        self.media, self.media_path, self.media_offset = m, path, offset
+        self.update_mute()
+        return m
+
+    def _drop_media(self, keep_frames=False):
+        """ let GStreamer's player go; with keep_frames, ffmpeg's frames go on playing """
+        m = self.media
+        if m is not None:
+            m.pause()
+            view = self.ed.view
+            if view.paintable is m:
+                view.set_paintable(None)
+                if self.clip.thumb is not None and view.texture is None:
+                    view.set_texture(self.clip.thumb)
+                elif not self.ed.stills.is_current():
+                    view.set_blank(True)  # the still from before it played, of another time now
+            self.media = self.media_path = None
+        self.pending = None
+        self.check = None
+        if not keep_frames:
+            self._stop_frames(show=False)
+        self._set(self.FRAMES if self.frames is not None else self.IDLE)
+
+    def _on_media_prepared(self, m, _pspec):
+        if m is not self.media or not m.is_prepared():
+            return
+        c = self.clip
+        if not m.has_video():
+            if self.media_path == c.path and self.ed.mode == "original" and not c.play_ok and self.ed.caps.ffmpeg:
+                # GStreamer opened the file but has no decoder for its picture: it would play only the sound
+                # under a still picture, so ffmpeg's frames play it
+                if self.state == self.TRIAL:  # on trial beside them: they go on alone
+                    self._gst_failed("no decoder")
+                    return
+                if c.play_fallback != "no decoder":  # they stopped before it was ready: known for next time
+                    c.play_fallback = "no decoder"
+                    self.show_status("no decoder")
+                if self.frames is None:  # they stopped meanwhile: its sound doesn't start on its own
+                    self._drop_media()
+                    return
+            elif self.frames is None:
+                self._drop_media()
+                self.ed.stills.request(force=True)
+                self.ed.show_problem(
+                    "This video can't be played here: GStreamer has no decoder for its picture ({}), so only "
+                    "the sound would play. Scrubbing with the bar below still works, and combining isn't "
+                    "affected (that uses ffmpeg).\n{}".format(c.vcodec.upper() or "this format",
+                                                             install_hint("codecs")))
+                return
+        if self.pending is not None:
+            self._play_media(m, self.pending)
+
+    def _on_media_playing(self, m, _pspec):
+        if m is not self.media or self.state in self.WITH_FRAMES:  # beside the frames: they are what plays
+            return
+        if m.get_playing():
+            self._set(self.GST)
+        else:
+            if self.state == self.GST:
+                self._set(self.IDLE)
+            self.ed.stills.forget()
+            if self.ended:
+                # its picture may be of the frame after the kept part (it gets there before it says so):
+                # the still of the last frame in it replaces it, once the playhead is there
+                self.ended = False
+                idle(self._ended_still, m)
+
+    def _ended_still(self, m):
+        if m is self.media and not self.busy:
+            self.ed.stills.request(force=True)
+
+    def _on_media_time(self, m, _pspec):
+        if m is not self.media or not m.get_playing():
+            return
+        t = m.get_timestamp() / 1e6 + self.media_offset
+        last = self.ed._kept_bounds()[1]
+        if t >= last - 1e-3:  # at the last frame of the kept part: it stops there
+            self.ended = self.state == self.GST  # (before pausing: that tells it has stopped at once)
+            m.pause()
+            t = last
+        if self.state == self.TRIAL:  # ffmpeg's frames move the playhead meanwhile
+            verdict = self._check_keeping_up(t)
+            if verdict == "ok":
+                self._gst_passed()
+            elif verdict == "slow":
+                self._gst_failed("too slow")
+            return
+        if self.state in self.WITH_FRAMES:  # only its sound plays: ffmpeg's frames move the playhead
+            return
+        self.ed.player_moved(t)
+
+    def _on_media_frame(self, m):
+        if m is self.media and self.state == self.TRIAL and self.check["t0"] is not None:
+            self.check["frames"] += 1
+
+    def _on_media_error(self, m, _pspec):
+        err = m.get_error()
+        if not err or m is not self.media:
+            return
+        if self.state == self.TRIAL:  # ffmpeg's frames go on
+            log("GStreamer can't play it ({}): playing ffmpeg's frames instead for".format(err.message),
+                self.clip.path)
+            self._gst_failed("error", err.message)
+        elif self.state in self.WITH_FRAMES:  # it played only the sound: the frames go on
+            log("GStreamer stopped playing the sound ({}) for".format(err.message), self.clip.path)
+            self._drop_media(keep_frames=True)
+        else:
+            self.ed.show_problem("Playback stopped: {}\nScrubbing with the bar below still works.".format(
+                err.message))
+            self._drop_media()
+            self.ed.stills.request(force=True)
+
+    # ----- GStreamer on trial
+
+    def _check_keeping_up(self, t):
+        """ while GStreamer plays the clip on trial: "ok" once it shows enough of its frames a second,
+        "slow" if it hasn't by the end of the trial, else None (not known yet) """
+        chk = self.check
+        if chk["t0"] is None or t < chk["t0"]:
+            chk["t0"], chk["frames"] = t, 0
+            return None
+        played = t - chk["t0"]
+        shown = chk["frames"] / max(played, 0.001)
+        enough = shown >= min(self.MIN_PLAY_FPS, 0.4 * float(self.clip.fps or 30))
+        if played >= self.PLAY_CHECK_MIN and enough:
+            return "ok"
+        out = self.ed._out()
+        window = min(self.PLAY_CHECK_SECS, max(self.PLAY_CHECK_MIN, 0.6 * (out - self.clip.trim_in)))
+        if played < window and t < out - 0.05:
+            return None
+        if played < 0.4:  # the kept part is too short to tell
+            return None
+        if enough:
+            return "ok"
+        log("GStreamer shows {:.1f} frames a second: playing ffmpeg's frames instead for".format(shown),
+            self.clip.path)
+        return "slow"
+
+    def _gst_passed(self):
+        """ GStreamer keeps up: its picture (with its sound) takes over from ffmpeg's frames """
+        c = self.clip
+        c.play_ok = True
+        c.play_fallback, c.play_failures = None, 0
+        self.check = None
+        if self.banner is not None:
+            self.ed.hide_problem(self.banner)  # what it said (too slow, an error) has passed
+            self.banner = None
+        self.ed.stills.cancel()
+        self.ed.view.set_paintable(self.media)
+        self._stop_frames(show=False)  # (GStreamer, in the view now, plays on)
+        playing = self.media.get_playing()  # it may have just stopped at the end
+        self._set(self.GST if playing else self.IDLE)
+        if not playing:
+            self.ed.stills.forget()
+
+    def _gst_failed(self, reason, detail=None):
+        """ GStreamer can't play the clip's picture in real time: ffmpeg's frames go on playing. With no
+        decoder for the picture that is so for good; too slow or an error may pass (the computer was busy,
+        say), so later plays try again, up to PLAY_TRIES times. GStreamer goes on playing the sound unless
+        it failed, or was too slow for the last time (it decodes the picture too, which would slow ffmpeg's
+        frames on every later play, so those are without sound). """
+        c = self.clip
+        c.play_failures += 1
+        if reason == "no decoder" or c.play_failures >= self.PLAY_TRIES:
+            c.play_fallback = reason
+        self.check = None
+        m = self.media
+        if reason != "error" and m is not None and c.has_audio and c.play_fallback != "too slow":
+            if self.frames is not None:
+                self._set(self.SOUND)
+            if self.pending is not None and m.is_prepared():  # it hadn't started: it starts here
+                self._play_media(m, self.ed.position)
+        else:
+            self._drop_media(keep_frames=True)
+        self.show_status(reason, detail)
+        fp = self.frames
+        if fp is not None and fp["niced"]:  # no longer a trial: what plays gets the time it needs
+            self._start_frames()
+
+    # ----- ffmpeg's frames
+
+    def _start_frames(self, trial=False):
+        """ play by showing the frames ffmpeg decodes as they come, for a video GTK can't play. ffmpeg
+        reads the clip no faster than real time (-re), so this is slower only when decoding is. With trial,
+        GStreamer is tried beside it: ffmpeg runs at a lower priority then, so the trial is fair. """
+        c, caps = self.clip, self.ed.caps
+        self._stop_frames(show=False, keep_sound=True)
+        if not caps.ffmpeg:
+            return
+        start = self._start_time()
+        end = self.ed._out()
+        w, h = frame_size(c.vw, c.vh, self.PLAY_SIDE)
+        fps = float(c.fps or 30)
+        # exactly `fps` frames a second (a variable frame rate is evened out), so frame n is at n / fps
+        cmd = ([caps.ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-re"]
+               + (["-ss", secs(start)] if start > 0 else []) + ["-t", secs(end - start), "-i", c.path,
+               "-map", "0:{}".format(c.video_index), "-vf", frame_filter(caps, w, h, c.orient, c.color),
+               "-r", secs(fps), "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"])
+        # the reader keeps only the newest frame: if drawing falls behind, frames are skipped, not queued
+        fp = {"job": Job(name="frame play"), "lock": threading.Lock(), "latest": None, "pending": False,
+              "w": w, "h": h, "start": start, "niced": trial}
+        self.frames = fp
+        self.ed.stills.cancel()
+        if self.state not in (self.TRIAL, self.SOUND):
+            self._set(self.FRAMES)
+
+        def run():
+            job, size, err = fp["job"], w * h * 3, None
+            try:
+                p = job.popen(cmd, background=trial, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE)
+                # read as it comes: a damaged video can make ffmpeg write so many errors that, unread, they
+                # would fill the pipe and stop it
+                tail = deque(maxlen=40)
+                reader = threading.Thread(target=lambda: tail.extend(
+                    line.decode("utf-8", "replace").rstrip() for line in p.stderr), daemon=True,
+                    name="frame-play-errors")
+                reader.start()
+                try:
+                    n = 0
+                    while not job.cancelled:
+                        data = p.stdout.read(size)
+                        if len(data) < size:
+                            break
+                        with fp["lock"]:
+                            fp["latest"] = (start + n / fps, data)
+                            show, fp["pending"] = not fp["pending"], True
+                        n += 1
+                        if show:
+                            idle(self._frames_show, fp)
+                    p.wait()
+                    reader.join(5)
+                    if p.returncode and not job.cancelled:
+                        err = ffmpeg_summary("\n".join(tail)) or "ffmpeg failed (exit code {})".format(p.returncode)
+                finally:
+                    _kill(p)
+                    job._release(p)
+            except Cancelled:
+                pass
+            except UserError as e:
+                err = str(e)
+            idle(self._frames_ended, fp, err)
+        threading.Thread(target=run, daemon=True, name="frame-play").start()
+
+    def _frames_show(self, fp):
+        with fp["lock"]:
+            latest, fp["latest"], fp["pending"] = fp["latest"], None, False
+        if fp is not self.frames or latest is None:
+            return
+        t, data = latest
+        if t >= self.ed._out():  # the end was moved before it while it played: it stops there
+            self._stop_frames()
+            return
+        self.ed.view.set_texture(rgb_texture(fp["w"], fp["h"], data))
+        pos = min(max(t, self.clip.trim_in), self.ed._kept_bounds()[1])
+        self.ed.stills.showing(pos)  # (the still is gone: a seek back to its time must fetch it again)
+        self.ed.player_moved(pos)
+
+    def _frames_ended(self, fp, err):
+        if fp is not self.frames:
+            return
+        self._stop_frames()
+        if err:
+            self.ed.show_problem("Playing with ffmpeg stopped: {}\nScrubbing with the bar below still works."
+                                 .format(err))
+
+    def _stop_frames(self, show=True, keep_sound=False):
+        """ stop ffmpeg's frames; with show, the sharp still of where they stopped follows. GStreamer
+        beside them stops too, unless keep_sound (the frames start again at once) """
+        fp = self.frames
+        if fp is None:
+            return
+        self.frames = None
+        fp["job"].cancel()
+        if keep_sound:
+            return
+        if self.media is not None and self.ed.view.paintable is not self.media:
+            # GStreamer beside them (on trial, or playing the sound) stops too
+            self.check = None
+            self.pending = None
+            self.media.pause()
+        self._set(self.IDLE)
+        if show:
+            self.ed.stills.forget()
+            self.ed.stills.request(force=True)
+
+
 class ClipEditor(Gtk.Box):
-    """ crop, trim, stabilize and mute one clip: the panel beside the list in the main window """
-    STRIP_COUNT = 24
+    """ crop, trim, stabilize and mute one clip: the panel beside the list in the main window. Its Stabilize
+    tab has the stabilization settings; its Split tab (SplitTab) splits the clip into pieces instead. The
+    Trim section is in every tab. """
+    STRIP_COUNT = STRIP_COUNT
 
     def __init__(self, main, clip):
         super().__init__(orientation=Gtk.Orientation.VERTICAL, hexpand=True, vexpand=True)
         self.main, self.clip, self.app = main, clip, main.app
         self.caps = self.app.caps
-        self.updating = False
+        self.updating = Quiet()
         # carry on where you were last time this clip was shown
         self.position = clip.edit_position if clip.edit_position is not None else clip.trim_in
         end = min(clip.trim_out if clip.trim_out is not None else clip.duration, clip.duration)
         self.position = min(max(clip.trim_in, self.position), max(clip.trim_in, end - 0.001))  # in the kept part
         self.mode = "original"
-        self.media = None
-        self.media_path = None
-        self.media_offset = 0.0  # clip time at the start of the playing file
-        self.pending_play = None
-        self.gen = 0
-        self.scrub_timer = None
+        self.tab = "edit"  # or "stabilize" or "split"
+        self.split_tab = None  # made when first shown
         self.stab_timer = None
         self.zoom_timer = None  # until the filmstrip of a changed trim is asked for
-        self.frame_worker = LatestOnly("frames-{}".format(clip.id))
-        self.shown_frame = None  # (source, time) of the current still
+        # (before the widgets: setting them up can move the playhead)
+        self.stills = StillFrames(self)  # the sharp frame at the playhead while it doesn't play
+        self.player = Player(self)
 
         left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin_top=6, margin_bottom=6,
                        margin_start=14, hexpand=True)  # clear of the divider's grab area
@@ -3221,16 +4791,32 @@ class ClipEditor(Gtk.Box):
         self.view.on_drag_end = self._changed  # the output size, held while dragging, catches up
         left.append(self.view)
         # frames for the scrub preview: time (to 0.1 s) -> texture, the middle one large, the strips small
-        self.middle_cache, self.strip_cache = {}, {}
-        self.middle_wanted = self.strip_wanted = None
+        # the hover preview: the frame under the pointer enlarged, and strips of frames beside it. What is
+        # under way is finished even when the pointer moves on: the next request often wants it too
+        self.middle_frames = FrameCache(12, "preview-{}".format(clip.id))
+        self.side_frames = FrameCache(80, "previews-{}".format(clip.id))
         self.preview_at = None
-        self.middle_worker = LatestOnly("preview-{}".format(clip.id))
-        self.preview_worker = LatestOnly("previews-{}".format(clip.id))
         self.timeline = Timeline(self._on_timeline, self._on_scrub_preview, self._on_trim_handle)
+        self.timeline.frame_step = self._trim_frame_step
         self.scrub_preview = ScrubPreview(self.timeline)
+        # the Split tab's frames either side of a split point, and its graph of the cuts, go here
+        self.split_slot = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, visible=False)
+        left.append(self.split_slot)
         left.append(self.timeline)
         left.append(self._build_controls())
-        top = Gtk.Box(spacing=8, margin_top=8, margin_start=8, margin_end=8)
+        top = Gtk.Box(spacing=8, margin_top=8, margin_bottom=8, margin_start=8, margin_end=8)
+        tabs = Gtk.Box(css_classes=["linked", "mode-switch"], visible=not clip.is_image)
+        self.tab_buttons = {}
+        for name, text, tip in (("edit", "Edit", "Crop, turn, trim or mute the clip"),
+                                ("split", "Split", "Split the clip into pieces: at its scene cuts, or where "
+                                                   "you choose (S)"),
+                                ("stabilize", "Stabilize", "Steady a shaky camera: the stabilization settings")):
+            b = Gtk.ToggleButton(label=text, active=name == "edit", group=self.tab_buttons.get("edit"),
+                                 tooltip_text=tip)
+            b.connect("toggled", lambda b, n=name: b.get_active() and not self.updating and self.set_tab(n))
+            tabs.append(b)
+            self.tab_buttons[name] = b
+        top.append(tabs)
         name = label(ellipsize=Pango.EllipsizeMode.MIDDLE, hexpand=True)
         name.set_markup("<b>{}</b>".format(GLib.markup_escape_text(clip.name)))
         name.set_tooltip_text(clip.path)
@@ -3239,31 +4825,18 @@ class ClipEditor(Gtk.Box):
         body = Gtk.Box(vexpand=True)
         body.append(left)
         # a fixed width, so the picture doesn't jump about when clicking from clip to clip
-        side = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, hexpand=False)
-        side.set_size_request(340, -1)
-        side.add_css_class("scroll-shade")  # shaded at an edge with more settings past it
-        side.set_child(self._build_sidebar())
-        # the wheel scrolls the side bar, even over a number box: GTK would change the number under the
-        # pointer instead (and take the focus) as it comes by. Once a box has the focus, it is its own.
-        boxes, todo = [], [side.get_child()]
-        while todo:
-            w = todo.pop()
-            if isinstance(w, Gtk.SpinButton):
-                boxes.append(w)
-                continue
-            child = w.get_first_child()
-            while child is not None:
-                todo.append(child)
-                child = child.get_next_sibling()
-        for box in boxes:
-            wheel = Gtk.EventControllerScroll(flags=Gtk.EventControllerScrollFlags.VERTICAL)
-            wheel.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)  # before the box's own
-            wheel.connect("scroll", lambda c, dx, dy, b=box: self._scroll_side(side, b, c, dy))
-            box.add_controller(wheel)
-        body.append(side)
+        self.side_stack = Gtk.Stack()
+        self.side_stack.set_size_request(340, -1)
+        self.side_stack.add_named(self._side_page(self._build_sidebar()), "edit")
+        if not clip.is_image:
+            self.side_stack.add_named(self._side_page(self._build_stab_page()), "stabilize")
+        body.append(self.side_stack)
         # the scrub preview lies over the whole panel, the side bar too, so its frames can be large
         content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         content.append(top)
+        # a line under the title row: the side bar's scroll shade starts there, rather than seeming to come
+        # from under the Original / Stabilized buttons
+        content.append(Gtk.Separator())
         content.append(body)
         overlay = Gtk.Overlay(hexpand=True, vexpand=True)
         overlay.set_child(content)
@@ -3282,11 +4855,76 @@ class ClipEditor(Gtk.Box):
         self._sync_from_clip()
         self._request_strip()
         self._request_zoomed_strip()
-        self._show_frame()
+        self.stills.request()
+        self.player.show_status()
         if clip.stab_on:
             self.app.request_stab(clip, priority=1)
+        if main.editor_tab != "edit" and not clip.is_image:
+            self.set_tab(main.editor_tab)
 
     # ----- layout
+
+    def _side_page(self, box):
+        """ a page of the side bar: it scrolls, shaded at an edge with more settings past it """
+        side = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, hexpand=False)
+        side.add_css_class("scroll-shade")
+        side.set_child(box)
+        self._wheel_scrolls(side)
+        return side
+
+    def _wheel_scrolls(self, side):
+        """ the wheel scrolls the side bar, even over a number box: GTK would change the number under the
+        pointer instead (and take the focus) as it comes by. Once a box has the focus, it is its own. """
+        boxes, todo = [], [side.get_child()]
+        while todo:
+            w = todo.pop()
+            if isinstance(w, Gtk.SpinButton):
+                boxes.append(w)
+                continue
+            child = w.get_first_child()
+            while child is not None:
+                todo.append(child)
+                child = child.get_next_sibling()
+        for box in boxes:
+            wheel = Gtk.EventControllerScroll(flags=Gtk.EventControllerScrollFlags.VERTICAL)
+            wheel.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)  # before the box's own
+            wheel.connect("scroll", lambda c, dx, dy, b=box: self._scroll_side(side, b, c, dy))
+            box.add_controller(wheel)
+
+    def set_tab(self, name):
+        """ show the Edit, Stabilize or Split tab. The picture, the timeline and the Trim section are in each;
+        the Split tab shows the whole frame (no crop), as recorded (not the stabilized preview). """
+        if self.clip.is_image:
+            name = "edit"
+        split = name == "split"
+        with self.updating:
+            self.tab_buttons[name].set_active(True)
+        if name == self.tab:
+            return
+        self.tab = self.main.editor_tab = name
+        if split and self.split_tab is None:
+            self.split_tab = SplitTab(self, self.main.split_state(self.clip))
+            self.split_slot.append(self.split_tab.strip)
+            self.split_slot.append(self.split_tab.graph)
+            self.side_stack.add_named(self.split_tab.page, "split")
+            self._wheel_scrolls(self.split_tab.page)
+        self.trim_box.get_parent().remove(self.trim_box)
+        slot = (self.split_tab.trim_slot if split else self.stab_trim_slot if name == "stabilize"
+                else self.trim_home)
+        slot.append(self.trim_box)
+        if self.trim_sep is not None:
+            self.trim_sep.set_visible(name == "edit")  # (the first section in the others)
+        self.side_stack.set_visible_child_name(name)
+        self.split_slot.set_visible(split)
+        self.add_split_btn.set_visible(split)
+        self.mode_box.set_visible(not split)
+        if split:
+            self.mode_orig.set_active(True)
+            self.split_tab.cuts_changed()
+        else:
+            self.timeline.update(marks=[])
+        self.view.editable = not split
+        self._sync_from_clip()
 
     def _build_controls(self):
         row = Gtk.Box(spacing=4)
@@ -3302,15 +4940,14 @@ class ClipEditor(Gtk.Box):
         self.time_label.set_margin_start(8)
         row.append(self.time_label)
         row.append(Gtk.Box(hexpand=True))
-        set_in = Gtk.Button(label="Start here", tooltip_text="Start the clip at this frame (I)")
-        set_in.connect("clicked", lambda *_: self.set_trim_in())
-        set_out = Gtk.Button(label="End here", tooltip_text="End the clip at this frame (O)")
-        set_out.connect("clicked", lambda *_: self.set_trim_out())
-        row.append(set_in)
-        row.append(set_out)
+        self.add_split_btn = Gtk.Button(label="Split Here", visible=False,
+                                        tooltip_text="Place a split point at this frame (S)")
+        self.add_split_btn.connect("clicked", lambda *_: self.split_tab and self.split_tab.place_at_playhead())
+        row.append(self.add_split_btn)
         # Original / Stabilized; it goes in the title bar
         box = self.mode_box = Gtk.Box()
         box.add_css_class("linked")
+        box.add_css_class("mode-switch")
         self.mode_orig = Gtk.ToggleButton(label="Original", active=True,
                                           tooltip_text="Show the clip as recorded (full resolution)")
         self.mode_stab = Gtk.ToggleButton(label="Stabilized", group=self.mode_orig,
@@ -3422,7 +5059,9 @@ class ClipEditor(Gtk.Box):
                 s.set_valign(Gtk.Align.CENTER)
             cross.attach(s, *places[side], 1, 1)
             self.crop_spins.append(s)
-        kept = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, valign=Gtk.Align.FILL)
+        # as high as the side boxes, and no higher: its vexpand set (to False) keeps the label's from passing up
+        # to the side bar, where the box would take any height to spare
+        kept = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, valign=Gtk.Align.FILL, vexpand=False)
         kept.add_css_class("crop-kept")
         self.crop_result = label("", css="hint", xalign=0.5, justify=Gtk.Justification.CENTER, wrap=True,
                                  vexpand=True, valign=Gtk.Align.CENTER)
@@ -3442,76 +5081,63 @@ class ClipEditor(Gtk.Box):
         if c.is_image:
             self._section(box, "Duration")
             g = self._grid(box)
-            self.image_dur = spin(0.1, 3600, 0.5, 1, c.image_duration, self._image_duration_changed, 6)
-            g.attach(label("Seconds"), 0, 0, 1, 1)
+            # in frames, the output's: a picture has none of its own
+            self.image_dur = TimeBox(0.1, 3600, c.image_duration, self._image_duration_changed, length=True,
+                                     frames=lambda: (self.main.output_fps(), None), step=0.5, digits=1, width=6)
+            self.image_dur_label = label("")
+            g.attach(self.image_dur_label, 0, 0, 1, 1)
             g.attach(self.image_dur, 1, 0, 1, 1)
         else:
-            # trim, with a button in the heading that undoes it
+            # trim, with a button in the heading that undoes it. It is in both tabs: moved to the one shown
+            self.trim_home = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            box.append(self.trim_home)
+            self.trim_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            self.trim_home.append(self.trim_box)
             self.trim_reset = reset_button("Undo the trim: keep the whole clip")
             self.trim_reset.connect("clicked", lambda *_: self.clear_trim())
-            self._section(box, "Trim", beside=self.trim_reset)
-            g = self._grid(box)
-            frame = 1 / float(c.fps or 30)  # + and - move a frame; a typed time goes to the nearest frame
-            self.trim_in_spin = spin(0, c.duration, frame, 2, cb=self._trim_from_spins, width=8)
-            self.trim_out_spin = spin(0, c.duration, frame, 2, cb=self._trim_from_spins, width=8)
-            for s, which in ((self.trim_in_spin, "in"), (self.trim_out_spin, "out")):
-                s.set_snap_to_ticks(True)
+            # the units are in the heading, which leaves the rows room for Use Current
+            self.trim_units = label("", css="hint")
+            self._section(self.trim_box, "Trim", beside=self.trim_reset, end=[self.trim_units])
+            first = self.trim_box.get_first_child()
+            self.trim_sep = first if isinstance(first, Gtk.Separator) else None
+            g = self._grid(self.trim_box)
+            # + and - move a frame; a typed time goes to the nearest frame, a typed frame number to that frame
+            self.trim_in_spin = TimeBox(0, c.duration, 0, self._trim_from_spins, self._frame_times,
+                                        on_typing=self._trim_typing)
+            self.trim_out_spin = TimeBox(0, c.duration, c.duration, self._trim_from_spins, self._frame_times,
+                                         on_typing=self._trim_typing)
+            self.trim_labels = (label("Start"), label("End"))
+            for row, (s, which) in enumerate(((self.trim_in_spin, "in"), (self.trim_out_spin, "out"))):
                 focus = Gtk.EventControllerFocus()  # while one has the focus, the preview shows its frames
                 focus.connect("enter", lambda _c, w=which: self.timeline.select(w, by="spin"))
                 focus.connect("leave", lambda _c, w=which: self.timeline.unselect(w, by="spin"))
                 s.add_controller(focus)
-            g.attach(label("Start (s)"), 0, 0, 1, 1)
-            g.attach(self.trim_in_spin, 1, 0, 1, 1)
-            g.attach(label("End (s)"), 0, 1, 1, 1)
-            g.attach(self.trim_out_spin, 1, 1, 1, 1)
+                use = Gtk.Button(label="Use Current", tooltip_text="Start the clip at the frame shown (I)"
+                                 if which == "in" else "End the clip at the frame shown (O)")
+                use.connect("clicked", lambda *_, w=which: self.set_trim_in() if w == "in" else self.set_trim_out())
+                g.attach(self.trim_labels[row], 0, row, 1, 1)
+                g.attach(s, 1, row, 1, 1)
+                g.attach(use, 2, row, 1, 1)
             self.trim_label = label("", css="hint")
-            box.append(self.trim_label)
-            split = Gtk.Button(label="Split at scene cuts…", halign=Gtk.Align.START,
-                               tooltip_text="Find the cuts in this video and save the pieces as separate videos")
-            split.connect("clicked", lambda *_: self.main.choose_split(self.clip.path))
-            box.append(split)
+            self.trim_box.append(self.trim_label)
+        self._show_unit_labels()
 
-        # stabilization
-        method = self.caps.stab_method
-        self.stab_switch = Gtk.Switch(sensitive=method is not None and not c.is_image)
-        self.stab_switch.connect("notify::active", lambda *_: self._stab_changed(analysis=True))
         if not c.is_image:
-            self._section(box, "Stabilize", self.stab_switch)
-            if method == "vidstab":
-                box.append(label("Two passes like OpenShot: track the camera's motion, then smooth its path and "
-                                 "move each frame to match.", css="hint", wrap=True))
-            elif method == "deshake":
-                box.append(label("Using ffmpeg's basic deshake filter, because this ffmpeg has no vid.stab.\n"
-                                 + install_hint("vidstab"), css="hint", wrap=True, selectable=True))
-            else:
-                box.append(label("Not available: this ffmpeg has neither vid.stab nor deshake.\n"
-                                 + install_hint("vidstab"), css="hint", wrap=True, selectable=True))
-            g = self._grid(box)
-            st = c.stab
-            self.smooth_spin = spin(1, 100, 1, value=st['smoothing'], width=5,
-                                    cb=lambda: self._stab_changed())
-            self.smooth_spin.set_tooltip_text("Frames before and after used to smooth the camera path. "
-                                              "Higher = steadier, but slow pans lag more.")
-            self.zoom_modes = ["auto", "adaptive", "none"]
-            self.zoom_dd = dropdown(["Zoom to hide edges", "Adaptive zoom", "No zoom"],
-                                    self.zoom_modes.index(st['zoom_mode']), cb=lambda: self._stab_changed())
-            self.extra_zoom = spin(-20, 50, 1, value=st['zoom'], width=5, cb=lambda: self._stab_changed())
-            self.edges_dd = dropdown(["Fill with previous frame", "Black"], 0 if st['edges'] == 'keep' else 1,
-                                     cb=lambda: self._stab_changed())
-            self.shaky_spin = spin(1, 10, 1, value=st['shakiness'], width=5, cb=lambda: self._stab_changed(True))
-            self.accuracy_spin = spin(1, 15, 1, value=st['accuracy'], width=5, cb=lambda: self._stab_changed(True))
-            rows = [("Smoothing", self.smooth_spin), ("Zoom", self.zoom_dd), ("Extra zoom %", self.extra_zoom),
-                    ("Edges", self.edges_dd), ("Shakiness", self.shaky_spin), ("Accuracy", self.accuracy_spin)]
-            if method == "deshake":
-                rows = [("Edges", self.edges_dd)]
-            self.stab_controls = [w for _, w in rows]
-            for i, (name, w) in enumerate(rows):
-                g.attach(label(name), 0, i, 1, 1)
-                g.attach(w, 1, i, 1, 1)
-            self.stab_status = label("", css="hint", wrap=True)
-            box.append(self.stab_status)
-            self.stab_bar = Gtk.ProgressBar(visible=False)
-            box.append(self.stab_bar)
+            # split: in the Split tab
+            open_split = Gtk.Button(label="Split Video", tooltip_text="Split the clip into pieces (S)")
+            open_split.connect("clicked", lambda *_: self.set_tab("split"))
+            self._section(box, "Split", end=[open_split])
+            box.append(label("Cut the clip into pieces at its scene cuts, or where you choose: as clips in this "
+                             "list, or as video files.", css="hint", wrap=True))
+
+            # stabilization: switched on or off here; its settings are in the Stabilize tab
+            self.stab_switches = [Gtk.Switch(sensitive=self.caps.stab_method is not None)]
+            open_stab = Gtk.Button(label="Open Stabilize Tab", tooltip_text="The stabilization settings, and "
+                                   "how far the analysis has got")
+            open_stab.connect("clicked", lambda *_: self.set_tab("stabilize"))
+            self._section(box, "Stabilize", self.stab_switches[0], end=[open_stab])
+            self.stab_summary = label("", css="hint", wrap=True)
+            box.append(self.stab_summary)
 
         # audio
         self.mute_switch = Gtk.Switch(sensitive=c.has_audio)
@@ -3522,12 +5148,63 @@ class ClipEditor(Gtk.Box):
 
         return box
 
+    def _build_stab_page(self):
+        """ the Stabilize tab's side bar: the Trim section (moved here while it is shown), then the settings """
+        c = self.clip
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin_start=12, margin_end=12,
+                      margin_bottom=12, margin_top=6)
+        self.stab_trim_slot = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        box.append(self.stab_trim_slot)
+        self._sections = 1  # (each section below gets a line above it)
+        method = self.caps.stab_method
+        self.stab_switch = Gtk.Switch(sensitive=method is not None)
+        self.stab_switches.append(self.stab_switch)
+        for sw in self.stab_switches:
+            sw.connect("notify::active", lambda sw, _p: self._stab_enable(sw.get_active()))
+        self._section(box, "Stabilize", self.stab_switch)
+        if method == "vidstab":
+            box.append(label("Two passes like OpenShot: track the camera's motion, then smooth its path and "
+                             "move each frame to match. Use “Stabilized” above the picture to preview it.",
+                             css="hint", wrap=True))
+        elif method == "deshake":
+            box.append(label("Using ffmpeg's basic deshake filter, because this ffmpeg has no vid.stab.\n"
+                             + install_hint("vidstab"), css="hint", wrap=True, selectable=True))
+        else:
+            box.append(label("Not available: this ffmpeg has neither vid.stab nor deshake.\n"
+                             + install_hint("vidstab"), css="hint", wrap=True, selectable=True))
+        g = self._grid(box)
+        st = c.stab
+        self.smooth_spin = spin(1, 100, 1, value=st['smoothing'], width=5,
+                                cb=lambda: self._stab_changed())
+        self.smooth_spin.set_tooltip_text("Frames before and after used to smooth the camera path. "
+                                          "Higher = steadier, but slow pans lag more.")
+        self.zoom_modes = ["auto", "adaptive", "none"]
+        self.zoom_dd = dropdown(["Zoom to hide edges", "Adaptive zoom", "No zoom"],
+                                self.zoom_modes.index(st['zoom_mode']), cb=lambda: self._stab_changed())
+        self.extra_zoom = spin(-20, 50, 1, value=st['zoom'], width=5, cb=lambda: self._stab_changed())
+        self.edges_dd = dropdown(["Fill with previous frame", "Black"], 0 if st['edges'] == 'keep' else 1,
+                                 cb=lambda: self._stab_changed())
+        self.shaky_spin = spin(1, 10, 1, value=st['shakiness'], width=5, cb=lambda: self._stab_changed())
+        self.accuracy_spin = spin(1, 15, 1, value=st['accuracy'], width=5, cb=lambda: self._stab_changed())
+        rows = [("Smoothing", self.smooth_spin), ("Zoom", self.zoom_dd), ("Extra zoom %", self.extra_zoom),
+                ("Edges", self.edges_dd), ("Shakiness", self.shaky_spin), ("Accuracy", self.accuracy_spin)]
+        if method == "deshake":
+            rows = [("Edges", self.edges_dd)]
+        self.stab_controls = [w for _, w in rows]
+        for i, (name, w) in enumerate(rows):
+            g.attach(label(name), 0, i, 1, 1)
+            g.attach(w, 1, i, 1, 1)
+        self.stab_status = label("", css="hint", wrap=True)
+        box.append(self.stab_status)
+        self.stab_bar = Gtk.ProgressBar(visible=False)
+        box.append(self.stab_bar)
+        return box
+
     # ----- keeping the widgets in step with the clip
 
     def _sync_from_clip(self):
         c = self.clip
-        self.updating = True
-        try:
+        with self.updating:
             crop = c.crop or (0, 0, c.vw, c.vh)
             x, y, w, h = crop
             for s, v in zip(self.crop_spins, (x, c.vw - x - w, y, c.vh - y - h)):
@@ -3536,15 +5213,16 @@ class ClipEditor(Gtk.Box):
             self.crop_result.set_text("Crop to\n{} × {}{}".format(w, h, "" if c.vsar == 1 else
                                                                 "\nshown as {} × {}".format(dw, dh)))
             self.crop_reset.set_sensitive(crop != (0, 0, c.vw, c.vh))
-            self.view.set_crop(crop)
+            self.view.set_crop(crop if self.tab != "split" else None)
             self._update_fit()
             self.mute_switch.set_active(c.muted)
             if not c.is_image:
                 self.trim_in_spin.set_value(c.trim_in)
                 self.trim_out_spin.set_value(self._out())
                 self.trim_reset.set_sensitive(c.trim_in > 0 or c.trim_out is not None)
-                self.trim_label.set_text("Clip length {}".format(fmt_time(c.effective_duration)))
-                self.stab_switch.set_active(c.stab['enabled'])
+                self._show_trim_length()
+                for sw in self.stab_switches:
+                    sw.set_active(c.stab['enabled'])
                 for w in self.stab_controls:
                     w.set_sensitive(c.stab['enabled'])
                 self._update_stab_status()
@@ -3555,8 +5233,6 @@ class ClipEditor(Gtk.Box):
                                  aspect=c.vw * float(c.vsar) / c.vh, strip=c.strip,
                                  fps=float(c.fps or 30))
             self._update_time()
-        finally:
-            self.updating = False
 
     def _update_stab_status(self):
         c = self.clip
@@ -3575,11 +5251,22 @@ class ClipEditor(Gtk.Box):
             self.stab_bar.set_fraction(c.proxy_progress)
         elif c.stab_state == 'ready':
             text = ("Showing the stabilized preview (lower resolution)." if self.mode == "stabilized"
-                    else "Ready. Use “Stabilized” below the picture to preview it.")
+                    else "Ready. Use “Stabilized” above the picture to preview it.")
         else:
             text = ""
         self.stab_status.set_text(text)
         self.stab_bar.set_visible(bar_visible)
+        # in the Edit tab, without the bar
+        if self.caps.stab_method is None:
+            summary = "Not available in this ffmpeg: see the Stabilize tab."
+        elif not c.stab_on:
+            summary = "Steady a shaky camera. The settings are in the Stabilize tab."
+        elif bar_visible:
+            summary = "{} {}%".format(text, int(100 * (c.stab_progress if c.stab_state == 'analyzing'
+                                                       else c.proxy_progress)))
+        else:
+            summary = text or "On."
+        self.stab_summary.set_text(summary)
         if self.mode == "stabilized" and c.proxy_state != 'ready':
             self.view.set_message(
                 "Analyzing camera motion… {}%".format(int(c.stab_progress * 100)) if c.stab_state == 'analyzing'
@@ -3588,23 +5275,23 @@ class ClipEditor(Gtk.Box):
                 if c.proxy_state == 'error' or c.stab_state == 'error' else self.view.message)
 
     def _on_clip_event(self, clip, what):
-        if what == "strip":
+        if what is ClipEvent.STRIP:
             self.timeline.update(strip=clip.strip)
-        elif what == "stab":
+        elif what is ClipEvent.STAB:
             if not self.clip.is_image:
                 self._update_stab_status()
             if self.mode == "stabilized":
                 self._ensure_proxy()
-        elif what == "proxy":
+        elif what is ClipEvent.PROXY:
             self._update_stab_status()
             if self.mode == "stabilized" and clip.proxy_state == 'ready':
-                self._drop_media()
-                self._show_frame(force=True)
-        elif what == "thumb" and self.view.texture is None and self.view.paintable is None:
+                self.player.release()
+                self.stills.request(force=True)
+        elif what is ClipEvent.THUMB and self.view.texture is None and self.view.paintable is None:
             self.view.set_texture(clip.thumb)
 
     def _changed(self):
-        self.clip.emit("edit")
+        self.clip.emit(ClipEvent.EDIT)
 
     # ----- crop
 
@@ -3660,7 +5347,7 @@ class ClipEditor(Gtk.Box):
 
     def _orientation_changed(self):
         c = self.clip
-        c.strip, c.strip_requested = {}, set()  # the filmstrip is made again, turned or mirrored
+        c.drop_strip()  # the filmstrip is made again, turned or mirrored
         c.edit_position = self.position
         self._changed()
         GLib.idle_add(lambda: (self.main.show_panel(c), False)[1])  # sizes changed everywhere: rebuild
@@ -3714,10 +5401,11 @@ class ClipEditor(Gtk.Box):
         self.detect_btn.set_sensitive(False)
         self.detect_btn.set_label("Looking…")
         clip, caps = self.clip, self.caps
+        snap = clip.snapshot()
 
         def work(job):
             try:
-                found, err = detect_crop(caps, clip, job), None
+                found, err = detect_crop(caps, snap, job), None
             except UserError as e:
                 found, err = None, e
             idle(done, found, err)
@@ -3727,6 +5415,8 @@ class ClipEditor(Gtk.Box):
             self.detect_btn.set_label("Auto-Crop")
             if err:
                 message_dialog(self.main, "Couldn't look for borders", str(err), err.details)
+            elif clip.orient != snap.orient or self.main.panel is not self:
+                pass  # turned, or closed, meanwhile: the borders found are of another picture
             elif not found or found == (0, 0, clip.vw, clip.vh):
                 message_dialog(self.main, "No borders found", "The picture already fills the whole frame.",
                                kind="info")
@@ -3738,6 +5428,54 @@ class ClipEditor(Gtk.Box):
 
     def _out(self):
         return self.clip.trim_out if self.clip.trim_out is not None else self.clip.duration
+
+    def _frame_times(self):
+        """ (fps, the clip's FrameTable, or None while it is read): what its time boxes go by """
+        c = self.clip
+        table = None if c.is_image else frame_table(self.caps, c.path, c.video_index, self._frame_times_read)
+        return float(c.fps or 30), table
+
+    def _frame_times_read(self, table):
+        if table is not None and self.get_parent() is not None:  # (not when another clip's panel is shown)
+            self.units_changed()
+
+    def units_changed(self):
+        """ times are to be shown the other way (the title bar's Time / Frames switch), or the frames' times
+        have been read: show them again """
+        self._show_unit_labels()
+        for box in (getattr(self, name, None) for name in ("trim_in_spin", "trim_out_spin", "image_dur")):
+            if box is not None:
+                box.refresh()
+        if not self.clip.is_image:
+            self._show_trim_length()
+        self._update_time()
+        if self.split_tab is not None:
+            self.split_tab.units_changed()
+
+    def _show_unit_labels(self):
+        if self.clip.is_image:
+            self.image_dur_label.set_text("Frames" if Units.frames else "Seconds")
+        else:
+            self.trim_units.set_text("in frames" if Units.frames else "in seconds")
+
+    def _show_trim_length(self):
+        c = self.clip
+        if Units.frames:
+            fps, table = self._frame_times()
+            n = frame_at(self._out(), fps, table) - frame_at(c.trim_in, fps, table)
+            self.trim_label.set_text("Clip length {} frames ({})".format(n, fmt_time(c.effective_duration)))
+        else:
+            self.trim_label.set_text("Clip length {}".format(fmt_time(c.effective_duration)))
+
+    def _trim_typing(self, t, text):
+        """ while a time is typed in Start or End: what it will be, under them """
+        if text is None:
+            self._show_trim_length()
+        elif t is None:
+            self.trim_label.set_text("Type seconds (12.5), m:ss (1:05.5) or a frame (300f)" if text.strip() else "")
+        else:
+            fps, table = self._frame_times()
+            self.trim_label.set_text("= {} · frame {}".format(fmt_time(t), frame_at(t, fps, table)))
 
     def _trim_from_spins(self):
         if self.updating:
@@ -3792,12 +5530,18 @@ class ClipEditor(Gtk.Box):
 
     # ----- stabilization
 
-    def _stab_changed(self, analysis=False):
+    def _stab_enable(self, on):
+        """ a Stabilize switch (in the Edit tab or the Stabilize tab) was flipped """
+        if self.updating:
+            return
+        self.clip.stab['enabled'] = on
+        self._stab_changed()
+
+    def _stab_changed(self):
         if self.updating:
             return
         c = self.clip
         st = c.stab
-        st['enabled'] = self.stab_switch.get_active()
         st['smoothing'] = int(self.smooth_spin.get_value())
         st['zoom_mode'] = self.zoom_modes[self.zoom_dd.get_selected()]
         st['zoom'] = int(self.extra_zoom.get_value())
@@ -3828,19 +5572,19 @@ class ClipEditor(Gtk.Box):
     def _ensure_proxy(self):
         """ make sure the stabilized preview exists or is on its way """
         self.app.request_proxy(self.clip)
-        if self.clip.proxy_state != 'ready' and self.media is not None and self.media_path != self.clip.path:
-            self._drop_media()  # it was playing an out-of-date preview
+        if self.clip.proxy_state != 'ready' and self.player.playing_preview:
+            self.player.release()  # it was playing an out-of-date preview
         self._update_stab_status()
 
     def set_mode(self, mode):
         if mode == self.mode:
             return
         self.mode = mode
-        self._drop_media()
+        self.player.release()
         if mode == "stabilized":
             self._ensure_proxy()
         self.view.set_message("" if mode == "original" else self.view.message)
-        self._show_frame(force=True)
+        self.stills.request(force=True)
 
     # ----- audio
 
@@ -3854,30 +5598,45 @@ class ClipEditor(Gtk.Box):
     # ----- position, frames and playback
 
     def _update_time(self):
-        self.time_label.set_text("{} / {}".format(fmt_time(self.position), fmt_time(self.clip.duration)))
+        """ where the playhead is in the kept part, and how long that is; where it is in the whole video
+        when hovered, if trimmed """
+        c = self.clip
+        if Units.frames and not c.is_image:
+            fps, table = self._frame_times()
+            total = len(table) if table is not None else frame_at(c.duration, fps)
+            k, k0 = frame_at(self.position, fps, table), frame_at(c.trim_in, fps, table)
+            shown = "frame {} / {}".format(k - k0, frame_at(self._out(), fps, table) - k0)
+            whole = "frame {} / {}".format(k, total)
+        else:
+            shown = "{} / {}".format(fmt_time(max(0.0, self.position - c.trim_in)), fmt_time(c.effective_duration))
+            whole = "{} / {}".format(fmt_time(self.position), fmt_time(c.duration))
+        self.time_label.set_text(shown)
+        trimmed = not c.is_image and (c.trim_in > 0 or c.trim_out is not None)
+        self.time_label.set_tooltip_text("In the whole video: " + whole if trimmed else None)
 
     def _on_timeline(self, t, final):
         self.seek(t)
 
-    def _on_scrub_preview(self, t, x):
+    def _on_scrub_preview(self, t, x, handle=None):
         """ show (or hide, when t is None) the frame at t enlarged, between strips of frames from the
-        3 s before and after it """
+        3 s before and after it. Frames cut off by the trim are striped, unless they are a trim handle's
+        (`handle`): there both sides of the cut are what is being looked at. """
         c = self.clip
         if t is None or c.is_image:
             self.preview_at = None
-            self.middle_wanted = self.strip_wanted = None
+            self.middle_frames.forget()
+            self.side_frames.forget()
             self.scrub_preview.hide()
             return
-        self.preview_at = (t, x)
+        self.preview_at = (t, x, handle)
         end = max(0.0, c.duration - 0.05)
         out = self._out()
 
-        def nearest_strip(tt):  # the filmstrip picture, until the real frame arrives
-            return c.strip[min(c.strip, key=lambda i: abs(c.strip[i][0] - tt))][1] if c.strip else None
-
+        # until a frame comes it is a checkerboard: a nearby filmstrip picture would be the wrong frame
         mkey = round(min(t, end) * 10) / 10
-        middle = self.middle_cache.get(mkey) or self.strip_cache.get(mkey) or nearest_strip(t)
-        caption = fmt_time(t) + ("" if c.trim_in <= t <= out else " \u00b7 cut")
+        middle = self.middle_frames.get(mkey) or self.side_frames.get(mkey)
+        mcut = not c.trim_in <= t <= out
+        caption = fmt_time(t) + (" \u00b7 cut" if mcut else "")
         # the strip frames sit on a half-second grid, so small pointer moves reuse them
         n = ScrubPreview.SIDE
         step = ScrubPreview.SPAN / n
@@ -3888,65 +5647,67 @@ class ClipEditor(Gtk.Box):
             if tt < -0.01 or tt > c.duration + 0.01:
                 return False, False
             key = round(min(max(tt, 0.0), end) * 10) / 10
-            texture = self.strip_cache.get(key)
+            texture = self.side_frames.get(key)
             if texture is None:
                 wanted.append(key)
-                texture = nearest_strip(tt)
             return texture, not c.trim_in - 0.01 <= tt <= out + 0.01
 
         before = [slot(g - k * step) for k in range(n, 0, -1)]
         after = [slot(g + k * step) for k in range(1, n + 1)]
-        self.scrub_preview.show_at(x, c.vw * float(c.vsar) / c.vh, (middle, caption), before, after)
+        self.scrub_preview.show_at(x, c.vw * float(c.vsar) / c.vh, (middle, caption, mcut), before, after,
+                                   hatch=handle is None)
 
-        if mkey not in self.middle_cache and mkey != self.middle_wanted:
-            self.middle_wanted = mkey
-            self._fetch_previews(self.middle_worker, [mkey], ScrubPreview.MIDDLE_PX, self.middle_cache, 12)
+        self.middle_frames.request([(mkey, mkey)], self._preview_fetcher(ScrubPreview.MIDDLE_PX),
+                                   self._preview_ready)
         wanted.sort(key=lambda k: abs(k - t))  # the nearest first
-        if not wanted:
-            self.strip_wanted = None
-        elif wanted != self.strip_wanted:
-            self.strip_wanted = wanted
-            self._fetch_previews(self.preview_worker, wanted, ScrubPreview.SIDE_PX, self.strip_cache, 80)
+        if wanted:
+            self.side_frames.request([(k, k) for k in wanted], self._preview_fetcher(ScrubPreview.SIDE_PX),
+                                     self._preview_ready)
+        else:
+            self.side_frames.forget()
 
-    def _fetch_previews(self, worker, keys, th, cache, limit):
-        c, caps, orient = self.clip, self.caps, self.clip.orient
-        tw = max(2, int(th * c.vw * float(c.vsar) / c.vh))
-        superseded = (lambda: self.middle_wanted != keys[0]) if cache is self.middle_cache else \
-            (lambda: self.strip_wanted is not keys)
+    def _preview_fetcher(self, th):
+        """ fetch_one for the preview's FrameCaches: the frame at t, th pixels high """
+        caps, snap = self.caps, self.clip.snapshot()
+        tw = max(2, int(th * snap.vw * float(snap.vsar) / snap.vh))
 
-        def fetch():
-            for key in keys:
-                if superseded():  # the pointer has moved on
-                    return
-                if key in cache:
-                    continue
-                try:
-                    data = extract_rgb(caps, c.path, c.video_index, key, tw, th, Job(), orient=orient,
-                                       color=c.color)
-                except UserError:
-                    continue
-                idle(self._preview_ready, cache, limit, key, tw, th, data, orient)
-        worker.request(fetch)
+        def fetch_one(job, t):
+            return tw, th, extract_rgb(caps, snap.path, snap.video_index, t, tw, th, job, orient=snap.orient,
+                                       color=snap.color)
+        return fetch_one
 
-    def _preview_ready(self, cache, limit, key, tw, th, data, orient):
-        if orient != self.clip.orient:
-            return
-        cache[key] = rgb_texture(tw, th, data)
-        if cache is self.middle_cache and self.middle_wanted == key:
-            self.middle_wanted = None
-        while len(cache) > limit:  # forget the oldest
-            cache.pop(next(iter(cache)))
+    def _preview_ready(self, key, tex):
         if self.preview_at is not None:
             self._on_scrub_preview(*self.preview_at)
 
     def step(self, frames):
-        fps = float(self.clip.fps or 30)
-        self.seek(self.position + frames / fps)
+        """ to the frame `frames` frames on (back when < 0): its exact time once the frames' times are known """
+        t = self.stills.step_target(frames)
+        self.seek(t if t is not None else self.position + frames / float(self.clip.fps or 30))
+
+    def _trim_frame_step(self, t, n):
+        """ for a trim handle: the time n frames on from the frame at t (the end of the clip past the last
+        one), or None while the times of the clip's frames aren't known """
+        c = self.clip
+        table = None if c.is_image else frame_table(self.caps, c.path, c.video_index)
+        if table is None:
+            return None
+        k = min(max(table.at(t) + n, 0), len(table))
+        return table.times[k] if k < len(table) else c.duration
 
     def _kept_bounds(self):
-        """ where the playhead can be: in the kept part, up to just before its end """
+        """ where the playhead can be: in the kept part, up to its last frame. (The frame shown at a time is the
+        first one from there on, as an accurate seek gives, so a time just before the end of the kept part
+        would show the frame after it.) That frame's exact time once the times of the frames are known;
+        until then, a frame's length before the end. """
         c = self.clip
-        return c.trim_in, max(c.trim_in, min(self._out(), c.duration) - 0.001)
+        end = min(self._out(), c.duration)
+        if c.is_image:
+            return c.trim_in, max(c.trim_in, end - 0.001)
+        table = frame_table(self.caps, c.path, c.video_index)
+        k = table.at(end) - 1 if table is not None else -1
+        last = table.times[k] if k >= 0 else end - 1 / float(c.fps or 30)
+        return c.trim_in, max(c.trim_in, last)
 
     def seek(self, t):
         c = self.clip
@@ -3954,89 +5715,50 @@ class ClipEditor(Gtk.Box):
         self.position = min(max(lo, t), hi)
         self.timeline.update(position=self.position)
         self._update_time()
-        if self.media is not None and self.media.get_playing():
-            self.media.seek(self._media_us(self.position))
-            return
-        if self._media_starting():
-            self.pending_play = self.position  # it starts from here once it is ready
-            return
-        # show the nearest filmstrip picture at once, then the exact frame
-        if c.strip and self.view.paintable is None and self.mode == "original":
-            idx = min(c.strip, key=lambda i: abs(c.strip[i][0] - self.position))
-            if self.view.texture is None or self.view.texture.get_width() <= c.strip[idx][1].get_width():
-                self.view.set_texture(c.strip[idx][1])
-        if self.scrub_timer:
-            GLib.source_remove(self.scrub_timer)
-        self.scrub_timer = GLib.timeout_add(40, self._scrub_fire)
-
-    def _scrub_fire(self):
-        self.scrub_timer = None
-        self._show_frame()
-        return False
-
-    def _frame_source(self):
-        """ (path, stream index, width, height, clip time at its start) to take still frames from """
-        c = self.clip
-        if self.mode == "stabilized":
-            if c.proxy_state != 'ready':
-                return None
-            p = c.proxy  # made without the turn; it is turned as frames are taken from it
-            w, h = rotated_size(p['width'], p['height'], c.rotate)
-            return p['path'], 0, w, h, p['start']
-        w, h = frame_size(c.vw, c.vh, MAX_FRAME_SIDE)
-        return c.path, c.video_index, w, h, 0.0
+        if not self.player.seek(self.position):  # (ffmpeg's frames stop: moving the playhead pauses them)
+            self.stills.moved()
 
     def _outside_kept_part(self):
         return self.mode == "stabilized" and not (self.clip.trim_in <= self.position <= self._out())
 
-    def _show_frame(self, force=False):
-        src = self._frame_source()
-        if src is None or not self.caps.ffmpeg:
-            return
-        path, index, w, h, offset = src
-        t = None
-        if not self.clip.is_image:
-            # the stabilized preview starts at the trim start; outside the kept part show its nearest end
-            t = min(max(self.position - offset, 0.0), max(0.0, self.clip.effective_duration - 0.05)) \
-                if self.mode == "stabilized" else self.position
-        if not force and self.shown_frame == (src, t) and self.view.paintable is None:
-            return
-        self.gen += 1
-        gen = self.gen
-        caps = self.caps
-        orient = self.clip.orient
-        color = None if self.mode == "stabilized" else self.clip.color  # the stabilized preview is SDR
-
-        def fetch():
-            if gen != self.gen:
-                return
-            try:
-                data = extract_rgb(caps, path, index, t, w, h, Job(), orient=orient, color=color)
-                idle(self._frame_ready, gen, src, t, w, h, data, None)
-            except UserError as e:
-                idle(self._frame_ready, gen, src, t, w, h, None, e)
-        self.frame_worker.request(fetch)
-
-    def _media_starting(self):
-        """ play was pressed and the video is getting ready: it is in the view, waiting for its frames """
-        return self.media is not None and self.pending_play is not None
-
-    def _frame_ready(self, gen, src, t, w, h, data, err):
-        # a still that was asked for before play was pressed must not take the playing video's place
-        if gen != self.gen or (self.media is not None and self.media.get_playing()) or self._media_starting():
-            return
-        if err:
-            self.view.set_message("Couldn't show this frame: {}".format(err))
-            return
-        self.shown_frame = (src, t)
-        self.view.set_texture(rgb_texture(w, h, data))
+    def update_outside_message(self):
         self.view.set_message("Outside the kept part: the stabilized preview only covers the trimmed clip"
                               if self._outside_kept_part() else "")
 
-    def _strip_times(self, t0, t1):
-        """ the filmstrip's frames over t0..t1: {key (the time in ms): time} """
+    # ----- what the player and the stills use
+
+    def media_source(self):
+        """ (path, clip time at its start) of what GStreamer plays: the clip, or its stabilized preview
+        (None while that isn't ready) """
+        if self.mode == "stabilized":
+            if self.clip.proxy_state != 'ready':
+                return None
+            return self.clip.proxy['path'], self.clip.proxy['start']
+        return self.clip.path, 0.0
+
+    def player_moved(self, t):
+        """ playing moved the playhead to t """
+        self.position = t
+        self.timeline.update(position=t)
+        self._update_time()
+
+    def player_state(self, playing):
+        self.play_btn.set_icon_name("media-playback-pause-symbolic" if playing else "media-playback-start-symbolic")
+
+    def show_problem(self, text):
+        self.banner.set_text(text)
+        self.banner.set_visible(True)
+
+    def hide_problem(self, text):
+        """ hide the banner if it still says text """
+        if self.banner.get_text() == text:
+            self.banner.set_visible(False)
+
+    def _strip_times(self, t0, t1, exact):
+        """ the filmstrip's frames over t0..t1: {key (the time in ms, exact): time}. The exact frames have
+        keys of their own: a quick one at the same time doesn't stand in for one when zoomed in """
         times = (t0 + (i + 0.5) * (t1 - t0) / self.STRIP_COUNT for i in range(self.STRIP_COUNT))
-        return {int(round(t * 1000)): t for t in times}
+        return {(int(round(t * 1000)), exact): t for t in times}
 
     def _request_strip(self, t0=0.0, t1=None):
         """ ask for STRIP_COUNT small frames spread over t0..t1: the whole clip, or the kept part the
@@ -4045,35 +5767,34 @@ class ClipEditor(Gtk.Box):
         c = self.clip
         if c.is_image or not self.caps.ffmpeg:
             return
-        whole = self._strip_times(0.0, c.duration)
+        whole = self._strip_times(0.0, c.duration, False)
         zoomed = t1 is not None
-        wanted = self._strip_times(t0, t1) if zoomed else whole
+        wanted = self._strip_times(t0, t1, True) if zoomed else whole
         if zoomed:
-            for key in [k for k in c.strip if k not in whole and k not in wanted]:
-                del c.strip[key]
+            for key in [k for k in c.strip_requested if k not in whole and k not in wanted]:
+                c.strip.pop(key, None)
                 c.strip_requested.discard(key)
+                job = c.strip_jobs.pop(key, None)
+                if job is not None:
+                    job.cancel()  # (not started yet: it never will be; under way: its ffmpeg is stopped)
         th = 96
         tw = max(2, int(th * c.vw * float(c.vsar) / c.vh))
-        caps = self.caps
-        orient = c.orient
+        caps, snap = self.caps, c.snapshot()
         for key, t in wanted.items():
             if key in c.strip_requested:
                 continue
             c.strip_requested.add(key)
 
             def work(job, key=key, t=t):
-                if c.removed or key not in c.strip_requested:
-                    return
                 try:
                     # over the whole clip, any frame near t will do (keyframes are quicker); zoomed in, the
                     # nearest keyframe may be outside the kept part, so take the frame itself
-                    data = extract_rgb(caps, c.path, c.video_index, t, tw, th, job, accurate=zoomed,
-                                       background=True, orient=orient, color=c.color)
+                    data = extract_rgb(caps, snap.path, snap.video_index, t, tw, th, job, accurate=zoomed,
+                                       background=True, orient=snap.orient, color=snap.color)
                 except UserError:
                     return
-                if c.orient == orient:  # not turned or mirrored again meanwhile
-                    idle(self._strip_ready, c, key, t, tw, th, data)
-            self.app.light.submit(work, priority=1 if not zoomed else 2, name="filmstrip")
+                idle(self._strip_ready, c, key, t, tw, th, data, zoomed, snap.orient)
+            c.strip_jobs[key] = self.app.light.submit(work, priority=1 if not zoomed else 2, name="filmstrip")
 
     def _request_zoomed_strip(self):
         """ when trimmed, frames for the kept part too, which the timeline spreads over its width """
@@ -4084,126 +5805,19 @@ class ClipEditor(Gtk.Box):
         return False
 
     @staticmethod
-    def _strip_ready(c, key, t, tw, th, data):
-        if key not in c.strip_requested:  # let go while it was being made
+    def _strip_ready(c, key, t, tw, th, data, exact, orient):
+        c.strip_jobs.pop(key, None)
+        if key not in c.strip_requested or c.orient != orient:  # let go, or turned, while it was being made
             return
-        c.strip[key] = (t, rgb_texture(tw, th, data))
-        c.emit("strip")
-
-    def _media_problem(self, text):
-        self.banner.set_text(text)
-        self.banner.set_visible(True)
-
-    def _ensure_media(self):
-        if self.mode == "stabilized":
-            if self.clip.proxy_state != 'ready':
-                return None
-            path, offset = self.clip.proxy['path'], self.clip.proxy['start']
-        else:
-            path, offset = self.clip.path, 0.0
-        if self.media is not None and self.media_path == path:
-            return self.media
-        self._drop_media()
-        try:
-            m = Gtk.MediaFile.new_for_filename(path)
-        except Exception as e:
-            m = None
-            err = str(e)
-        else:
-            err = m.get_error()
-            err = err.message if err else None
-            if type(m).__gtype__.name == "GtkNoMediaFile":
-                err = err or "GTK was built without video playback support"
-        if m is None or err:
-            self._media_problem("Playback isn't available ({}). You can still scrub through the clip with the "
-                                "bar below.\n{}".format(err, install_hint("media")))
-            return None
-        m.connect("notify::timestamp", self._on_media_time)
-        m.connect("notify::prepared", self._on_media_prepared)
-        m.connect("notify::playing", self._on_media_playing)
-        m.connect("notify::error", self._on_media_error)
-        self.media, self.media_path, self.media_offset = m, path, offset
-        self.update_mute()
-        return m
-
-    def update_mute(self):
-        if self.media is not None:
-            self.media.set_muted(self.clip.muted or self.main.mute_all)
-
-    def _drop_media(self):
-        if self.media is not None:
-            self.media.pause()
-            if self.view.paintable is self.media:
-                self.view.set_paintable(None)
-                if self.clip.thumb is not None and self.view.texture is None:
-                    self.view.set_texture(self.clip.thumb)
-            self.media = None
-            self.media_path = None
-        self.pending_play = None
-        self.play_btn.set_icon_name("media-playback-start-symbolic")
+        c.strip[key] = (t, rgb_texture(tw, th, data), exact)
+        c.emit(ClipEvent.STRIP)
 
     def toggle_play(self):
-        if self.clip.is_image:
-            return
-        if self.media is not None and self.media.get_playing():
-            self.media.pause()
-            return
-        if self._media_starting():  # pressed again before it began: don't start after all
-            self.pending_play = None
-            self.view.set_paintable(None)  # back to the still frame
-            self._show_frame(force=True)
-            return
-        m = self._ensure_media()
-        if m is None:
-            return
-        start = self.position
-        if not (self.clip.trim_in <= start < self._out() - 0.05):
-            start = self.clip.trim_in
-        # forget any still frame still on its way: it would replace the video when it arrived
-        self.gen += 1
-        if self.scrub_timer:
-            GLib.source_remove(self.scrub_timer)
-            self.scrub_timer = None
-        self.view.set_paintable(m)
-        if m.is_prepared():
-            m.seek(self._media_us(start))
-            m.play()
-        else:
-            self.pending_play = start
+        if not self.clip.is_image:
+            self.player.toggle()
 
-    def _media_us(self, t):
-        """ clip time -> position in the playing file, in microseconds """
-        return int(max(0.0, t - self.media_offset) * 1e6)
-
-    def _on_media_prepared(self, m, _pspec):
-        if self.pending_play is not None and m.is_prepared():
-            m.seek(self._media_us(self.pending_play))
-            self.pending_play = None
-            m.play()
-
-    def _on_media_playing(self, m, _pspec):
-        self.play_btn.set_icon_name("media-playback-pause-symbolic" if m.get_playing()
-                                     else "media-playback-start-symbolic")
-        if not m.get_playing():
-            self.shown_frame = None
-
-    def _on_media_time(self, m, _pspec):
-        if not m.get_playing():
-            return
-        t = m.get_timestamp() / 1e6 + self.media_offset
-        if t >= self._out():
-            m.pause()
-            t = self._out()
-        self.position = t
-        self.timeline.update(position=t)
-        self._update_time()
-
-    def _on_media_error(self, m, _pspec):
-        err = m.get_error()
-        if err:
-            self._media_problem("Playback stopped: {}\nScrubbing with the bar below still works.".format(err.message))
-            self._drop_media()
-            self._show_frame(force=True)
+    def update_mute(self):
+        self.player.update_mute()
 
     # ----- keys & closing
 
@@ -4232,6 +5846,10 @@ class ClipEditor(Gtk.Box):
             self.set_trim_in()
         elif keyval in (Gdk.KEY_o, Gdk.KEY_O):
             self.set_trim_out()
+        elif keyval in (Gdk.KEY_s, Gdk.KEY_S):
+            if not self.clip.is_image:  # a split point here, in the Split tab
+                self.set_tab("split")
+                self.split_tab.place_at_playhead()
         elif keyval == Gdk.KEY_Home:
             self.seek(self.clip.trim_in)
         elif keyval == Gdk.KEY_End:
@@ -4263,17 +5881,23 @@ class ClipEditor(Gtk.Box):
         self.fit_label.set_visible(bool(text))
 
     def pause(self):
-        if self.media is not None:
-            self.media.pause()
+        self.player.pause()
 
     def dispose(self):
         """ when another clip is shown instead: stop playback and background work for this panel """
         self.clip.edit_position = self.position
-        self.frame_worker.stop()
-        self.middle_worker.stop()
-        self.preview_worker.stop()
-        self._drop_media()
-        for t in (self.scrub_timer, self.stab_timer, self.zoom_timer):
+        # what is typed in a time box and not yet taken is dropped: the focus leaving it as the panel goes
+        # would take it, and change the clip under the panel that comes instead
+        for box in (getattr(self, name, None) for name in ("trim_in_spin", "trim_out_spin", "image_dur")):
+            if box is not None:
+                box.on_change = box.on_typing = None
+        if self.split_tab is not None:
+            self.split_tab.detach()  # (the clip's SplitState, and the work it does, carry on)
+        self.stills.stop()
+        self.middle_frames.stop()  # (pictures of the clip turned another way must not come after)
+        self.side_frames.stop()
+        self.player.release()
+        for t in (self.stab_timer, self.zoom_timer):
             if t:
                 GLib.source_remove(t)
         if self.stab_timer:
@@ -4379,10 +6003,10 @@ class ClipRow(Gtk.ListBoxRow):
     def _mute_toggled(self, btn):
         if self.clip.muted != btn.get_active():
             self.clip.muted = btn.get_active()
-            self.clip.emit("edit")
+            self.clip.emit(ClipEvent.EDIT)
 
     def _on_clip_event(self, clip, what):
-        if what == "edit":
+        if what is ClipEvent.EDIT:
             self.set_render_status("")  # an earlier "encoded" no longer applies
         self.refresh()
 
@@ -4452,6 +6076,10 @@ class MainWindow(Gtk.ApplicationWindow):
         self.clips = []
         self.rows = {}
         self.panel = None  # the ClipEditor of the selected clip
+        self.editor_tab = "edit"  # the panel's tab: "edit", or "split" (kept from clip to clip)
+        self.split_states = {}  # clip id -> SplitState, once its Split tab has been shown
+        self.pending_split = None  # a video being added, to show in the Split tab once it has been read
+        self.force_close = False
         self.thumb_timers = {}
         self.reordering = False
         self.changed_timer = None
@@ -4459,10 +6087,9 @@ class MainWindow(Gtk.ApplicationWindow):
         self.mute_all = False
         self.size_auto = self.fps_auto = self.name_auto = self.dir_auto = True
         self.out_dir = None
-        self.updating = False
+        self.updating = Quiet()
         self.render_job = None
         self.render_count = 0
-        self.render_failed_clip = None
         self.partial_path = None
         self.result_path = None
         self.banner_keys = {}
@@ -4472,17 +6099,25 @@ class MainWindow(Gtk.ApplicationWindow):
         add.connect("clicked", lambda *_: self.choose_files())
         header.pack_start(add)
         menu = Gio.Menu()
-        menu.append("Split a video at its cuts…", "win.split")
+        menu.append("Split a video…", "win.split")
         menu.append("What can this ffmpeg do?", "win.caps")
         menu.append("About", "win.about")
         mb = Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=menu, tooltip_text="Menu")
         header.pack_end(mb)
-        self.preview_btn = Gtk.Button(label="Preview", tooltip_text="Make a quick low-resolution version of the "
-                                      "result and play it")
-        self.preview_btn.connect("clicked", lambda *_: self.start_render(preview=True))
-        header.pack_end(self.preview_btn)
+        # how times are shown and typed: in seconds, or as frame numbers (either can be typed: 12.5s, 300f)
+        units = Gtk.Box(css_classes=["linked", "mode-switch"])
+        tip = ("Show times {}. Either can be typed in a time box: 12.5s, 1:05.5 or 300f; a plain whole number "
+               "is {}.")
+        self.units_time = Gtk.ToggleButton(label="Time", active=not Units.frames,
+                                           tooltip_text=tip.format("in seconds", "seconds"))
+        self.units_frames = Gtk.ToggleButton(label="Frames", group=self.units_time, active=Units.frames,
+                                             tooltip_text=tip.format("as frame numbers", "a frame number"))
+        for b, frames in ((self.units_time, False), (self.units_frames, True)):
+            b.connect("toggled", lambda b, f=frames: b.get_active() and self.set_units(f))
+            units.append(b)
+        header.pack_end(units)
         self.set_titlebar(header)
-        self.header_widgets = (add, mb, self.preview_btn)
+        self.header_widgets = (add, mb)
         for name, cb in (("caps", self._show_caps), ("about", self._about), ("split", self.choose_split),
                          ("add-files", self.choose_files), ("add-folder", self.choose_source_folder)):
             a = Gio.SimpleAction.new(name, None)
@@ -4641,7 +6276,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self.sizes_pop = Gtk.Popover()
         self.sizes_btn.set_popover(self.sizes_pop)
         size.append(self.sizes_btn)
-        self.auto_btn = icon_button("view-refresh-symbolic", "Back to the automatic size and frame rate",
+        self.auto_btn = icon_button("edit-undo-symbolic", "Back to the automatic size and frame rate",
                                     self._auto_settings)
         size.append(self.auto_btn)
         g.attach(size, 1, 1, 3, 1)
@@ -4711,7 +6346,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self.play_btn.connect("clicked", lambda *_: launch_uri(Gio.File.new_for_path(self.result_path).get_uri(), self))
         self.cancel_btn = Gtk.Button(label="Cancel", visible=False)
         self.cancel_btn.connect("clicked", lambda *_: self.render_job and self.render_job.cancel())
-        self.combine_btn = Gtk.Button(label="Combine", css_classes=["suggested-action"])
+        self.combine_btn = Gtk.Button(label="Export Video", css_classes=["suggested-action"])
         self.combine_btn.connect("clicked", lambda *_: self.on_combine())
         for w in (self.folder_btn, self.play_btn, self.cancel_btn, self.combine_btn):
             box.append(w)
@@ -4800,23 +6435,28 @@ class MainWindow(Gtk.ApplicationWindow):
             log("can't use", c.path, "|", err, err.details or "")
         else:
             c.apply_probe(info)
-            self.app.light.submit(lambda job: self._thumbnail(job, c), priority=2, name="thumbnail")
-        c.emit("probe")
+            self.app.light.submit(lambda job, snap=c.snapshot(): self._thumbnail(job, c, snap), priority=2,
+                                  name="thumbnail")
+        c.emit(ClipEvent.PROBE)
+        if self.pending_split is not None and c.path == self.pending_split:
+            self.pending_split = None
+            self._show_split(c)
 
     @staticmethod
     def _thumb_time(c):
         """ a frame a little way into the kept part of the clip """
         return None if c.is_image else c.trim_in + min(c.effective_duration * 0.1, 5.0)
 
-    def _thumbnail(self, job, c):
+    def _thumbnail(self, job, c, snap):
+        """ in a worker: the thumbnail of clip c, as it was when asked for (snap) """
         if c.removed or not self.caps.ffmpeg:
             return
         th = 126
-        tw = max(2, min(400, int(th * c.vw * float(c.vsar) / c.vh)))
-        orient = c.orient
+        tw = max(2, min(400, int(th * snap.vw * float(snap.vsar) / snap.vh)))
+        orient = snap.orient
         try:
-            data = extract_rgb(self.caps, c.path, c.video_index, self._thumb_time(c), tw, th, job,
-                               accurate=False, background=True, orient=orient, color=c.color)
+            data = extract_rgb(self.caps, snap.path, snap.video_index, self._thumb_time(snap), tw, th, job,
+                               accurate=False, background=True, orient=orient, color=snap.color)
         except UserError as e:
             log("no thumbnail for", c.path, "|", e)
             idle(self._thumb_failed, c)
@@ -4837,7 +6477,7 @@ class MainWindow(Gtk.ApplicationWindow):
             return
         if want is None:
             c.list_thumb = c.list_thumb_for = None
-            c.emit("thumb")
+            c.emit(ClipEvent.THUMB)
             return
         timer = self.thumb_timers.pop(c.id, None)
         if timer:
@@ -4864,7 +6504,7 @@ class MainWindow(Gtk.ApplicationWindow):
             def done(data):
                 if self._list_thumb_wanted(c) == want:  # still what the clip looks like
                     c.list_thumb, c.list_thumb_for = rgb_texture(tw, th, data), want
-                    c.emit("thumb")
+                    c.emit(ClipEvent.THUMB)
             self.app.light.submit(work, priority=1, name="list thumbnail")
             return False
         self.thumb_timers[c.id] = GLib.timeout_add(400, make)
@@ -4872,23 +6512,24 @@ class MainWindow(Gtk.ApplicationWindow):
     @staticmethod
     def _thumb_failed(c):
         c.thumb_failed = True
-        c.emit("thumb")
+        c.emit(ClipEvent.THUMB)
 
     @staticmethod
     def _thumb_done(c, tw, th, data, orient=(0, False)):
         if c.orient != orient:
             return  # turned or mirrored again meanwhile; a newer one is on its way
         c.thumb, c.thumb_orient = rgb_texture(tw, th, data), orient
-        c.emit("thumb")
+        c.emit(ClipEvent.THUMB)
 
     def _on_clip_event(self, clip, what):
-        if what == "probe" and self._selected_clip() is clip:
+        if what is ClipEvent.PROBE and self._selected_clip() is clip:
             self.show_panel(clip)  # it was showing "Reading…"
-        if what == "edit":
+        if what is ClipEvent.EDIT:
             if clip.thumb_orient != clip.orient and clip.state == 'ok':
-                self.app.light.submit(lambda job: self._thumbnail(job, clip), priority=1, name="thumbnail")
+                self.app.light.submit(lambda job, snap=clip.snapshot(): self._thumbnail(job, clip, snap),
+                                      priority=1, name="thumbnail")
             self._refresh_list_thumb(clip)
-        if what in ("probe", "edit", "stab"):
+        if what in (ClipEvent.PROBE, ClipEvent.EDIT, ClipEvent.STAB):
             self._clips_changed_soon()
 
     def _clips_changed_soon(self):
@@ -4906,6 +6547,8 @@ class MainWindow(Gtk.ApplicationWindow):
         if self.render_job:
             return
         c.removed = True
+        c.drop_strip()
+        st = self.split_states.pop(c.id, None)
         self.app.cancel_stab(c)
         self.app.drop_proxy(c)
         if self.panel is not None and self.panel.clip is c:
@@ -4915,8 +6558,57 @@ class MainWindow(Gtk.ApplicationWindow):
         row = self.rows.pop(c.id)
         c.unlisten(row._on_clip_event)
         self.listbox.remove(row)
+        if st is not None:
+            st.dispose()  # its search (unless the pieces made from it use it too), and saving pieces, stop
         if self.clips:
             self.listbox.select_row(self.rows[self.clips[min(idx, len(self.clips) - 1)].id])
+        self.on_clips_changed()
+
+    def split_state(self, clip):
+        """ the clip's split points and what is made of its pieces (its Split tab shows them) """
+        st = self.split_states.get(clip.id)
+        if st is None:
+            st = self.split_states[clip.id] = SplitState(self, clip)
+        return st
+
+    def break_clip(self, c, pieces):
+        """ split clip c into `pieces` [(start, end)] of its kept part, in order: c becomes the first, and a
+        copy of it each of the others, right after it, each with the same crop and settings. The first is
+        then shown, in the Edit tab. """
+        if self.render_job or c not in self.clips or not pieces:
+            return
+        end = c.trim_out  # None: to the video's real end
+        full = end if end is not None else c.duration
+        st = self.split_states.get(c.id)
+        news = []
+        for a, b in pieces[1:]:
+            n = c.duplicate()
+            n.trim_in, n.trim_out, n.edit_position = a, end if b >= full - 1e-6 else b, a
+            news.append(n)
+        a, b = pieces[0]
+        c.trim_in, c.trim_out, c.edit_position = a, end if b >= full - 1e-6 else b, a
+        if self.panel is not None and self.panel.clip is c:
+            self.panel.position = a  # (the panel keeps this for c when it goes)
+        idx = self.clips.index(c) + 1
+        for i, n in enumerate(news):
+            self.clips.insert(idx + i, n)
+            row = ClipRow(self, n)
+            self.rows[n.id] = row
+            self.listbox.insert(row, idx + i)
+            n.listen(self._on_clip_event)
+            if st is not None:  # the search is of the same file: the pieces can use it too
+                ns = self.split_states[n.id] = SplitState(self, n, st.analysis)
+                ns.threshold, ns.min_len = st.threshold, st.min_len
+        for clip in [c] + news:
+            clip.emit(ClipEvent.EDIT)
+            self.app.request_stab(clip, priority=1)  # each piece is analysed for itself
+        if st is not None:
+            st.reset_points()  # they are the ends of the pieces now
+        self.editor_tab = "edit"
+        row = self.rows[c.id]
+        if self.listbox.get_selected_row() is not row:
+            self.listbox.select_row(row)
+        self.show_panel(c)
         self.on_clips_changed()
 
     def move_clip(self, c, delta, to=None):
@@ -5028,14 +6720,34 @@ class MainWindow(Gtk.ApplicationWindow):
             self._native = dlg
             dlg.show()
 
-    def choose_split(self, path=None):
-        """ open the split window for a video (asking which, unless given) """
-        if path:
-            self.app.open_split(path, self)
-            return
+    def choose_split(self):
+        """ ask which video to split, and show it in the Split tab """
         clip = self._selected_clip()
         start = os.path.dirname(clip.path) if clip else None
-        pick_video(self, "Split which video?", lambda p: p and self.app.open_split(p, self), start)
+        pick_video(self, "Split which video?", lambda p: p and self.open_split(p), start)
+
+    def open_split(self, path):
+        """ show a video in the Split tab: its clip in the list (the selected one, if that is of it), or
+        it is added first """
+        path = os.path.abspath(path)
+        sel = self._selected_clip()
+        clip = sel if sel is not None and sel.path == path else next((c for c in self.clips if c.path == path), None)
+        if clip is None or clip.state == 'probing':
+            self.pending_split = path
+            if clip is None:
+                self.add_paths([path])
+            return
+        self._show_split(clip)
+
+    def _show_split(self, clip):
+        if clip.state != 'ok' or clip.is_image:
+            return
+        self.editor_tab = "split"
+        row = self.rows[clip.id]
+        if self.listbox.get_selected_row() is not row:
+            self.listbox.select_row(row)  # (its panel opens in the Split tab)
+        elif self.panel is not None and self.panel.clip is clip:
+            self.panel.set_tab("split")
 
     def choose_source_folder(self):
         """ add every video and picture in a folder """
@@ -5146,12 +6858,11 @@ class MainWindow(Gtk.ApplicationWindow):
             return
         if self.lock_check.get_active() and self.aspect > 0:
             w, h = self.output_size()
-            self.updating = True
-            if which == "w":
-                self.h_spin.set_value(round_up_even(int(round(w / self.aspect))))
-            else:
-                self.w_spin.set_value(round_up_even(int(round(h * self.aspect))))
-            self.updating = False
+            with self.updating:
+                if which == "w":
+                    self.h_spin.set_value(round_up_even(int(round(w / self.aspect))))
+                else:
+                    self.w_spin.set_value(round_up_even(int(round(h * self.aspect))))
         self._user_edit("size")
 
     def _remember_aspect(self):
@@ -5180,10 +6891,19 @@ class MainWindow(Gtk.ApplicationWindow):
     def output_size(self):
         return int(self.w_spin.get_value()), int(self.h_spin.get_value())
 
+    def output_fps(self):
+        return float(parse_fps(self.fps_entry.get_text()) or 30)
+
+    def set_units(self, frames):
+        """ show times in seconds, or (frames) as frame numbers: see Units """
+        if Units.frames != frames:
+            Units.frames = frames
+            if self.panel is not None:
+                self.panel.units_changed()
+
     def on_clips_changed(self):
         ok = [c for c in self.clips if c.state == 'ok']
-        self.updating = True
-        try:
+        with self.updating:
             w, h, fps = default_settings(self.clips)
             # not while a crop is being dragged: the frame shows how it fits the output as it was, and the
             # size catches up when it is let go
@@ -5203,8 +6923,6 @@ class MainWindow(Gtk.ApplicationWindow):
                     d = os.path.expanduser("~/Videos") if os.path.isdir(os.path.expanduser("~/Videos")) \
                         else os.path.expanduser("~")
                 self.out_dir = d
-        finally:
-            self.updating = False
         dirs = {os.path.dirname(os.path.abspath(c.path)) for c in self.clips}
         show_folder(self.dir_btn, self.out_dir, dirs.pop() if len(dirs) == 1 else None)
         self._fill_sizes(ok)
@@ -5231,7 +6949,6 @@ class MainWindow(Gtk.ApplicationWindow):
             self.status.set_text(" · ".join(parts) or "No clips yet")
         can = bool(ok) and not waiting and self.caps.checked and self.caps.ok and self.render_job is None
         self.combine_btn.set_sensitive(can)
-        self.preview_btn.set_sensitive(can)
 
     def _fill_sizes(self, ok):
         counts = {}
@@ -5254,10 +6971,9 @@ class MainWindow(Gtk.ApplicationWindow):
     def _pick_size(self, w, h):
         self.sizes_pop.popdown()
         self.size_auto = False
-        self.updating = True
-        self.w_spin.set_value(round_up_even(w))
-        self.h_spin.set_value(round_up_even(h))
-        self.updating = False
+        with self.updating:
+            self.w_spin.set_value(round_up_even(w))
+            self.h_spin.set_value(round_up_even(h))
         self._remember_aspect()
         if self.panel is not None:
             self.panel.output_changed()
@@ -5358,7 +7074,6 @@ class MainWindow(Gtk.ApplicationWindow):
             self.rows[c.id].set_render_status("waiting…" if c.state == 'ok' else "")
         self.partial_path = partial
         self.render_job = Job(name="render")
-        self.render_failed_clip = None
         self._set_busy(True, "Making a preview…" if preview else "Starting…")
         if not preview:
             self._set_compact(True, os.path.basename(target))
@@ -5404,6 +7119,7 @@ class MainWindow(Gtk.ApplicationWindow):
     def _render_thread(self, job, parts, list_file, join_cmd, partial, target, preview, keep, keep_dirs):
         """ encode each clip that changed into its part, then join the parts """
         ok = False
+        failed_clip = None  # the id of the clip whose part is being made: the one to blame if it fails
         total = sum(p['duration'] for p in parts) or 1.0
         done = 0.0     # seconds of output finished, reused parts included
         encoded = 0.0  # seconds actually encoded in this run, for the time estimate
@@ -5435,7 +7151,7 @@ class MainWindow(Gtk.ApplicationWindow):
                     done += p['duration']
                     idle(self._row_status, cid, "✓ unchanged since the last run")
                     continue
-                self.render_failed_clip = cid
+                failed_clip = cid
                 spec = p['analysis']
                 if spec and not os.path.exists(spec['trf']):
                     idle(self._render_status, "Analyzing camera motion in {}…".format(which))
@@ -5457,7 +7173,7 @@ class MainWindow(Gtk.ApplicationWindow):
                 done += p['duration']
                 encoded += p['duration']
                 idle(self._row_status, cid, "✓ encoded")
-            self.render_failed_clip = None
+            failed_clip = None
             idle(self._render_status, "Joining the clips…")
             idle(self._render_progress, 1.0, None)
             write_concat_list(list_file, [p['out'] for p in parts])
@@ -5465,16 +7181,16 @@ class MainWindow(Gtk.ApplicationWindow):
             if not preview:
                 os.replace(partial, target)
             ok = True
-            idle(self._render_done, target, preview, None)
+            idle(self._render_done, target, preview, None, None)
         except Cancelled:
-            idle(self._render_done, target, preview, "cancelled")
+            idle(self._render_done, target, preview, "cancelled", None)
         except UserError as e:
-            if "No space left on device" in (e.details or "") and self.render_failed_clip is not None:
+            if "No space left on device" in (e.details or "") and failed_clip is not None:
                 e = UserError(ram_full_message(), e.details)  # the RAM folder filled up, not the disk
-            idle(self._render_done, target, preview, e)
+            idle(self._render_done, target, preview, e, failed_clip)
         except Exception as e:
             report_exception(*sys.exc_info(), context="render")
-            idle(self._render_done, target, preview, UserError(str(e)))
+            idle(self._render_done, target, preview, UserError(str(e)), failed_clip)
         finally:
             for f in ([] if ok else [partial]) + [list_file]:
                 try:
@@ -5497,7 +7213,6 @@ class MainWindow(Gtk.ApplicationWindow):
         self.combine_btn.set_visible(not busy)
         self.folder_btn.set_visible(False)
         self.play_btn.set_visible(False)
-        self.preview_btn.set_sensitive(not busy)
         if text:
             self.status.set_text(text)
 
@@ -5518,7 +7233,9 @@ class MainWindow(Gtk.ApplicationWindow):
         if self.stack.get_visible_child_name() == "compact":
             self.set_title("{}% · Saving".format(int(f * 100)))
 
-    def _render_done(self, target, preview, err):
+    def _render_done(self, target, preview, err, failed_clip):
+        """ the render thread finished: err is None, "cancelled" or the error; failed_clip the id of the clip
+        whose part it was making when it failed (None: while joining, or not that kind of failure) """
         self.render_job = None
         self.partial_path = None
         if err is None and not preview and self.app.from_nautilus:
@@ -5533,7 +7250,7 @@ class MainWindow(Gtk.ApplicationWindow):
         for cid, row in self.rows.items():
             if row.render_status.startswith("✓"):
                 continue
-            failed = cid == self.render_failed_clip and err not in (None, "cancelled")
+            failed = cid == failed_clip and err not in (None, "cancelled")
             row.set_render_status("✗ this clip failed (see the message)" if failed else "")
         if err == "cancelled":
             self.status.set_text("Cancelled.")
@@ -5552,12 +7269,21 @@ class MainWindow(Gtk.ApplicationWindow):
                 self.app.notify("Video saved", os.path.basename(target))
 
     def _on_close_request(self, *_):
-        if self.render_job is None:
+        saving = [st for st in self.split_states.values() if st.save_job is not None]
+        if (self.render_job is None and not saving) or self.force_close:
             self.show_panel(None)  # stops its playback and background work
+            for st in list(self.split_states.values()):
+                st.dispose()  # searches and saving pieces stop (an unfinished piece is removed)
             if self.changed_timer:
                 GLib.source_remove(self.changed_timer)
                 self.changed_timer = None
             return False
+        if self.render_job is None:
+            message_dialog(self, "Stop saving the pieces?", "The pieces already saved are kept; the ones still "
+                           "being made are removed.", kind="question",
+                           buttons=[("Keep going", None, None), ("Stop and close", "stop", "destructive")],
+                           on_response=lambda r: r == "stop" and (setattr(self, "force_close", True), self.close()))
+            return True
         message_dialog(self, "Stop making the video?", "The video isn't finished. Closing now throws away "
                        "what has been done so far.", kind="question",
                        buttons=[("Keep going", None, None), ("Stop and close", "stop", "destructive")],
@@ -5568,6 +7294,7 @@ class MainWindow(Gtk.ApplicationWindow):
         if r == "stop" and self.render_job:
             self.render_job.cancel()
             self.render_job = None
+            self.force_close = True  # (pieces being saved stop too)
             self.close()
 
     # ----- menu
@@ -5629,9 +7356,11 @@ def split_thumb_size(src):
     return max(2, round_up_even(192 * w / h)), 192
 
 
-def scene_scores(caps, src, job, on_batch, fps_mode=True):
+def scene_scores(caps, src, job, on_batch, fps_mode=True, span=None):
     """ one pass through the video, decoding every frame once (and never seeking, so even a huge file is
-    just read from start to end). Passed on in batches while ffmpeg works:
+    just read from start to end; with span = (start, end) only that part, after one indexed seek; an end
+    of None is the video's end).
+    Times are the video's own (from its start), also within a span. Passed on in batches while ffmpeg works:
     on_batch(scores, pictures, keyframes): [(time, score)] with the scene-change score of every frame
     (0 = same picture, 1 = all new), [(time, rgb bytes)] with a small picture of each frame scoring at
     least SPLIT_THUMB_SCORE, and [time] of the keyframes (where a cut without re-encoding can be) """
@@ -5644,8 +7373,15 @@ def scene_scores(caps, src, job, on_batch, fps_mode=True):
              "metadata@pictures=mode=print:key=lavfi.scene_score,format=rgb24[t];"
              "[b]select='eq(key\\,1)',metadata=mode=add:key=vc.key:value=1,"
              "metadata@keys=mode=print:key=vc.key[k]").format(src['video_index'], tw, th, sdr, SPLIT_THUMB_SCORE)
-    cmd = [caps.ffmpeg, "-nostdin", "-hide_banner", "-nostats", "-loglevel", "info", "-i", src['path'],
-           "-filter_complex", graph, "-map", "[t]"]
+    cmd = [caps.ffmpeg, "-nostdin", "-hide_banner", "-nostats", "-loglevel", "info"]
+    offset = 0.0
+    if span:
+        offset = span[0]
+        if offset > 0:
+            cmd += ["-ss", secs(offset)]  # frame t of the video comes out at t - offset
+        if span[1] is not None:
+            cmd += ["-t", secs(span[1] - span[0])]
+    cmd += ["-i", src['path'], "-filter_complex", graph, "-map", "[t]"]
     # without this, raw output is padded with copies to a constant frame rate
     cmd += ["-fps_mode", "passthrough"] if fps_mode else ["-vsync", "0"]
     cmd += ["-f", "rawvideo", "pipe:1", "-map", "[k]", "-f", "null", "-"]
@@ -5680,7 +7416,7 @@ def scene_scores(caps, src, job, on_batch, fps_mode=True):
             who = m.group(1)
             if "pts_time:" in line:
                 t = re.search(r"pts_time:\s*(-?[0-9.]+(?:e[-+]?\d+)?)", line)
-                printed[who] = float(t.group(1)) if t else None
+                printed[who] = round(float(t.group(1)) + offset, 6) if t else None
             elif "=" in line and printed.get(who) is not None:
                 t, printed[who] = printed[who], None
                 if who == "scores":
@@ -5712,19 +7448,20 @@ def scene_scores(caps, src, job, on_batch, fps_mode=True):
     if p.returncode != 0:
         err = "\n".join(tail)
         if fps_mode and "fps_mode" in err:  # an ffmpeg older than 5.1
-            return scene_scores(caps, src, job, on_batch, fps_mode=False)
+            return scene_scores(caps, src, job, on_batch, fps_mode=False, span=span)
         raise UserError(ffmpeg_summary(err) or "ffmpeg couldn't read the whole video.",
                         err + "\n\n$ " + shlex.join(cmd))
 
 
-def propose_cuts(times, scores, threshold, min_len, duration, fixed=()):
+def propose_cuts(times, scores, threshold, min_len, duration, fixed=(), start=0.0):
     """ where to cut: frames whose scene score reaches the threshold, the strongest first, skipping any
-    closer than min_len to a cut already chosen (or to the start or end). [(time, score)] """
+    closer than min_len to a cut already chosen (or to the start or end: `start` and `duration`, the
+    times the part being split starts and ends). [(time, score)] """
     chosen = sorted(fixed)
     found = []
     for i in sorted((i for i, s in enumerate(scores) if s >= threshold), key=lambda i: -scores[i]):
         t = times[i]
-        if t < min_len or duration - t < min_len:
+        if t - start < min_len or duration - t < min_len:
             continue
         k = bisect.bisect_left(chosen, t)
         if (k > 0 and t - chosen[k - 1] < min_len) or (k < len(chosen) and chosen[k] - t < min_len):
@@ -5767,7 +7504,10 @@ def split_command(caps, src, run, at_end, cuts, s, pattern, eps):
         cmd += ["-force_key_frames", ",".join(inner)]
     cmd += ["-f", "segment", "-reset_timestamps", "1", "-segment_start_number", "1"]
     if inner:
-        cmd += ["-segment_times", ",".join(inner)]
+        # half a frame of leeway for the keyframe a piece starts on: in .mp4, with B-frames and a stretch not
+        # starting at 0, the muxer can see it a little early and would let a cut go by (ffmpeg's docs
+        # suggest this for keyframes forced at the segment times); the frame before a cut is 3/4 frame away
+        cmd += ["-segment_times", ",".join(inner), "-segment_time_delta", secs(2 * eps)]
     if s.ext in (".mp4", ".m4v", ".mov"):
         cmd += ["-segment_format_options", "movflags=+faststart"]
     return cmd + [pattern]
@@ -5844,13 +7584,16 @@ class SplitData:
         self.pics = {}       # time (to the ms) -> rgb bytes of the analysis picture
         self.pic_heap = []   # (score, time to the ms): the weakest picture is dropped first
         self.bins = [0.0] * bins  # the highest score in each slice of the video, for the graph
-        self.duration = 0.0  # the graph's time scale
+        self.origin = 0.0    # the graph's time scale: from origin (where the part split starts) to duration
+        self.duration = 0.0
         self.reached = 0.0
         self.gop = {}        # keyframe time (to the ms) -> a piece copied from there plays cleanly
 
-    def set_duration(self, duration):
+    def set_duration(self, duration, origin=None):
         with self.lock:
             self.duration = duration
+            if origin is not None:
+                self.origin = self.reached = origin
             self._rebin()
 
     def add(self, scores, pics, keys):
@@ -5872,18 +7615,19 @@ class SplitData:
             if scores:
                 self.reached = max(self.reached, scores[-1][0])
                 if self.reached > self.duration:  # longer than the file said: rescale the graph
-                    self.duration = self.reached * 1.1 + 1
+                    self.duration = self.origin + (self.reached - self.origin) * 1.1 + 1
                     self._rebin()
                 else:
                     self._bin(scores)
         return new
 
     def _bin(self, scores):
-        n, d, bins = len(self.bins), self.duration, self.bins
+        n, o, bins = len(self.bins), self.origin, self.bins
+        d = self.duration - o
         if d <= 0:
             return
         for t, s in scores:
-            i = min(n - 1, max(0, int(t / d * n)))
+            i = min(n - 1, max(0, int((t - o) / d * n)))
             if s > bins[i]:
                 bins[i] = s
 
@@ -5893,7 +7637,7 @@ class SplitData:
 
     def graph_state(self):
         with self.lock:
-            return list(self.bins), self.duration, self.reached
+            return list(self.bins), self.duration, self.reached, self.origin
 
     def snapshot(self):
         with self.lock:
@@ -5904,448 +7648,391 @@ class SplitData:
             return self.pics.get(k)
 
 
-class CutGraph(Gtk.Widget):
-    """ how much the picture changes at each moment of the video, with the threshold line and the cuts.
-    Clicking a found cut turns it off or on again; clicking elsewhere adds a cut there (and clicking
-    one you added removes it). It only draws: the numbers are worked out elsewhere. """
+def clip_source(clip):
+    """ a clip's file facts as the split functions take them: the probe's dict, with 'path' """
+    return dict(dataclasses.asdict(clip.info), path=clip.path)
 
-    def __init__(self, on_hover, on_click):
+
+class CutGraph(Gtk.Widget):
+    """ in the Split tab, just above the timeline and on its scale (they line up, also while it zooms): how
+    much the picture changes at each moment, the threshold line, and the split points. Yellow: a cut found
+    in the video; blue: one placed by hand; dashed: left out; red: one that can't be made without
+    re-encoding. A click on one selects it; drag it, or press the arrow keys (a frame; Shift: 10), to move
+    it; a double click or Delete leaves a found one out (or uses it again) or removes one placed by hand.
+    A click anywhere else places one there. It only draws and tells the tab (SplitTab): the numbers are
+    worked out elsewhere. """
+    SLOP = 4   # px a press on a split point must move before it drags
+    REACH = 6  # px: how close to a split point a press must be to take it
+
+    def __init__(self, timeline, tab):
         super().__init__()
+        self.timeline, self.tab = timeline, tab
         self.set_hexpand(True)
-        self.set_size_request(300, 120)
-        self.on_hover, self.on_click = on_hover, on_click
-        self.duration = 0.0
-        self.bins = []
-        self.reached = 0.0  # analysed up to here
+        self.set_size_request(200, 84)
+        self.set_focusable(True)
+        self.bins, self.origin, self.end, self.reached = [], 0.0, 0.0, 0.0
         self.threshold = 0.3
-        self.cuts = []      # (time, kind): "auto", "off" (turned off), "manual", "lost" (no clean keyframe)
-        self.selected = None  # (start, end) of the piece picked in the list
+        self.cuts = []         # [(time, kind)] as shown: "auto", "off", "manual", "lost"
+        self.selected = None   # the index in cuts of the selected one
+        self.piece = None      # (start, end) of the piece picked in the list
         self.hover_x = None
-        click = Gtk.GestureClick()
-        click.connect("released", lambda g, n, x, y: self._clicked(x))
+        self.drag = None       # while pressed: {"index" (None: not on a split point), "x0", "moving", "t"}
+        self.first_hit = None  # the split point the first click of a double click was on
+        click = Gtk.GestureClick()  # (before the drag, so a double click is told before the press moves anything)
+        click.connect("pressed", self._pressed)
         self.add_controller(click)
+        drag = Gtk.GestureDrag()
+        drag.connect("drag-begin", self._drag_begin)
+        drag.connect("drag-update", self._drag_update)
+        drag.connect("drag-end", self._drag_end)
+        self.add_controller(drag)
         motion = Gtk.EventControllerMotion()
         motion.connect("motion", self._motion)
         motion.connect("leave", self._leave)
         self.add_controller(motion)
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", self._key)
+        self.add_controller(keys)
         self.set_cursor_from_name("pointer")
+        timeline.followers.append(self)  # redrawn with it, so they stay in line while it zooms
 
-    def _x(self, t):
-        return t / self.duration * self.get_width() if self.duration > 0 else 0
-
-    def _t(self, x):
-        return min(max(x / max(1, self.get_width()), 0), 1) * self.duration
-
-    def set_state(self, bins, duration, reached):
-        self.bins, self.duration, self.reached = bins, duration, reached
+    def set_state(self, bins, end, reached, origin):
+        self.bins, self.end, self.reached, self.origin = bins, end, reached, origin
         self.queue_draw()
 
-    def cut_near(self, x, tol=6):
+    def _shown_t(self, i):
+        """ where split point i is drawn: under the pointer while it is dragged """
+        d = self.drag
+        if d is not None and d["index"] == i and d["moving"] and d["t"] is not None:
+            return d["t"]
+        return self.cuts[i][0]
+
+    def cut_near(self, x):
         best = None
-        for i, (t, kind) in enumerate(self.cuts):
-            d = abs(self._x(t) - x)
-            if d <= tol and (best is None or d < best[0]):
+        for i in range(len(self.cuts)):
+            d = abs(self.timeline._x(self._shown_t(i)) - x)
+            if d <= self.REACH and (best is None or d < best[0]):
                 best = (d, i)
         return None if best is None else best[1]
 
-    def _clicked(self, x):
-        if self.duration > 0:
-            self.on_click(self._t(x), self.cut_near(x))
+    def _pressed(self, g, n, x, y):
+        if n == 1:
+            self.first_hit = self.cut_near(x)
+        elif n == 2 and self.first_hit is not None and self.cut_near(x) == self.first_hit:
+            self.tab.on_toggle(self.first_hit)
+
+    def _drag_begin(self, g, x, y):
+        if self.timeline.duration <= 0 or not self.is_sensitive():
+            g.set_state(Gtk.EventSequenceState.DENIED)
+            return
+        self.grab_focus()
+        i = self.cut_near(x)
+        self.drag = {"index": i, "x0": x, "moving": False, "t": None}
+        if i is not None:
+            self.tab.on_select(i)
+            self.set_cursor_from_name("ew-resize")
+
+    def _drag_update(self, g, dx, dy):
+        d = self.drag
+        if d is None or (not d["moving"] and abs(dx) < self.SLOP):
+            return
+        d["moving"] = True
+        if d["index"] is None:
+            return
+        d["t"] = self.tab.on_drag(d["index"], self.timeline._t(d["x0"] + dx), False)
+        self.queue_draw()
+
+    def _drag_end(self, g, dx, dy):
+        d, self.drag = self.drag, None
+        self.set_cursor_from_name("pointer")
+        if d is None:
+            return
+        if d["index"] is not None:
+            if d["moving"] and d["t"] is not None:
+                self.tab.on_drag(d["index"], d["t"], True)
+        elif not d["moving"]:
+            self.tab.on_add(self.timeline._t(d["x0"]))
+        self.queue_draw()
+
+    def _key(self, ctrl, keyval, keycode, state):
+        if self.selected is None:
+            return False
+        if keyval in (Gdk.KEY_Left, Gdk.KEY_Right):
+            n = (10 if state & Gdk.ModifierType.SHIFT_MASK else 1) * (-1 if keyval == Gdk.KEY_Left else 1)
+            self.tab.on_nudge(n)
+        elif keyval in (Gdk.KEY_Delete, Gdk.KEY_KP_Delete, Gdk.KEY_BackSpace):
+            self.tab.on_toggle(self.selected)
+        elif keyval == Gdk.KEY_Escape:
+            self.tab.on_select(None)
+        else:
+            return False
+        return True
 
     def _motion(self, ctrl, x, y):
         self.hover_x = x
-        self.on_hover(self._t(x), self.cut_near(x))
+        if self.drag is None:
+            self.set_cursor_from_name("ew-resize" if self.cut_near(x) is not None else "pointer")
+            self.tab.on_hover(self.cut_near(x))
         self.queue_draw()
 
     def _leave(self, ctrl):
         self.hover_x = None
-        self.on_hover(None, None)
+        self.tab.on_hover(None)
         self.queue_draw()
 
     def do_snapshot(self, snap):
         W, H = self.get_width(), self.get_height()
         snap.append_color(C("#1b1b1b"), R(0, 0, W, H))
-        if self.duration <= 0:
+        tl = self.timeline
+        if tl.duration <= 0:
             return
-        top = 14  # room for the cut markers' heads
+        L = tl._layout()
+
+        def x(t):
+            return tl._x_in(L, t)
+        a, b = L[0], L[1]
+        top = 14  # room for the split points' heads
         gh = H - top
-        snap.append_color(C("#262626"), R(0, 0, self._x(self.reached), H))
+        if self.end > self.origin:  # what has been searched
+            x0, x1 = x(self.origin), x(min(self.reached, self.end))
+            snap.append_color(C("#262626"), R(x0, top, x1 - x0, gh))
         # the pieces, in alternating shades, and the one picked in the list
-        bounds = [0.0] + sorted(t for t, k in self.cuts if k in ("auto", "manual")) + [self.duration]
+        bounds = [a] + sorted(t for t, k in self.cuts if k in ("auto", "manual") and a < t < b) + [b]
         for i in range(1, len(bounds) - 1, 2):
-            x0, x1 = self._x(bounds[i]), self._x(bounds[i + 1])
+            x0, x1 = x(bounds[i]), x(bounds[i + 1])
             snap.append_color(C("rgba(255,255,255,0.05)"), R(x0, top, x1 - x0, gh))
-        if self.selected:
-            a, b = self.selected
-            snap.append_color(C("rgba(53,132,228,0.35)"), R(self._x(a), top, self._x(b) - self._x(a), gh))
+        if self.piece:
+            x0, x1 = x(self.piece[0]), x(self.piece[1])
+            snap.append_color(C("rgba(53,132,228,0.35)"), R(x0, top, x1 - x0, gh))
+        # how much the picture changes, on a square-root scale, so the small changes (camera moving) show
+        # as well as the cuts
         n = len(self.bins)
-        bw = W / max(1, n)
-        low, high = C("#5d87b8"), C("#f5a623")
-        # on a square-root scale, so the small changes (camera moving) show as well as the cuts
-        for i, s in enumerate(self.bins):
-            if s > 0.0005:
-                h = max(1.0, math.sqrt(min(1.0, s)) * gh)
-                snap.append_color(high if s >= self.threshold else low, R(i * bw, H - h, max(1.0, bw), h))
+        if n and self.end > self.origin:
+            step = (self.end - self.origin) / n
+            low, high = C("#5d87b8"), C("#f5a623")
+            for i, s in enumerate(self.bins):
+                if s > 0.0005:
+                    t0 = self.origin + i * step
+                    x0, x1 = x(t0), x(t0 + step)
+                    h = max(1.0, math.sqrt(min(1.0, s)) * gh)
+                    snap.append_color(high if s >= self.threshold else low, R(x0, H - h, max(1.0, x1 - x0), h))
         y = H - math.sqrt(self.threshold) * gh
         snap.append_color(C("rgba(255,255,255,0.6)"), R(0, y, W, 1))
-        for t, kind in self.cuts:
-            x = round(self._x(t))
+        # the parts cut off the clip, dim as on the timeline
+        x_in, x_out = x(tl.trim_in), x(tl._trim_t("out"))
+        shade = C("rgba(0,0,0,0.6)")
+        snap.append_color(shade, R(0, 0, x_in, H))
+        snap.append_color(shade, R(x_out, 0, W - x_out, H))
+        for i, (t, kind) in enumerate(self.cuts):
+            cx = round(x(self._shown_t(i)))
+            if i == self.selected:  # a white glow around it
+                snap.append_color(C("rgba(255,255,255,0.28)"), R(cx - 6, 0, 13, H))
+                snap.append_color(C("white"), R(cx - 6, 0, 13, 13))
             if kind in ("off", "lost"):
                 dash = C("rgba(200,200,200,0.55)") if kind == "off" else C("rgba(255,90,90,0.8)")
                 for yy in range(top, H, 6):
-                    snap.append_color(dash, R(x, yy, 1, 3))
-                snap.append_color(C("#8a8a8a") if kind == "off" else C("#ff5a5a"), R(x - 4, 0, 9, 9))
-                snap.append_color(C("#1b1b1b"), R(x - 3, 1, 7, 7))
+                    snap.append_color(dash, R(cx, yy, 1, 3))
+                snap.append_color(C("#8a8a8a") if kind == "off" else C("#ff5a5a"), R(cx - 4, 2, 9, 9))
+                snap.append_color(C("#1b1b1b"), R(cx - 3, 3, 7, 7))
             else:
                 color = C("#4fd1ff") if kind == "manual" else C("#ffd400")
-                snap.append_color(C("black"), R(x - 2, 0, 4, H))
-                snap.append_color(color, R(x - 1, 0, 2, H))
-                snap.append_color(color, R(x - 4, 0, 9, 9))
-        if self.hover_x is not None:
+                snap.append_color(C("black"), R(cx - 2, 0, 4, H))
+                snap.append_color(color, R(cx - 1, 0, 2, H))
+                snap.append_color(color, R(cx - 4, 2, 9, 9))
+        if self.hover_x is not None and self.drag is None:
             snap.append_color(C("rgba(255,255,255,0.8)"), R(self.hover_x - 0.5, 0, 1, H))
 
 
+class CutFrames(Gtk.Widget):
+    """ in the Split tab, under the picture: the three frames before a split point and the three from it on,
+    with a line where it cuts, so it can be checked (and moved) frame by frame """
+    GAP, SEP = 4, 16  # between frames; between the two sides of the cut
+
+    def __init__(self):
+        super().__init__()
+        self.set_hexpand(True)
+        self.set_size_request(200, 124)
+        self.aspect = 16 / 9
+        self.title = ""
+        self.frames = []  # [(texture, None while it comes, or False: none, outside the video; caption; cut off?)]
+        self.note = ""
+
+    def show_frames(self, title, frames):
+        self.title, self.frames, self.note = title, frames, ""
+        self.queue_draw()
+
+    def show_note(self, note):
+        self.title, self.frames, self.note = "", [], note
+        self.queue_draw()
+
+    def _text(self, snap, text, x, y, w, bold=False, color="#ddd"):
+        layout = self.create_pango_layout(None)
+        markup = GLib.markup_escape_text(text)
+        layout.set_markup("<small>{}</small>".format("<b>{}</b>".format(markup) if bold else markup), -1)
+        layout.set_ellipsize(Pango.EllipsizeMode.END)
+        layout.set_width(int(max(10, w) * Pango.SCALE))
+        tw, th = layout.get_pixel_size()
+        snap.save()
+        snap.translate(P(x + max(0, (w - tw) / 2), y))
+        snap.append_layout(layout, C(color))
+        snap.restore()
+        return th
+
+    def do_snapshot(self, snap):
+        W, H = self.get_width(), self.get_height()
+        snap.append_color(C("#161616"), R(0, 0, W, H))
+        if not self.frames:
+            if self.note:
+                self._text(snap, self.note, 12, H / 2 - 8, W - 24, color="#aaa")
+            return
+        th = self._text(snap, self.title, 12, 4, W - 24, bold=True)
+        n, half = len(self.frames), len(self.frames) // 2
+        cap = 16
+        h = H - th - 10 - cap
+        w = h * self.aspect
+        room = W - 24 - (n - 2) * self.GAP - self.SEP
+        if n * w > room:
+            w = room / n
+            h = w / self.aspect
+        total = n * w + (n - 2) * self.GAP + self.SEP
+        x = (W - total) / 2
+        y = th + 8
+        for i, (texture, caption, cut) in enumerate(self.frames):
+            if i == half:  # the cut: a line between the frame before it and the first one after
+                x += self.SEP - self.GAP
+                snap.append_color(C("black"), R(x - self.SEP / 2 - 2, y - 4, 4, h + 8))
+                snap.append_color(C("#ffd400"), R(x - self.SEP / 2 - 1, y - 4, 2, h + 8))
+            ScrubPreview._frame(snap, texture, x, y, w, h, cut)
+            self._text(snap, caption, x, y + h + 2, w, bold=i == half, color="#ddd" if i == half else "#999")
+            x += w + self.GAP
+
+
 class PieceItem(GObject.Object):
-    """ one piece in the split window's list (the list only makes rows for the pieces on screen) """
+    """ one piece in the Split tab's list (the list only makes rows for the pieces on screen) """
     def __init__(self, piece):
         super().__init__()
         self.piece = piece
         self.number = 0
-        self.status = ""
 
 
-class SplitWindow(Gtk.ApplicationWindow):
-    """ finds the cuts in a video (where the picture suddenly changes) and saves the pieces between the
-    chosen cuts as separate videos: the opposite of combining.
-
-    The GUI thread only ever does small things. The analysis thread keeps the scores, keyframes and
-    pictures (SplitData) and works out the graph; a worker turns them into cuts and pieces; another
-    checks keyframes for fast mode; the list only makes rows for the pieces on screen. """
+class SplitAnalysis:
+    """ the search for scene cuts in a stretch of one video: one ffmpeg pass filling a SplitData, and the
+    keyframe checks that saving pieces without re-encoding needs. It goes on while other clips are shown,
+    and can be stopped part way and carried on later. The clips made from the pieces share it (they are of
+    the same file); `users` are the SplitStates told how it goes. """
     BINS = 1200
-    SMALL_KEEP = 400  # list thumbnails kept as textures
 
-    def __init__(self, app, path, parent=None):
-        super().__init__(application=app, title="Split Video")
-        blur_on_click(self)
-        self.app, self.caps, self.path = app, app.caps, path
-        self.src = None        # the probe facts, with 'path'
+    def __init__(self, app, clip, lo, end):
+        """ lo..end: the stretch to search; an end of None is the video's real end """
+        self.app, self.caps = app, app.caps
+        self.src = clip_source(clip)
+        self.fps = float(clip.fps or 30)
+        self.lo, self.end = lo, end
+        self.duration = end if end is not None else clip.duration  # where the stretch ends
         self.data = SplitData(self.BINS)
-        self.duration = 0.0
-        self.fps = 30.0
-        self.analysed = False
-        self.analysis_job = None
-        self.split_job = None
+        self.data.set_duration(self.duration, lo)
+        self.job = None
+        self.done = False   # searched to the end of the stretch
+        self.error = None   # why the search failed
+        self.users = []
         self.gop_job = Job(name="keyframes")
         self.gop_lock = threading.Lock()
         self.gop_queue = []     # keyframes waiting to be checked
         self.gop_asked = set()  # keyframes queued or being checked
-        self.gop_pending = []   # keyframes the current pieces need checked before a fast split
-        self.partials = set()   # unfinished output files, removed if the split stops
-        self.off = set()        # found cuts turned off by hand (times rounded to the ms)
-        self.manual = []        # cuts added by hand
-        self.cuts = []          # [(time, kind)] as found; the graph shows them moved to keyframes in fast mode
-        self.lost = 0           # cuts that can't be made without re-encoding
-        self.pieces = []        # [(start, end)]
-        self.items = {}         # piece -> PieceItem
-        self.bound = {}         # piece -> the row showing it
-        self.names = {}         # piece -> file name
-        self.skipped = set()    # pieces not to save, as (start, end) to the ms
-        self.small = collections.OrderedDict()  # time (to the ms) -> list thumbnail texture
-        self.big = collections.OrderedDict()    # time (to the ms) -> large preview texture
-        self.thumb_jobs = {}
-        self.recompute_timer = None
-        self.compute_gen = 0
-        self.splicing = False
-        self.preview_worker = LatestOnly("split-preview")
-        self.cut_worker = LatestOnly("split-cuts")
         self.gop_worker = LatestOnly("split-keyframes")
-        self.out_dir = os.path.dirname(os.path.abspath(path))
-        self.selected = None
-        self.result_paths = []
-        self.closing = False
-        fit_to_screen(self, 1150, 860, parent)
-        if parent is not None:
-            self.set_transient_for(parent)
+        self.closed = False
 
-        header = Gtk.HeaderBar()
-        title = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, valign=Gtk.Align.CENTER)
-        title.append(label("Split Video", css="title", xalign=0.5))
-        name = label(os.path.basename(path), css="subtitle", xalign=0.5, ellipsize=Pango.EllipsizeMode.MIDDLE,
-                     max_width_chars=60)
-        name.set_tooltip_text(path)
-        title.append(name)
-        header.set_title_widget(title)
-        self.set_titlebar(header)
+    @property
+    def running(self):
+        return self.job is not None
 
-        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
-        self.banner = label("", css="vc-banner warning", wrap=True, visible=False)
-        page.append(self.banner)
-        # the pictures above, everything else below; the divider between them can be dragged
-        paned = Gtk.Paned(orientation=Gtk.Orientation.VERTICAL, vexpand=True, wide_handle=True)
-        page.append(paned)
-        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin_top=8, margin_bottom=12,
-                        margin_start=12, margin_end=12)
+    def _within(self, lo, end):
+        eps = 0.5 / self.fps
+        return lo >= self.lo - eps and (self.end is None or (end is not None and end <= self.end + eps))
 
-        # the frames either side of the cut (or the one under the pointer)
-        pv = Gtk.Box(spacing=10, homogeneous=True, margin_top=10, margin_start=12, margin_end=12,
-                     height_request=120)
-        self.pv_pics, self.pv_caps = [], []
-        for i in range(2):
-            col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-            pic = Gtk.Picture(can_shrink=True, vexpand=True)
-            set_picture_fit(pic, cover=False)
-            pic.add_css_class("thumb")
-            cap = label("", xalign=0.5, css="hint")
-            col.append(pic)
-            col.append(cap)
-            pv.append(col)
-            self.pv_pics.append(pic)
-            self.pv_caps.append(cap)
-        paned.set_start_child(pv)
-        paned.set_resize_start_child(True)
-        paned.set_shrink_start_child(False)
-        paned.set_end_child(outer)
-        paned.set_shrink_end_child(False)
-        GLib.idle_add(lambda: (paned.set_position(int(self.get_height() * 0.36)) if self.get_height() > 0 else
-                               paned.set_position(280), False)[1])
+    def covers(self, lo, end):
+        """ whether lo..end has been searched through (an end of None: to the video's end) """
+        return self.done and self._within(lo, end)
 
-        self.graph = CutGraph(self._on_hover, self._on_graph_click)
-        outer.append(self.graph)
-        outer.append(label("Yellow: a cut found in the video (click it to leave it out). Blue: a cut you added "
-                           "(click anywhere to add one, click it again to remove it).", css="hint", wrap=True))
+    def resumable(self, lo, end):
+        """ whether a search stopped part way can carry on and cover lo..end """
+        return not self.done and not self.running and self.error is None and self._within(lo, end)
 
-        ctl = Gtk.Box(spacing=8)
-        ctl.append(label("Change needed for a cut"))
-        self.threshold_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 5, 90, 1)
-        self.threshold_scale.set_value(30)
-        self.threshold_scale.set_hexpand(True)
-        self.threshold_scale.set_draw_value(True)
-        if hasattr(self.threshold_scale, "set_format_value_func"):  # GTK 4.10
-            self.threshold_scale.set_format_value_func(lambda s, v: "{:.0f} %".format(v))
-        self.threshold_scale.set_tooltip_text("Lower finds more cuts (also camera pans and flashes); "
-                                              "higher finds only clear changes of scene")
-        self.threshold_scale.connect("value-changed", lambda *_: self._schedule_recompute(60))
-        ctl.append(self.threshold_scale)
-        ctl.append(label("Shortest piece (s)"))
-        self.min_spin = spin(0.1, 600, 0.5, digits=1, value=1.0, cb=lambda: self._schedule_recompute(60), width=5)
-        self.min_spin.set_tooltip_text("Cuts closer together than this are skipped (the clearer one is kept)")
-        ctl.append(self.min_spin)
-        outer.append(ctl)
+    def start(self):
+        """ search, on from where a stopped search got to """
+        if self.running or self.done or self.closed:
+            return
+        self.error = None
+        self.job = Job(name="scene analysis")
+        threading.Thread(target=self._run, args=(self.job,), daemon=True, name="split-analysis").start()
+        self._tell()
 
-        # the pieces: a list view, which only makes rows for the pieces on screen (there can be thousands)
-        self.store = Gio.ListStore.new(PieceItem)
-        self.selection = Gtk.SingleSelection(model=self.store, autoselect=False, can_unselect=True)
-        self.selection.connect("notify::selected-item", lambda *_: self._piece_selected())
-        factory = Gtk.SignalListItemFactory()
-        factory.connect("setup", self._row_setup)
-        factory.connect("bind", self._row_bind)
-        factory.connect("unbind", self._row_unbind)
-        self.piece_view = Gtk.ListView(model=self.selection, factory=factory)
-        sw = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True, height_request=130)
-        sw.set_child(self.piece_view)
-        frame = Gtk.Frame()
-        frame.set_child(sw)
-        outer.append(frame)
+    def cancel(self):
+        if self.job is not None:
+            self.job.cancel()
 
-        # where and how to save
-        g = Gtk.Grid(column_spacing=8, row_spacing=8)
-        g.attach(label("Names"), 0, 0, 1, 1)
-        self.name_entry = Gtk.Entry(hexpand=True, text=safe_stem(os.path.splitext(os.path.basename(path))[0],
-                                                                    "video") + "-part")
-        self.name_entry.set_tooltip_text("Each piece is saved as this name followed by its number")
-        self.name_entry.connect("changed", lambda *_: self._update_names())
-        self.dir_btn = folder_button(self._choose_folder)
-        where = Gtk.Box(hexpand=True, css_classes=["linked"])
-        where.append(self.dir_btn)
-        where.append(self.name_entry)
-        g.attach(where, 1, 0, 1, 1)
-        ext = os.path.splitext(path)[1].lower()
-        self.exts = list(OUTPUT_EXTS)
-        self.ext_drop = dropdown(self.exts, self.exts.index(ext) if ext in self.exts else 0, self._update_names)
-        g.attach(self.ext_drop, 2, 0, 1, 1)
-        g.attach(label("Cutting"), 0, 1, 1, 1)
-        mode = Gtk.Box(spacing=8)
-        self.mode_drop = dropdown(["Exact: at the cut frame (re-encodes)",
-                                   "Fast: no re-encoding (each cut moves to the next clean keyframe)"], 0,
-                                  self._mode_changed)
-        mode.append(self.mode_drop)
-        self.quality_label = label("Quality")
-        mode.append(self.quality_label)
-        self.crf_spin = spin(0, 51, 1, value=18, width=4)
-        self.crf_spin.set_tooltip_text("x264 CRF: lower is better quality and bigger files")
-        mode.append(self.crf_spin)
-        g.attach(mode, 1, 1, 4, 1)
-        outer.append(g)
-
-        foot = Gtk.Box(spacing=8)
-        self.status = label("Reading the video…", hexpand=True, ellipsize=Pango.EllipsizeMode.END)
-        foot.append(self.status)
-        self.progress = Gtk.ProgressBar(valign=Gtk.Align.CENTER, width_request=200)
-        foot.append(self.progress)
-        self.folder_btn = Gtk.Button(label="Show in folder", visible=False)
-        self.folder_btn.connect("clicked", lambda *_: show_in_folder(self.result_paths[0], self))
-        self.cancel_btn = Gtk.Button(label="Cancel", visible=False)
-        self.cancel_btn.connect("clicked", lambda *_: self.split_job and self.split_job.cancel())
-        self.split_btn = Gtk.Button(label="Split", css_classes=["suggested-action"], sensitive=False)
-        self.split_btn.connect("clicked", lambda *_: self.start_split())
-        for w in (self.folder_btn, self.cancel_btn, self.split_btn):
-            foot.append(w)
-        outer.append(foot)
-        self.set_child(page)
-
-        keys = Gtk.EventControllerKey()
-        keys.connect("key-pressed", lambda c, kv, kc, st: (self.close(), True)[1] if kv == Gdk.KEY_Escape else False)
-        self.add_controller(keys)
-        self.connect("close-request", self._on_close_request)
-        self._update_dir()
-        self._mode_changed()
-        app.split_windows.add(self)
-        self.analysis_job = Job(name="scene analysis")
-        threading.Thread(target=self._analyse, args=(self.analysis_job,), daemon=True, name="split-analysis").start()
-
-    # ----- finding the cuts (in the analysis thread, then the cut worker)
-
-    def _analyse(self, job):
+    def _run(self, job):
+        times = self.data.times
+        after = times[-1] if times else None  # carrying on: the frame read last (read again, and dropped)
+        span = (self.lo if after is None else after, self.end)
+        err = None
         try:
             if not self.app.caps_known.wait(120) or not self.caps.ok:
-                raise UserError("ffmpeg isn't working, so the video can't be split.")
-            src = probe_file(self.caps, self.path, job)
-            if src['is_image']:
-                raise UserError("This is a picture, not a video, so there is nothing to split.")
-            src['path'] = self.path
-            self.data.set_duration(src['duration'] or 0.0)
-            idle(self._probed, src)
+                raise UserError("ffmpeg isn't working, so the video can't be searched.")
 
             def batch(scores, pics, keys):  # in this thread: the window only gets the small results
+                if after is not None:
+                    scores = [(t, s) for t, s in scores if t > after + 1e-6]
+                    pics = [(t, d) for t, d in pics if t > after + 1e-6]
+                    keys = [k for k in keys if k > after + 1e-6]
                 new = self.data.add(scores, pics, keys)
-                idle(self._analysis_progress, self.data.graph_state(), new)
-            err = None
-            try:
-                scene_scores(self.caps, src, job, batch)
-            except UserError as e:
-                err = e
-            times = self.data.times
-            fps = float(src['fps'] or 30)
-            if times:  # the real length, and the graph scaled to it
-                self.data.set_duration(max(src['duration'] or 0.0, times[-1] + 1 / fps))
-            idle(self._analysed, err, self.data.graph_state())
+                idle(self._progress, job, new)
+            scene_scores(self.caps, self.src, job, batch, span=span)
+            if self.end is None and self.data.times:  # the real length, and the graph scaled to it
+                self.data.set_duration(max(self.src['duration'] or 0.0, self.data.times[-1] + 1 / self.fps))
         except Cancelled:
-            pass
+            err = "stopped"
         except UserError as e:
-            idle(self._analysed, e, None)
+            err = e
         except Exception as e:
             report_exception(*sys.exc_info(), context="scene analysis")
-            idle(self._analysed, e, None)
+            err = UserError(str(e))
+        idle(self._finished, job, err)
 
-    def _probed(self, src):
-        self.src = src
-        self.duration = src['duration'] or 0.0
-        self.fps = float(src['fps'] or 30)
-        self.status.set_text("Looking for cuts…")
-        self._show_frames([(0.0, "Start")])
+    def _progress(self, job, new_pics):
+        if job is self.job and not self.closed:
+            self._tell(new_pics)
 
-    def _analysis_progress(self, state, new_pics):
-        if self.closing:
+    def _finished(self, job, err):
+        if job is not self.job or self.closed:
             return
-        self.graph.set_state(*state)
-        self.duration = max(self.duration, state[2])
-        if state[1] > 0:
-            self.progress.set_fraction(min(1.0, state[2] / max(state[1], self.duration or state[1])))
-        # rows on screen whose picture just came
-        for piece, box in list(self.bound.items()):
-            if round(piece[0], 3) in new_pics:
-                box.pic.set_paintable(self._small_texture(piece[0]))
-        self._schedule_recompute(300)
+        self.job = None
+        if err is None:
+            self.done = True
+            if self.end is None:
+                self.duration = self.data.duration
+        elif err != "stopped":
+            self.error = err
+        self._tell(final=True)
 
-    def _analysed(self, err, state):
-        self.analysed = True
-        self.progress.set_visible(False)
-        if state is not None:
-            self.graph.set_state(*state)
-            self.duration = state[1] if self.data.times else self.duration
-        if err is not None:
-            self.banner.set_text(str(err) if not self.data.times else
-                                 "Only part of the video could be read ({}), so cuts after {} aren't known."
-                                 .format(err, fmt_time(self.graph.reached)))
-            self.banner.set_visible(True)
-            if not self.data.times:
-                self.status.set_text("Can't split this video.")
-                return
-        self._schedule_recompute(0)
-        for piece, box in list(self.bound.items()):  # pictures the analysis didn't bring
-            box.pic.set_paintable(self._small_texture(piece[0]))
+    def _tell(self, new_pics=(), final=False):
+        for st in list(self.users):
+            st.analysis_changed(new_pics, final)
 
-    def _schedule_recompute(self, delay):
-        if self.recompute_timer:
-            GLib.source_remove(self.recompute_timer)
-        self.recompute_timer = GLib.timeout_add(delay, self._recompute)
-
-    def _recompute(self):
-        """ ask the worker for the cuts and pieces with the current settings """
-        self.recompute_timer = None
-        if self.src is None or self.closing:
-            return False
-        self.compute_gen += 1
-        params = dict(gen=self.compute_gen, threshold=self.threshold_scale.get_value() / 100,
-                      min_len=self.min_spin.get_value(), manual=tuple(self.manual), off=frozenset(self.off),
-                      fast=self._fast(), analysed=self.analysed, duration=self.duration)
-        self.cut_worker.request(lambda: self._compute(**params))
-        return False
-
-    def _compute(self, gen, threshold, min_len, manual, off, fast, analysed, duration):
-        """ in the cut worker: cuts, where they really fall (keyframes in fast mode), and the pieces """
-        times, scores, keyframes, gop = self.data.snapshot()
-        # until the analysis is done, the video's end isn't a limit yet
-        found = propose_cuts(times, scores, threshold, min_len, duration if analysed else float("inf"), manual)
-        cuts = sorted([(t, "off" if round(t, 3) in off else "auto") for t, s in found] +
-                      [(t, "manual") for t in manual])
-        shown, pending = cuts, set()
-        if fast:
-            # without re-encoding a piece can only start on a keyframe, and only on a clean one (not an
-            # open GOP's): each cut moves to the next such keyframe, or is lost when there is none
-            shown = []
-            for t, kind in cuts:
-                i = bisect.bisect_left(keyframes, t - 1e-6)
-                while i < len(keyframes) and gop.get(round(keyframes[i], 3)) is False:
-                    i += 1
-                if i < len(keyframes) and keyframes[i] < duration:
-                    k = keyframes[i]
-                    if kind != "off" and round(k, 3) not in gop:
-                        pending.add(k)
-                    shown.append((k, kind))
-                else:
-                    shown.append((t, "off" if kind == "off" else "lost"))
-        bounds = [0.0] + sorted({t for t, k in shown if k in ("auto", "manual") and 0 < t < duration}) + [duration]
-        pieces = [(a, b) for a, b in zip(bounds, bounds[1:]) if b > a]
-        lost = sum(1 for t, k in shown if k == "lost")
-        idle(self._cuts_ready, gen, threshold, cuts, shown, pieces, sorted(pending), lost)
-
-    def _cuts_ready(self, gen, threshold, cuts, shown, pieces, pending, lost):
-        if gen != self.compute_gen or self.closing:
-            return  # settings changed since; a newer answer is coming
-        self.cuts, self.lost, self.gop_pending = cuts, lost, pending
-        self.graph.threshold = threshold
-        self.graph.cuts = shown
-        self.graph.queue_draw()
-        if pieces != self.pieces:
-            self._set_pieces(pieces)
-        if pending and self.analysed and self._fast():
-            self._check_keyframes(pending)
-        self._update_status()
-
-    def _check_keyframes(self, keys):
+    def check_keyframes(self, keys):
         """ have the keyframe worker find out which of `keys` are clean places to cut without re-encoding """
         keys = [k for k in keys if k not in self.gop_asked]
-        if not keys:
+        if not keys or self.closed:
             return
         self.gop_asked.update(keys)
         with self.gop_lock:
             self.gop_queue.extend(keys)
         self.gop_worker.request(self._run_keyframe_checks)
 
-    def _run_keyframe_checks(self):
-        """ in the keyframe worker: check everything queued (a later request may replace an earlier one
-        in the worker, so the work is in the queue rather than in the request) """
+    def _run_keyframe_checks(self, _job):
+        """ in the keyframe worker: check everything queued (a later request may replace an earlier one in
+        the worker, so the work is in the queue rather than in the request). Its processes are gop_job's,
+        cancelled only when the search is let go of: a check is never given up half done. """
         src, caps, eps = self.src, self.caps, 0.25 / self.fps
         while True:
             with self.gop_lock:
@@ -6363,119 +8050,923 @@ class SplitWindow(Gtk.ApplicationWindow):
 
     def _keyframes_checked(self, keys):
         self.gop_asked.difference_update(keys)
-        self._schedule_recompute(0)
+        if not self.closed:
+            for st in list(self.users):
+                st.schedule_recompute(0)
 
-    def _fast(self):
-        return self.mode_drop.get_selected() == 1
+    def stop(self):
+        """ for good: nobody uses it any more """
+        self.closed = True
+        for job in (self.job, self.gop_job):
+            if job is not None:
+                job.cancel()
+        self.gop_worker.stop()
 
-    def _snap(self, t):
-        """ the analysed frame nearest t """
-        times = self.data.times  # only ever appended to, so reading it here is safe
-        if not times:
-            return t
-        k = bisect.bisect_left(times, t)
-        near = [i for i in (k - 1, k) if 0 <= i < len(times)]
-        return times[min(near, key=lambda i: abs(times[i] - t))]
 
-    def _frame_before(self, t):
-        times = self.data.times
-        k = bisect.bisect_left(times, t - 1e-6)
-        return times[k - 1] if k > 0 else max(0.0, t - 1 / self.fps)
+class SplitState:
+    """ a clip's split points and what is to be done with the pieces between them: what its Split tab
+    (SplitTab, `view` while shown) shows. It outlives the tab, so a search and the saving of pieces go on
+    while other clips are shown. A worker works out the cuts and pieces from the search's scores (which
+    can be many); saving runs in a thread of its own. """
 
-    def _on_graph_click(self, t, index):
-        if self.split_job is not None or self.src is None:
-            return
-        if index is not None and index < len(self.cuts):
-            ct, kind = self.cuts[index]
-            if kind == "manual":
-                self.manual = [m for m in self.manual if m != ct]
-            elif kind == "off":
-                self.off.discard(round(ct, 3))
-            else:
-                self.off.add(round(ct, 3))
-        else:
-            t = self._snap(t)
-            if 0 < t < self.duration and t not in self.manual:
-                self.manual.append(t)
-        self._schedule_recompute(0)
-
-    # ----- the preview pictures
-
-    def _on_hover(self, t, index):
-        if t is None:
-            if self.selected is not None:
-                self._show_piece(self.selected)
-            return
-        if index is not None and index < len(self.graph.cuts):
-            ct, kind = self.graph.cuts[index]
-            what = {"auto": "found cut", "off": "cut left out", "manual": "cut you added",
-                    "lost": "cut that needs re-encoding"}[kind]
-            self._show_frames([(self._frame_before(ct), "Before the {} · {}".format(what, fmt_time(ct))),
-                               (ct, "After the {}".format(what))])
-        else:
-            self._show_frames([(self._snap(t), fmt_time(t))])
-
-    def _show_piece(self, piece):
-        a, b = piece
-        last = self._frame_before(b)
-        self._show_frames([(a, "First frame · {}".format(fmt_time(a))), (last, "Last frame · {}".format(fmt_time(last)))])
-
-    def _show_frames(self, frames):
-        """ show [(time, caption)] (one or two) in the big pictures, fetching what isn't cached """
-        if self.src is None:
-            return
-        for i in range(2):
-            visible = i < len(frames)
-            self.pv_pics[i].get_parent().set_visible(visible)
-            if not visible:
-                self.pv_pics[i].set_paintable(None)
-                self.pv_caps[i].set_text("")
-                continue
-            t, caption = frames[i]
-            self.pv_caps[i].set_text(caption)
-            k = round(t, 3)
-            tex = self.big.get(k) or self.small.get(k)
-            if tex is None:
-                data = self.data.pic(k)  # the analysis' small one, until the sharp one comes
-                tex = rgb_texture(*split_thumb_size(self.src), data) if data else None
-            self.pv_pics[i].set_paintable(tex)
-        missing = [t for t, c in frames if round(t, 3) not in self.big]
-        if missing:
-            src, caps = self.src, self.caps
-            th = 540
-            tw = max(2, int(th * src['width'] * float(src['sar']) / src['height']))
-
-            def fetch():
-                for t in missing:
-                    try:
-                        data = extract_rgb(caps, src['path'], src['video_index'], t, tw, th, Job(),
-                                           color=src.get('color'))
-                    except UserError:
-                        continue
-                    idle(self._big_ready, t, tw, th, data, frames)
-            self.preview_worker.request(fetch)
-
-    def _big_ready(self, t, tw, th, data, frames):
-        k = round(t, 3)
-        self.big[k] = rgb_texture(tw, th, data)
-        while len(self.big) > 24:  # keep the latest few
-            self.big.popitem(last=False)
-        for i, (ft, caption) in enumerate(frames):
-            if abs(ft - t) < 1e-6 and self.pv_caps[i].get_text() == caption:
-                self.pv_pics[i].set_paintable(self.big[k])
-
-    # ----- the list of pieces
+    def __init__(self, main, clip, analysis=None):
+        self.main, self.app, self.caps, self.clip = main, main.app, main.app.caps, clip
+        self.analysis = None
+        self.threshold, self.min_len = 0.30, 1.0
+        self.manual = []      # split points placed by hand, or moved there
+        self.off = set()      # found cuts left out (to the ms)
+        self.moved = set()    # found cuts moved elsewhere: left out where they were, and not shown there
+        self.skipped = set()  # pieces not wanted, as (start, end) to the ms
+        self.selected = None  # the time of the selected split point (as in cuts)
+        self.output = 0       # 0: clips in the list; 1: video files
+        stem = os.path.splitext(os.path.basename(clip.path))[0]
+        self.prefix = safe_stem(stem, "video") + "-part"
+        self.out_dir = os.path.dirname(os.path.abspath(clip.path))
+        ext = os.path.splitext(clip.path)[1].lower()
+        self.ext = ext if ext in OUTPUT_EXTS else OUTPUT_EXTS[0]
+        self.fast = False
+        self.crf = 18
+        # worked out by the cut worker: the split points [(time, kind)] as found, and as shown (in fast mode
+        # moved to keyframes: the same order, so an index is the same split point in both), and the pieces
+        self.cuts, self.shown, self.pieces = [], [], []
+        self.lost = 0            # cuts that can't be made without re-encoding
+        self.start_lost = False  # fast, trimmed: no clean keyframe in the kept part to start a piece on
+        self.gop_pending = []    # keyframes the pieces need checked before a fast save
+        self.pieces_fast = False  # the pieces are worked out for saving without re-encoding
+        self.compute_gen = 0
+        self.recompute_timer = None
+        self.cut_worker = LatestOnly("split-cuts")
+        # saving the pieces as files
+        self.save_job = None
+        self.partials = set()    # unfinished files, removed if saving stops
+        self.result_paths = []
+        self.status = {}         # piece -> how saving it is going
+        self.save_fraction = 0.0
+        self.save_note = ""      # how saving went
+        self.closing = False
+        self.view = None
+        self.shown_once = False  # the Split tab has shown it: the search started then, by itself
+        if analysis is not None:
+            self.use_analysis(analysis)
+        clip.listen(self._on_clip_event)
+        self.schedule_recompute(0)
 
     @staticmethod
-    def _key(piece):
+    def key(piece):
         return round(piece[0], 3), round(piece[1], 3)
+
+    def _on_clip_event(self, clip, what):
+        if what is ClipEvent.EDIT:  # perhaps a new trim: the pieces are of the kept part
+            self.schedule_recompute(80)
+            if self.view is not None:
+                self.view.update_search()
+
+    def tell(self, what, *args):
+        if self.view is not None:
+            getattr(self.view, what)(*args)
+
+    # ----- the search
+
+    def bounds(self):
+        """ (start, end) of what is split: the clip's kept part """
+        c = self.clip
+        return c.trim_in, (c.trim_out if c.trim_out is not None else c.duration)
+
+    def searched(self):
+        """ whether the kept part has been searched through """
+        return self.analysis is not None and self.analysis.covers(self.clip.trim_in, self.clip.trim_out)
+
+    def use_analysis(self, a):
+        old = self.analysis
+        if old is a:
+            return
+        if old is not None:
+            if self in old.users:
+                old.users.remove(self)
+            if not old.users:
+                old.stop()
+        self.analysis = a
+        if a is not None:
+            a.users.append(self)
+
+    def find(self):
+        """ search the kept part for cuts: carry on with a search stopped part way, or start a new one """
+        c, a = self.clip, self.analysis
+        if a is not None and a.running:
+            return
+        if a is None or not a.resumable(c.trim_in, c.trim_out):
+            a = SplitAnalysis(self.app, c, c.trim_in, c.trim_out)
+            self.use_analysis(a)
+        a.start()
+
+    def stop_finding(self):
+        if self.analysis is not None:
+            self.analysis.cancel()
+
+    def analysis_changed(self, new_pics, final):
+        self.tell("analysis_changed", new_pics, final)
+        self.schedule_recompute(0 if final else 300)
+
+    # ----- working out the cuts and pieces
+
+    def set_params(self, threshold=None, min_len=None):
+        if threshold is not None:
+            self.threshold = threshold
+        if min_len is not None:
+            self.min_len = min_len
+        self.schedule_recompute(60)
+
+    def fast_now(self):
+        """ the pieces are to be saved without re-encoding: that needs the keyframes a search finds """
+        return self.output == 1 and self.fast and self.searched()
+
+    def schedule_recompute(self, delay):
+        if self.closing:
+            return
+        if self.recompute_timer:
+            GLib.source_remove(self.recompute_timer)
+        self.recompute_timer = GLib.timeout_add(delay, self._recompute)
+
+    def _recompute(self):
+        """ ask the worker for the cuts and pieces with the current settings """
+        self.recompute_timer = None
+        if self.closing or self.save_job is not None:  # (the pieces being saved stay as they are till then)
+            return False
+        self.compute_gen += 1
+        lo, end = self.bounds()
+        params = dict(gen=self.compute_gen, threshold=self.threshold, min_len=self.min_len,
+                      manual=tuple(self.manual), off=frozenset(self.off), moved=frozenset(self.moved),
+                      fast=self.fast_now(), lo=lo, end=end,
+                      data=self.analysis.data if self.analysis is not None else None)
+        self.cut_worker.request(lambda job: self._compute(**params))
+        return False
+
+    def _compute(self, gen, threshold, min_len, manual, off, moved, fast, lo, end, data):
+        """ in the cut worker: the cuts, where they really fall (keyframes in fast mode), and the pieces """
+        times, scores, keyframes, gop = data.snapshot() if data is not None else ([], [], [], {})
+        manual = [t for t in manual if lo < t < end]
+        found = propose_cuts(times, scores, threshold, min_len, end, manual, start=lo)
+        cuts = sorted([(t, "off" if round(t, 3) in off else "auto") for t, s in found if round(t, 3) not in moved] +
+                      [(t, "manual") for t in manual])
+        shown, pending, start = cuts, set(), lo
+        if fast:
+            # without re-encoding a piece can only start on a keyframe, and only on a clean one (not an
+            # open GOP's): each cut moves to the next such keyframe, or is lost when there is none
+            shown = []
+            for t, kind in cuts:
+                i = bisect.bisect_left(keyframes, t - 1e-6)
+                while i < len(keyframes) and gop.get(round(keyframes[i], 3)) is False:
+                    i += 1
+                if i < len(keyframes) and keyframes[i] < end:
+                    k = keyframes[i]
+                    if kind != "off" and round(k, 3) not in gop:
+                        pending.add(k)
+                    shown.append((k, kind))
+                else:
+                    shown.append((t, "off" if kind == "off" else "lost"))
+            if lo > 0:  # a trimmed start is a cut too: the first piece starts at the next clean keyframe
+                i = bisect.bisect_left(keyframes, lo - 1e-6)
+                while i < len(keyframes) and gop.get(round(keyframes[i], 3)) is False:
+                    i += 1
+                if i < len(keyframes) and keyframes[i] < end:
+                    start = keyframes[i]
+                    if round(start, 3) not in gop:
+                        pending.add(start)
+                else:
+                    start = None  # nothing in the part can be copied: no piece can start anywhere in it
+        lost = sum(1 for t, k in shown if k == "lost")
+        if start is None:
+            idle(self._cuts_ready, gen, fast, cuts, shown, [], sorted(pending), lost, True)
+            return
+        bounds = [start] + sorted({t for t, k in shown if k in ("auto", "manual") and start < t < end}) + [end]
+        pieces = [(a, b) for a, b in zip(bounds, bounds[1:]) if b > a]
+        idle(self._cuts_ready, gen, fast, cuts, shown, pieces, sorted(pending), lost, False)
+
+    def _cuts_ready(self, gen, fast, cuts, shown, pieces, pending, lost, start_lost):
+        if gen != self.compute_gen or self.closing:
+            return  # settings changed since; a newer answer is coming
+        self.pieces_fast = fast
+        self.cuts, self.shown, self.pieces = cuts, shown, pieces
+        self.lost, self.gop_pending, self.start_lost = lost, pending, start_lost
+        if pending and self.fast_now():
+            self.analysis.check_keyframes(pending)
+        self.tell("cuts_changed")
+
+    # ----- moving the split points
+
+    def index(self, t):
+        """ the index in cuts of the split point at t (to the ms), or None """
+        if t is None:
+            return None
+        k = round(t, 3)
+        return next((i for i, (ct, kind) in enumerate(self.cuts) if round(ct, 3) == k), None)
+
+    def snap(self, t):
+        """ the frame nearest t: one the search read, or else on the frame rate's grid """
+        fps = float(self.clip.fps or 30)
+        times = self.analysis.data.times if self.analysis is not None else []  # (only ever appended to)
+        if times and times[0] - 1 / fps <= t <= times[-1] + 1 / fps:
+            k = bisect.bisect_left(times, t)
+            near = [i for i in (k - 1, k) if 0 <= i < len(times)]
+            return times[min(near, key=lambda i: abs(times[i] - t))]
+        return round(t * fps) / fps
+
+    def step(self, t, n):
+        """ the frame n frames after the one at t (before it when n < 0) """
+        fps = float(self.clip.fps or 30)
+        times = self.analysis.data.times if self.analysis is not None else []
+        if times:
+            k = bisect.bisect_left(times, t - 0.5 / fps)
+            if k < len(times) and abs(times[k] - t) < 0.5 / fps and 0 <= k + n < len(times):
+                return times[k + n]
+        return t + n / fps
+
+    def _clamp(self, t):
+        """ the frame at about t, leaving each side of it at least SPLIT_MIN of the kept part """
+        lo, end = self.bounds()
+        t = self.snap(min(max(t, lo + SPLIT_MIN), end - SPLIT_MIN))
+        while t < lo + SPLIT_MIN - 1e-6 and t < end:
+            t = self.step(t, 1)
+        while t > end - SPLIT_MIN + 1e-6 and t > lo:
+            t = self.step(t, -1)
+        return t
+
+    def place(self, t):
+        """ a split point at the frame at about t, selected; False when that is too near an end """
+        lo, end = self.bounds()
+        t = self.snap(t)
+        if not lo + SPLIT_MIN - 1e-6 <= t <= end - SPLIT_MIN + 1e-6:
+            return False
+        i = self.index(t)
+        if i is not None:  # one is there already: selected (and used, if it was left out)
+            self.off.discard(round(t, 3))
+            self.selected = self.cuts[i][0]
+        else:
+            self.manual.append(t)
+            self.selected = t
+        self._changed()
+        return True
+
+    def toggle(self, i):
+        """ leave out the found cut i (or use it again), or remove it if it was placed by hand """
+        t, kind = self.cuts[i]
+        if kind == "manual":
+            self.manual = [m for m in self.manual if abs(m - t) > 1e-6]
+            if self.selected is not None and abs(self.selected - t) < 1e-6:
+                self.selected = None
+        elif round(t, 3) in self.off:
+            self.off.discard(round(t, 3))
+        else:
+            self.off.add(round(t, 3))
+        self._changed()
+
+    def move(self, i, t):
+        """ move split point i to the frame at about t: it is then one placed by hand. Returns where it went """
+        old, kind = self.cuts[i]
+        t = self._clamp(t)
+        if abs(t - old) < 1e-6:
+            return old
+        if kind == "manual":
+            self.manual = [m for m in self.manual if abs(m - old) > 1e-6]
+        else:
+            self.off.add(round(old, 3))
+            self.moved.add(round(old, 3))
+        self.manual.append(t)
+        self.selected = t
+        # shown there at once; the worker catches up
+        self.cuts = list(self.cuts)
+        self.shown = list(self.shown)
+        self.cuts[i] = self.shown[i] = (t, "manual")
+        self._changed()
+        return t
+
+    def nudge(self, frames):
+        """ move the selected split point a number of frames; returns where it went, or None """
+        i = self.index(self.selected)
+        if i is None:
+            return None
+        return self.move(i, self.step(self.cuts[i][0], frames))
+
+    def _changed(self):
+        self.schedule_recompute(0)
+        self.tell("cuts_changed")
+
+    def reset_points(self):
+        """ the clip was split at them: they are its ends now """
+        self.manual, self.off, self.moved, self.skipped = [], set(), set(), set()
+        self.selected = None
+        self.schedule_recompute(0)
+
+    # ----- what is made of the pieces
+
+    def kept(self):
+        return [p for p in self.pieces if self.key(p) not in self.skipped]
+
+    def set_skipped(self, piece, skipped):
+        if skipped:
+            self.skipped.add(self.key(piece))
+        else:
+            self.skipped.discard(self.key(piece))
+        self.tell("update_make")
+
+    def can_make(self):
+        """ (whether the pieces can be made now, why not) """
+        kept = self.kept()
+        if self.save_job is not None:
+            return False, "Saving the pieces…"
+        if not kept:
+            return False, "Tick a piece to keep"
+        if len(self.pieces) < 2 and len(kept) == len(self.pieces):
+            return False, "There is nothing to split: find the scene cuts, or place a split point"
+        if self.output == 0:
+            if self.main.render_job is not None:
+                return False, "Not while the video is being made"
+            return True, None
+        if self.pieces_fast != self.fast_now():  # (just switched: they are being worked out again)
+            return False, "Working out the pieces…"
+        if self.fast:
+            if not self.searched():
+                return False, "Saving without re-encoding needs the keyframes: find the scene cuts first"
+            if self.gop_pending:
+                return False, "Still checking keyframes…"
+            if self.start_lost:
+                return False, "The kept part has no keyframe to start a piece on without re-encoding: choose Exact"
+        return True, None
+
+    def make_clips(self):
+        """ each piece kept becomes a clip in the list, in this clip's place """
+        ok, why = self.can_make()
+        kept = self.kept()
+        if ok and self.output == 0:
+            self.main.break_clip(self.clip, kept)
+
+    def piece_names(self):
+        kept = self.kept()
+        digits = max(2, len(str(len(kept))))
+        return {p: "{}{:0{}d}{}".format(self.prefix.strip(), n, digits, self.ext) for n, p in enumerate(kept, 1)}
+
+    def start_save(self):
+        ok, why = self.can_make()
+        if not ok or self.output != 1:
+            return
+        main, prefix = self.main, self.prefix.strip()
+        if not prefix or "/" in prefix:
+            message_dialog(main, "Invalid name", "Type a name for the pieces (without “/”).")
+            return
+        if not os.path.isdir(self.out_dir) or not os.access(self.out_dir, os.W_OK):
+            message_dialog(main, "Can't save there", "The folder {} doesn't exist or isn't writable. Choose "
+                           "another folder.".format(self.out_dir))
+            return
+        names = self.piece_names()
+        targets = [(p, os.path.join(self.out_dir, names[p])) for p in self.pieces if p in names]
+        if any(os.path.abspath(t) == os.path.abspath(self.clip.path) for p, t in targets):
+            message_dialog(main, "That would replace the video", "A piece would be saved over the video being "
+                           "split. Choose another name.")
+            return
+        exist = [t for p, t in targets if os.path.exists(t)]
+        if exist:
+            message_dialog(main, "Replace existing files?", "{} of the pieces already exist{} ({}). Replace {}?"
+                           .format(len(exist), "s" if len(exist) == 1 else "", os.path.basename(exist[0]) +
+                                   (", …" if len(exist) > 1 else ""), "it" if len(exist) == 1 else "them"),
+                           kind="question", buttons=[("Cancel", False, None), ("Replace", True, "destructive")],
+                           on_response=lambda r: r and self._save(targets))
+            return
+        self._save(targets)
+
+    def _save(self, targets):
+        if self.save_job is not None:
+            return
+        remove_stale_partials(self.out_dir)
+        src = self.analysis.src if self.analysis is not None else clip_source(self.clip)
+        fps = float(self.clip.fps or 30)
+        s = RenderSettings(round_up_even(src['width']), round_up_even(src['height']),
+                           Fraction(fps).limit_denominator(1001), crf=int(self.crf), ext=self.ext)
+        # pieces of one video are all the same kind of HDR: kept as HDR when this ffmpeg can
+        s.hdr = hdr_plan(self.caps, [src['color']], True, self.ext)[0]
+        self.save_job = Job(name="split")
+        self.result_paths = []
+        self.save_fraction = 0.0
+        wanted = dict(targets)
+        self.status = {p: "waiting…" for p in self.pieces if p in wanted}
+        self.save_note = "Saving {} piece{}…".format(len(targets), "" if len(targets) == 1 else "s")
+        fast = self.fast_now()
+        times = self.analysis.data.snapshot()[0] if fast else []
+        to_end = self.clip.trim_out is None  # the last piece goes to the video's real end, whatever its length
+        self.tell("save_changed")
+        # the thread gets its own copies: nothing it reads changes under it
+        threading.Thread(target=self._save_thread, args=(self.save_job, targets, list(self.pieces), fast, s, src,
+                                                         fps, times, to_end, self.out_dir),
+                         daemon=True, name="split").start()
+
+    def _save_thread(self, job, targets, pieces, fast, s, src, fps, times, to_end, out_dir):
+        err = None
+        try:
+            if fast:
+                self._copy_split(job, targets, pieces, src, fps, times, to_end)
+            else:
+                self._exact_split(job, targets, pieces, s, src, fps, to_end, out_dir)
+        except Cancelled:
+            err = "cancelled"
+        except UserError as e:
+            err = e
+        except OSError as e:
+            err = UserError("Couldn't save the pieces: {}".format(e.strerror or e))
+        except Exception as e:
+            report_exception(*sys.exc_info(), context="split")
+            err = UserError(str(e))
+        finally:
+            self.remove_partials()
+        idle(self._save_done, err, len(targets))
+
+    def _exact_split(self, job, targets, pieces, s, src, fps, to_end, out_dir):
+        """ re-encode the kept pieces: one ffmpeg run for each stretch of consecutive kept pieces, so the
+        video is read through once, without seeking to every cut """
+        wanted = dict(targets)
+        runs, run = [], []
+        for piece in pieces:
+            if piece in wanted:
+                run.append(piece)
+            elif run:
+                runs.append(run)
+                run = []
+        if run:
+            runs.append(run)
+        total = sum(b - a for a, b in wanted) or 1.0
+        done = 0.0
+        eps = 0.25 / fps
+        missing = []
+        for k, run in enumerate(runs):
+            start, end = run[0][0], run[-1][1]
+            tag = ".split-{}-{}-{}".format(os.getpid(), int(time.time()), k)
+            name = tag + "-%04d.partial-{}{}".format(os.getpid(), s.ext)
+            pattern = os.path.join(out_dir.replace("%", "%%"), name)
+            made = lambda i, name=name: os.path.join(out_dir, name.replace("%04d", "{:04d}".format(i)))
+            for i in range(1, len(run) + 1):
+                self.partials.add(made(i))
+            cmd = split_command(self.caps, src, (start, end), end >= pieces[-1][1] and to_end,
+                                [p[0] for p in run[1:]], s, pattern, eps)
+            ends = [p[1] - start for p in run]
+
+            def progress(f, run=run, ends=ends, length=end - start, done=done):
+                at = f * length
+                current = min(bisect.bisect_right(ends, at), len(run) - 1)
+                idle(self._run_progress, run, current, at, (done + at) / total)
+            job.run_progress(cmd, end - start, progress, background=True)
+            for i, piece in enumerate(run, 1):
+                if os.path.exists(made(i)):
+                    os.replace(made(i), wanted[piece])
+                    self.partials.discard(made(i))
+                    idle(self._piece_saved, piece, wanted[piece])
+                else:
+                    missing.append(os.path.basename(wanted[piece]))
+                    idle(self._piece_status, piece, "✗ not made")
+            done += end - start
+        if missing:
+            raise UserError("{} of the pieces weren't made: {}.".format(len(missing), ", ".join(missing[:5]) +
+                                                                       (", …" if len(missing) > 5 else "")),
+                            "ffmpeg finished without an error but didn't write these files. The others "
+                            "were saved.")
+
+    def _copy_split(self, job, targets, pieces, src, fps, times, to_end):
+        """ copy each kept piece without re-encoding; the pieces start on clean keyframes already """
+        total = sum(b - a for (a, b), t in targets) or 1.0
+        done = 0.0
+        eps = 0.25 / fps
+        for piece, target in targets:
+            folder, name = os.path.split(target)
+            stem, ext = os.path.splitext(name)
+            partial = os.path.join(folder, ".{}.partial-{}{}".format(stem, os.getpid(), ext))
+            self.partials.add(partial)
+            length = piece[1] - piece[0]
+            frames = bisect.bisect_left(times, piece[1] - eps) - bisect.bisect_left(times, piece[0] - eps)
+            last = piece[1] >= pieces[-1][1] and to_end
+            cmd = copy_split_command(self.caps, src, piece, last, partial, eps, frames)
+            job.run_progress(cmd, length, lambda f, piece=piece, length=length, done=done:
+                             idle(self._copy_progress, piece, f, (done + f * length) / total), background=True)
+            if not os.path.exists(partial):
+                raise UserError("{} wasn't made.".format(os.path.basename(target)),
+                                "ffmpeg finished without an error but didn't write the file.")
+            os.replace(partial, target)
+            self.partials.discard(partial)
+            done += length
+            idle(self._piece_saved, piece, target)
+
+    def remove_partials(self):
+        for p in list(self.partials):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+            self.partials.discard(p)
+
+    def _piece_status(self, piece, text):
+        self.status[piece] = text
+        self.tell("piece_status", piece, text)
+
+    def _run_progress(self, run, current, at, overall):
+        """ in a stretch being encoded: the pieces before `current` are done, that one is under way """
+        for i, piece in enumerate(run):
+            if i < current:
+                self._piece_status(piece, "✓ encoded")
+            elif i == current:
+                length = piece[1] - piece[0]
+                f = (at - (piece[0] - run[0][0])) / length if length > 0 else 1
+                self._piece_status(piece, "{} %".format(int(min(1, max(0, f)) * 100)))
+        self._set_fraction(overall)
+
+    def _copy_progress(self, piece, f, overall):
+        self._piece_status(piece, "{} %".format(int(f * 100)))
+        self._set_fraction(overall)
+
+    def _set_fraction(self, f):
+        self.save_fraction = f
+        self.tell("save_changed")
+
+    def _piece_saved(self, piece, target):
+        self.result_paths.append(target)
+        self._piece_status(piece, "✓ saved")
+
+    def _save_done(self, err, count):
+        self.save_job = None
+        if self.closing:
+            return
+        for piece, text in list(self.status.items()):  # pieces of an unfinished stretch were removed with it
+            if text not in ("✓ saved", "✗ not made"):
+                self.status.pop(piece)
+        saved = len(self.result_paths)
+        if err == "cancelled":
+            self.save_note = "Stopped. {} of {} pieces were saved.".format(saved, count)
+        elif err is not None:
+            self.save_note = "Failed: {}".format(str(err).splitlines()[0] if str(err) else "error")
+            message_dialog(self.main, "The video couldn't be split", str(err), getattr(err, "details", None))
+        else:
+            self.save_note = "Saved {} piece{}.".format(saved, "" if saved == 1 else "s")
+            if not self.main.is_active() or (self.app.split_only and self.app.from_nautilus):
+                self.app.notify("Video split", "{} pieces of {}".format(saved, os.path.basename(self.clip.path)))
+        self.tell("save_changed")
+        self.schedule_recompute(0)  # (held while saving)
+
+    def cancel_save(self):
+        if self.save_job is not None:
+            self.save_job.cancel()
+
+    def dispose(self):
+        """ the clip is gone: stop everything """
+        self.closing = True
+        self.view = None
+        self.clip.unlisten(self._on_clip_event)
+        if self.recompute_timer:
+            GLib.source_remove(self.recompute_timer)
+            self.recompute_timer = None
+        self.cut_worker.stop()
+        self.cancel_save()
+        self.use_analysis(None)
+
+
+class SplitTab:
+    """ the Split tab of a clip's panel (ClipEditor): finds the scene cuts in the clip's kept part, lets the
+    split points be placed and moved frame by frame, and makes the pieces between them into clips in the
+    list, or saves them as video files. What it shows is the clip's SplitState, which outlives it. Its
+    widgets: `strip` and `graph` go above the timeline, `page` beside it. """
+    SMALL_KEEP = 400  # list thumbnails kept as textures
+    FRAME_PX = 240    # how high the frames either side of a split point are fetched
+
+    def __init__(self, ed, state):
+        self.ed, self.st, self.app = ed, state, ed.app
+        clip = ed.clip
+        self.items = {}     # piece -> PieceItem
+        self.bound = {}     # piece -> the row showing it
+        self.pieces = []    # as the list has them
+        self.splicing = False
+        self.syncing = False
+        self.small = FrameCache(self.SMALL_KEEP)
+        self.thumb_jobs = {}
+        self.frames = FrameCache(48, "split-frames-{}".format(clip.id), cancel_superseded=True)
+        self.hover = None     # the split point under the pointer (its index): its frames are shown meanwhile
+        self.shown_at = None  # (time, title) the frames shown are around
+        self.graph = CutGraph(ed.timeline, self)
+        self.strip = CutFrames()
+        self.strip.aspect = clip.vw * float(clip.vsar) / clip.vh
+        self.page = self._build_page()
+        state.view = self
+        self.analysis_changed((), True)
+        self.cuts_changed()
+        self.save_changed()
+        if not state.shown_once:  # shown for the first time: look for the cuts straight away
+            state.shown_once = True
+            if not state.searched():
+                state.find()
+
+    # ----- layout
+
+    def _build_page(self):
+        ed, st = self.ed, self.st
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin_start=12, margin_end=12,
+                      margin_bottom=12, margin_top=6)
+        self.trim_slot = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)  # the Trim section goes here
+        box.append(self.trim_slot)
+        ed._sections = 1  # (each section below gets a line above it)
+
+        # finding the cuts
+        self.find_btn = Gtk.Button(label="Find Scene Cuts")
+        self.find_btn.connect("clicked", lambda *_: st.find())
+        self.stop_btn = Gtk.Button(label="Cancel", visible=False, tooltip_text="Stop looking. The cuts found so "
+                                   "far are kept, and the search can carry on from there later.")
+        self.stop_btn.connect("clicked", lambda *_: st.stop_finding())
+        ed._section(box, "Scene Cuts", end=[self.find_btn, self.stop_btn], help=(
+            "Finding the cuts reads the kept part of the clip once, from start to end, and proposes a split "
+            "point at each change of scene.\n\n"
+            "Above the timeline: yellow, a cut found; blue, a split point placed by hand; dashed, left out. "
+            "Click a split point to see the frames either side of it, then drag it or press ← and → to move "
+            "it a frame (Shift: 10). Double-click it or press Delete to leave a found cut out (and again to "
+            "use it) or to remove one placed by hand. Click anywhere else above the timeline, or press S, "
+            "to place one."))
+        self.find_bar = Gtk.ProgressBar(visible=False)
+        box.append(self.find_bar)
+        self.find_note = label("", css="hint", wrap=True)
+        box.append(self.find_note)
+        g = ed._grid(box)
+        self.threshold_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 5, 90, 1)
+        self.threshold_scale.set_value(round(st.threshold * 100))
+        self.threshold_scale.set_hexpand(True)
+        self.threshold_scale.set_draw_value(True)
+        if hasattr(self.threshold_scale, "set_format_value_func"):  # GTK 4.10
+            self.threshold_scale.set_format_value_func(lambda s, v: "{:.0f} %".format(v))
+        self.threshold_scale.set_tooltip_text("How much the picture must change for a cut. Lower finds more "
+                                              "(also camera pans and flashes); higher only clear changes of scene")
+        self.threshold_scale.connect("value-changed", lambda s: st.set_params(threshold=s.get_value() / 100))
+        self.min_spin = TimeBox(0.1, 600, st.min_len, lambda: st.set_params(min_len=self.min_spin.get_value()),
+                                lambda: (float(self.ed.clip.fps or 30), None), length=True, step=0.5, digits=1,
+                                width=5)
+        self.min_spin.set_tooltip_text("Cuts closer together than this are skipped (the clearer one is kept)")
+        g.attach(label("Change"), 0, 0, 1, 1)
+        g.attach(self.threshold_scale, 1, 0, 1, 1)
+        self.min_label = label("")
+        g.attach(self.min_label, 0, 1, 1, 1)
+        g.attach(self.min_spin, 1, 1, 1, 1)
+        self.units_changed()
+
+        # what to make of the pieces, then the list of them, which takes the room left
+        outer, box = box, Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        make_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        outer.append(make_box)
+        outer.append(box)
+        box.set_vexpand(True)
+        # the pieces: a list view, which only makes rows for the pieces on screen (there can be thousands)
+        self.pieces_title = label("", css="hint")
+        ed._section(box, "Pieces", end=[self.pieces_title])
+        self.store = Gio.ListStore.new(PieceItem)
+        self.selection = Gtk.SingleSelection(model=self.store, autoselect=False, can_unselect=True)
+        self.selection.connect("notify::selected-item", lambda *_: self._piece_selected())
+        factory = Gtk.SignalListItemFactory()
+        factory.connect("setup", self._row_setup)
+        factory.connect("bind", self._row_bind)
+        factory.connect("unbind", self._row_unbind)
+        self.piece_view = Gtk.ListView(model=self.selection, factory=factory)
+        sw = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True, height_request=130)
+        sw.set_child(self.piece_view)
+        frame = Gtk.Frame(vexpand=True)
+        frame.set_child(sw)
+        box.append(frame)
+
+        box = make_box
+        ed._section(box, "Make")
+        self.out_drop = dropdown(["Clips in this list", "Video files"], st.output, self._output_changed)
+        self.out_drop.set_tooltip_text("Clips: each piece kept becomes a clip in the list, in place of this one. "
+                                       "Files: each is saved as a video of its own.")
+        box.append(self.out_drop)
+        self.out_hint = label("", css="hint", wrap=True)
+        box.append(self.out_hint)
+        self.files_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        g = ed._grid(self.files_box)
+        self.name_entry = Gtk.Entry(hexpand=True, text=st.prefix)
+        self.name_entry.set_tooltip_text("Each piece is saved as this name followed by its number")
+        self.name_entry.connect("changed", lambda e: (setattr(st, "prefix", e.get_text()), self.update_make()))
+        self.dir_btn = folder_button(self._choose_folder)
+        where = Gtk.Box(hexpand=True, css_classes=["linked"])
+        where.append(self.dir_btn)
+        where.append(self.name_entry)
+        g.attach(label("Name"), 0, 0, 1, 1)
+        g.attach(where, 1, 0, 1, 1)
+        self.ext_drop = dropdown(list(OUTPUT_EXTS), OUTPUT_EXTS.index(st.ext), self._ext_changed)
+        g.attach(label("Type"), 0, 1, 1, 1)
+        g.attach(self.ext_drop, 1, 1, 1, 1)
+        self.mode_drop = dropdown(["Exact (re-encodes)", "Fast (no re-encoding)"], 1 if st.fast else 0,
+                                  self._mode_changed)
+        self.mode_drop.set_tooltip_text("Exact: each piece starts at its split point, re-encoded.\nFast: copied "
+                                        "without re-encoding, so each split point moves to the next keyframe "
+                                        "where a copied piece plays cleanly.")
+        g.attach(label("Cutting"), 0, 2, 1, 1)
+        g.attach(self.mode_drop, 1, 2, 1, 1)
+        self.quality_label = label("Quality")
+        self.crf_spin = spin(0, 51, 1, value=st.crf, width=4, cb=lambda: setattr(st, "crf", self.crf_spin.get_value()))
+        self.crf_spin.set_tooltip_text("x264 CRF: lower is better quality and bigger files")
+        g.attach(self.quality_label, 0, 3, 1, 1)
+        g.attach(self.crf_spin, 1, 3, 1, 1)
+        box.append(self.files_box)
+        foot = Gtk.Box(spacing=6, margin_top=6)
+        self.save_bar = Gtk.ProgressBar(visible=False, hexpand=True, valign=Gtk.Align.CENTER)
+        foot.append(self.save_bar)
+        foot.append(Gtk.Box(hexpand=True))
+        self.folder_btn = Gtk.Button(label="Show in Folder", visible=False)
+        self.folder_btn.connect("clicked", lambda *_: st.result_paths and show_in_folder(st.result_paths[0], ed.main))
+        self.cancel_btn = Gtk.Button(label="Cancel", visible=False)
+        self.cancel_btn.connect("clicked", lambda *_: st.cancel_save())
+        self.make_btn = Gtk.Button(label="Split", css_classes=["suggested-action"])
+        self.make_btn.connect("clicked", lambda *_: self._make())
+        for w in (self.folder_btn, self.cancel_btn, self.make_btn):
+            foot.append(w)
+        box.append(foot)
+        self.make_note = label("", css="hint", wrap=True)
+        box.append(self.make_note)
+        self.busy_widgets = (self.threshold_scale, self.min_spin, self.out_drop, self.files_box, self.piece_view,
+                             self.find_btn, self.graph)
+        self._update_dir()
+        side = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, hexpand=False)
+        side.add_css_class("scroll-shade")
+        side.set_child(outer)
+        return side
+
+    def units_changed(self):
+        """ times are to be shown the other way: see Units """
+        self.min_label.set_text("Shortest piece ({})".format("frames" if Units.frames else "s"))
+        self.min_spin.refresh()
+
+    def detach(self):
+        """ the panel is going: the state carries on without it """
+        self.min_spin.on_change = None  # (see ClipEditor.dispose)
+        if self.st.view is self:
+            self.st.view = None
+        self.frames.stop()
+        for job in self.thumb_jobs.values():
+            job.cancel()
+        if self.graph in self.ed.timeline.followers:
+            self.ed.timeline.followers.remove(self.graph)
+
+    # ----- the search
+
+    def analysis_changed(self, new_pics, final):
+        a = self.st.analysis
+        self.graph.set_state(*(a.data.graph_state() if a is not None else ([], 0.0, 0.0, 0.0)))
+        for piece, box in list(self.bound.items()):  # rows on screen whose picture just came
+            if final or round(piece[0], 3) in new_pics:
+                box.pic.set_paintable(self._small_texture(piece[0]))
+        self.update_search()
+
+    def update_search(self):
+        st, a = self.st, self.st.analysis
+        running = a is not None and a.running
+        self.stop_btn.set_visible(running)
+        self.find_bar.set_visible(running)
+        button = "Find Scene Cuts"
+        if running:
+            reached = max(a.data.reached, a.lo)
+            length = max(1e-6, a.duration - a.lo)
+            self.find_bar.set_fraction(min(1.0, (reached - a.lo) / length))
+            note = "Looking for cuts… {} of {} read".format(fmt_time(reached - a.lo, False), fmt_time(length, False))
+        elif st.searched():
+            found = sum(1 for t, k in st.cuts if k != "manual") + len(st.moved)  # (a cut moved was found too)
+            note = "Searched: {} cut{} found.".format(found, "" if found == 1 else "s")
+            button = None
+        elif a is not None and a.error is not None:
+            note = "The search failed: {}".format(str(a.error).splitlines()[0] if str(a.error) else "error")
+            button = "Try Again"
+        elif a is not None and a.resumable(st.clip.trim_in, st.clip.trim_out):
+            note = "Stopped at {}: the cuts after that aren't known yet.".format(fmt_time(a.data.reached))
+            button = "Search the Rest"
+        elif a is not None:
+            note = "The kept part has changed since it was searched: search it again for its cuts."
+        else:
+            note = ("Not searched yet. Or place split points by hand: click above the timeline, or press S "
+                    "at a frame.")
+        self.find_btn.set_visible(button is not None and not running)
+        if button:
+            self.find_btn.set_label(button)
+        self.find_note.set_text(note)
+
+    # ----- the split points
+
+    def cuts_changed(self):
+        st, g = self.st, self.graph
+        g.cuts = list(st.shown)
+        g.threshold = st.threshold
+        g.selected = st.index(st.selected)
+        g.queue_draw()
+        if st.pieces != self.pieces:
+            self._set_pieces(st.pieces)
+        self._sync_list()
+        if self.ed.tab == "split":  # (kept up to date in the Edit tab too, but not shown there)
+            self.ed.timeline.update(marks=[(t, k) for t, k in st.shown if k in ("auto", "manual")])
+            self._refresh_frames()
+        self.update_search()
+        self.update_make()
+
+    def on_select(self, i):
+        st = self.st
+        st.selected = st.cuts[i][0] if i is not None and i < len(st.cuts) else None
+        self.graph.selected = st.index(st.selected)
+        self.graph.queue_draw()
+        if st.selected is not None:
+            self.ed.seek(st.shown[i][0])  # the picture shows the first frame after it
+        self._sync_list()
+        self._refresh_frames()
+
+    def on_add(self, t):
+        if self.st.place(t):
+            self.ed.seek(self.st.selected)
+
+    def on_toggle(self, i):
+        if i is not None and i < len(self.st.cuts):
+            self.st.toggle(i)
+
+    def on_drag(self, i, t, final):
+        """ split point i dragged to about t: while dragging, its frames there are shown; let go, it moves.
+        Returns the frame it is (to be) at """
+        if i >= len(self.st.cuts):
+            return None
+        if final:
+            t = self.st.move(i, t)
+        else:
+            t = self.st._clamp(t)
+            self._show_frames_at(t, "Moving the split point to {}".format(fmt_time(t)))
+        self.ed.seek(t)
+        return t
+
+    def on_nudge(self, frames):
+        t = self.st.nudge(frames)
+        if t is not None:
+            self.ed.seek(t)
+
+    def on_hover(self, i):
+        if i != self.hover:
+            self.hover = i
+            self._refresh_frames()
+
+    def place_at_playhead(self):
+        """ a split point at the frame shown (S) """
+        t = self.ed.clip.split_point(self.ed.position)
+        if t is None or not self.st.place(t):
+            self.strip.show_note("No split point placed: it would leave less than a frame or so on one side. "
+                                 "Move to a frame inside the kept part.")
+            return
+        self.graph.grab_focus()  # so the arrow keys move it
+
+    # ----- the frames either side of a split point
+
+    def _refresh_frames(self):
+        st = self.st
+        i = self.hover if self.hover is not None and self.hover < len(st.shown) else st.index(st.selected)
+        if i is not None and i < len(st.shown):
+            t, kind = st.shown[i]
+            what = {"auto": "Found cut", "off": "Found cut, left out", "manual": "Split point",
+                    "lost": "Cut that needs re-encoding"}[kind]
+            self._show_frames_at(t, "{} at {}  ·  the 3 frames before it | the 3 from it on".format(what, fmt_time(t)))
+            return
+        piece = self._selected_piece()
+        if piece is not None:
+            n = self.pieces.index(piece) + 1
+            self._show_frames_at(piece[0], "Piece {} starts at {}".format(n, fmt_time(piece[0])))
+            return
+        self.shown_at = None
+        self.strip.show_note("Click a split point above the timeline to see the three frames before it and the "
+                             "three from it on.")
+
+    def _show_frames_at(self, t, title):
+        st, clip = self.st, self.ed.clip
+        lo, end = st.bounds()
+        a = st.analysis
+        plain = clip.orient == (0, False)  # the search's small pictures are as recorded
+        frames, wanted = [], []
+        for k in (-3, -2, -1, 0, 1, 2):
+            tt = st.step(t, k)
+            if tt < -1e-6 or tt > clip.duration - 1e-6:
+                frames.append((False, "", False))
+                continue
+            key = round(tt, 3)
+            wanted.append((key, tt))
+            tex = self.frames.get(key)
+            if tex is None and plain and a is not None:
+                data = a.data.pic(key)  # the search's small one, until the sharp one comes
+                tex = rgb_texture(*split_thumb_size(a.src), data) if data else None
+            caption = fmt_time(tt) if k == 0 else "{:+d}".format(k)
+            frames.append((tex, caption, not lo - 1e-6 <= tt < end - 1e-6))
+        self.strip.show_frames(title, frames)
+        self.shown_at = (t, title)
+        # all six each time: asked for the same ones again, the cache carries on rather than starting over
+        self.frames.request(wanted, self.ed._preview_fetcher(self.FRAME_PX), self._frame_ready)
+
+    def _frame_ready(self, key, tex):
+        if self.shown_at is not None:
+            self._show_frames_at(*self.shown_at)
+
+    # ----- the list of pieces
 
     def _set_pieces(self, pieces):
         """ new pieces: the list's items are replaced (reused where a piece is unchanged); GTK then makes
         rows only for those on screen """
         old = self.pieces
-        self.pieces = pieces
-        # only the part that differs is replaced (while the analysis runs, that is usually just the end)
+        self.pieces = list(pieces)
+        # only the part that differs is replaced (while the search runs, that is usually just the end)
         head = 0
         while head < min(len(old), len(pieces)) and old[head] == pieces[head]:
             head += 1
@@ -6499,30 +8990,28 @@ class SplitWindow(Gtk.ApplicationWindow):
             if tail and len(pieces) != len(old):
                 # their rows show the numbers: re-made by telling the list these items changed
                 self.store.items_changed(len(pieces) - tail, tail, tail)
-            pos = pieces.index(self.selected) if self.selected in self.items else Gtk.INVALID_LIST_POSITION
-            self.selection.set_selected(pos)
+            self.selection.set_selected(Gtk.INVALID_LIST_POSITION)
         finally:
             self.splicing = False
-        if self.selected not in self.items:
-            self._piece_selected()
-        self._update_names()
+        self.graph.piece = None
+        self.pieces_title.set_text("{} · {} kept".format(len(pieces), len(self.st.kept())))
 
     def _row_setup(self, factory, li):
-        box = Gtk.Box(spacing=10, margin_top=4, margin_bottom=4, margin_start=8, margin_end=8)
+        box = Gtk.Box(spacing=8, margin_top=3, margin_bottom=3, margin_start=6, margin_end=6)
         box.item, box.binding = None, False
-        box.check = Gtk.CheckButton(valign=Gtk.Align.CENTER, tooltip_text="Save this piece")
+        box.check = Gtk.CheckButton(valign=Gtk.Align.CENTER, tooltip_text="Keep this piece")
         box.check.connect("toggled", lambda b, box=box: box.item is not None and not box.binding and
-                          self._toggle_piece(box.item.piece, b.get_active()))
+                          self.st.set_skipped(box.item.piece, not b.get_active()))
         box.append(box.check)
-        box.pic = Gtk.Picture(can_shrink=True, width_request=96, height_request=54)
+        box.pic = Gtk.Picture(can_shrink=True, width_request=64, height_request=36)
         set_picture_fit(box.pic, cover=False)
         box.pic.add_css_class("thumb")
         box.append(box.pic)
-        texts = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, hexpand=True, valign=Gtk.Align.CENTER)
+        texts = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1, hexpand=True, valign=Gtk.Align.CENTER)
         box.title = label("")
-        box.name = label("", css="subtitle", ellipsize=Pango.EllipsizeMode.MIDDLE)
+        box.length = label("", css="subtitle")
         texts.append(box.title)
-        texts.append(box.name)
+        texts.append(box.length)
         box.append(texts)
         box.status = label("", css="subtitle")
         box.append(box.status)
@@ -6534,12 +9023,11 @@ class SplitWindow(Gtk.ApplicationWindow):
         a, b = item.piece
         self.bound[item.piece] = box
         box.binding = True
-        box.check.set_active(self._key(item.piece) not in self.skipped)
+        box.check.set_active(self.st.key(item.piece) not in self.st.skipped)
         box.binding = False
-        box.title.set_markup("<b>Piece {}</b>   {} – {}   ({})".format(item.number, fmt_time(a), fmt_time(b),
-                                                                       fmt_time(b - a)))
-        box.name.set_text(self.names.get(item.piece, "not saved"))
-        box.status.set_text(item.status)
+        box.title.set_markup("<b>{}</b>  {} – {}".format(item.number, fmt_time(a), fmt_time(b)))
+        box.length.set_text(fmt_time(b - a))
+        box.status.set_text(self.st.status.get(item.piece, ""))
         box.pic.set_paintable(self._small_texture(a))
 
     def _row_unbind(self, factory, li):
@@ -6548,94 +9036,107 @@ class SplitWindow(Gtk.ApplicationWindow):
             del self.bound[box.item.piece]
         box.item = None
 
-    def _toggle_piece(self, piece, on):
-        if on:
-            self.skipped.discard(self._key(piece))
-        else:
-            self.skipped.add(self._key(piece))
-        self._update_names()
-
-    def _piece_names(self):
-        prefix = self.name_entry.get_text().strip()
-        ext = self.exts[self.ext_drop.get_selected()]
-        kept = [p for p in self.pieces if self._key(p) not in self.skipped]
-        digits = max(2, len(str(len(kept))))
-        return {p: "{}{:0{}d}{}".format(prefix, n, digits, ext) for n, p in enumerate(kept, 1)}
-
-    def _update_names(self):
-        self.names = self._piece_names()
-        for piece, box in self.bound.items():
-            box.name.set_text(self.names.get(piece, "not saved"))
-        self._update_status()
+    def _selected_piece(self):
+        item = self.selection.get_selected_item()
+        return item.piece if item is not None else None
 
     def _piece_selected(self):
-        if self.splicing:
+        if self.splicing or self.syncing:
             return
-        item = self.selection.get_selected_item()
-        self.selected = item.piece if item is not None else None
-        self.graph.selected = self.selected
+        piece = self._selected_piece()
+        st = self.st
+        self.graph.piece = piece
+        if piece is not None:  # its split point is selected too (the first piece has none)
+            i = next((i for i, (t, k) in enumerate(st.shown) if abs(t - piece[0]) < 1e-3), None)
+            st.selected = st.cuts[i][0] if i is not None else None
+            self.graph.selected = i
+            self.ed.seek(piece[0])
         self.graph.queue_draw()
-        if self.selected is not None:
-            self._show_piece(self.selected)
+        self._refresh_frames()
+
+    def _sync_list(self):
+        """ the piece starting at the selected split point is selected in the list too """
+        st = self.st
+        i = st.index(st.selected)
+        want = None
+        if i is not None and i < len(st.shown):
+            t = st.shown[i][0]
+            want = next((n for n, p in enumerate(self.pieces) if abs(p[0] - t) < 1e-3), None)
+        elif st.selected is None and self._selected_piece() is not None:
+            return  # a piece picked in the list (the first, which starts at no split point)
+        pos = Gtk.INVALID_LIST_POSITION if want is None else want
+        if self.selection.get_selected() != pos:
+            self.syncing = True
+            try:
+                self.selection.set_selected(pos)
+                if want is not None and hasattr(self.piece_view, "scroll_to"):  # GTK 4.12
+                    self.piece_view.scroll_to(want, Gtk.ListScrollFlags.NONE, None)
+            finally:
+                self.syncing = False
+        self.graph.piece = self.pieces[want] if want is not None else None
 
     def _small_texture(self, t):
         """ the list picture of the frame at t, if there is one yet; otherwise it is asked for """
         k = round(t, 3)
         tex = self.small.get(k)
         if tex is not None:
-            self.small.move_to_end(k)
             return tex
-        data = self.data.pic(k)  # the analysis brings pictures of the cuts it finds
+        a, clip = self.st.analysis, self.ed.clip
+        data = a.data.pic(k) if a is not None and clip.orient == (0, False) else None  # (pictures of the cuts)
         if data is not None:
-            return self._keep_small(k, rgb_texture(*split_thumb_size(self.src), data))
-        if (self.analysed or t == 0) and k not in self.thumb_jobs and self.src is not None:
-            src, caps = self.src, self.caps
-            th = 108
-            tw = max(2, int(th * src['width'] * float(src['sar']) / src['height']))
+            return self.small.put(k, rgb_texture(*split_thumb_size(a.src), data))
+        if k not in self.thumb_jobs:
+            fetch = self.ed._preview_fetcher(72)
 
             def work(job):
                 try:
-                    data = extract_rgb(caps, src['path'], src['video_index'], t, tw, th, job, background=True,
-                                       color=src.get('color'))
+                    tw, th, data = fetch(job, t)
                 except UserError:
                     return
                 idle(self._thumb_ready, k, tw, th, data)
             self.thumb_jobs[k] = self.app.light.submit(work, priority=6, name="split thumbnail")
         return None
 
-    def _keep_small(self, k, tex):
-        self.small[k] = tex
-        while len(self.small) > self.SMALL_KEEP:
-            self.small.popitem(last=False)
-        return tex
-
     def _thumb_ready(self, k, tw, th, data):
         self.thumb_jobs.pop(k, None)
-        tex = self._keep_small(k, rgb_texture(tw, th, data))
+        if self.st.view is not self:
+            return
+        tex = self.small.put(k, rgb_texture(tw, th, data))
         for piece, box in self.bound.items():
             if round(piece[0], 3) == k:
                 box.pic.set_paintable(tex)
 
-    def _set_row_status(self, piece, text):
-        item = self.items.get(piece)
-        if item is not None:
-            item.status = text
+    def piece_status(self, piece, text):
         box = self.bound.get(piece)
         if box is not None:
             box.status.set_text(text)
 
-    # ----- settings
+    # ----- what to make of the pieces
+
+    def _output_changed(self):
+        self.st.output = self.out_drop.get_selected()
+        self.st.schedule_recompute(0)  # (fast mode moves the cuts to keyframes)
+        self.update_make()
+
+    def _ext_changed(self):
+        self.st.ext = OUTPUT_EXTS[self.ext_drop.get_selected()]
+
+    def _mode_changed(self):
+        self.st.fast = self.mode_drop.get_selected() == 1
+        self.st.schedule_recompute(0)
+        self.update_make()
 
     def _update_dir(self):
-        show_folder(self.dir_btn, self.out_dir, os.path.dirname(os.path.abspath(self.path)))
+        show_folder(self.dir_btn, self.st.out_dir, os.path.dirname(os.path.abspath(self.st.clip.path)))
 
     def _choose_folder(self):
         def chosen(path):
-            self.out_dir = path
+            self.st.out_dir = path
             self._update_dir()
+        main = self.ed.main
         if hasattr(Gtk, "FileDialog"):
             dlg = Gtk.FileDialog(title="Save the pieces in", modal=True)
-            dlg.set_initial_folder(Gio.File.new_for_path(self.out_dir))
+            dlg.set_initial_folder(Gio.File.new_for_path(self.st.out_dir))
 
             def done(d, res):
                 try:
@@ -6644,9 +9145,9 @@ class SplitWindow(Gtk.ApplicationWindow):
                     return
                 if f and f.get_path():
                     chosen(f.get_path())
-            dlg.select_folder(self, None, done)
+            dlg.select_folder(main, None, done)
         else:
-            dlg = Gtk.FileChooserNative.new("Save the pieces in", self, Gtk.FileChooserAction.SELECT_FOLDER,
+            dlg = Gtk.FileChooserNative.new("Save the pieces in", main, Gtk.FileChooserAction.SELECT_FOLDER,
                                             "Select", "Cancel")
 
             def response(d, r):
@@ -6657,267 +9158,49 @@ class SplitWindow(Gtk.ApplicationWindow):
             self._native = dlg
             dlg.show()
 
-    def _mode_changed(self):
-        exact = self.mode_drop.get_selected() == 0
-        self.quality_label.set_visible(exact)
-        self.crf_spin.set_visible(exact)
-        if self.src is not None:
-            self._schedule_recompute(0)  # the pieces move to keyframes, or back
-
-    def _update_status(self):
-        if self.split_job is not None or self.src is None:
-            return
-        kept = len(self.names)
-        cuts = sum(1 for t, k in self.cuts if k != "off")
-        text = "{} cut{} · {} piece{}, {} to save".format(cuts, "" if cuts == 1 else "s", len(self.pieces),
-                                                       "" if len(self.pieces) == 1 else "s", kept)
-        checking = bool(self.gop_pending) and self._fast()
-        if not self.analysed:
-            text = "Looking for cuts… {} so far · {}".format(fmt_time(self.graph.reached, False), text)
-        elif checking:
-            text = "Checking {} keyframe{}… · {}".format(len(self.gop_pending), "" if len(self.gop_pending) == 1
-                                                         else "s", text)
-        if self.lost and self._fast():
-            text += " · {} cut{} can't be made without re-encoding (red)".format(self.lost, "" if self.lost == 1
-                                                                                 else "s")
-        self.status.set_text(text)
-        ok = self.analysed and bool(self.data.times) and kept > 0 and not checking and \
-            (len(self.pieces) > 1 or kept < len(self.pieces))
-        self.split_btn.set_sensitive(ok)
-        self.split_btn.set_tooltip_text(None if ok else "Still looking for cuts…" if not self.analysed else
-                                        "Still checking keyframes…" if checking else
-                                        "There is nothing to split: add a cut, or tick a piece")
-
-    # ----- saving the pieces
-
-    def start_split(self):
-        if self.split_job is not None or not self.analysed:
-            return
-        prefix = self.name_entry.get_text().strip()
-        if not prefix or "/" in prefix:
-            message_dialog(self, "Invalid name", "Type a name for the pieces (without “/”).")
-            return
-        if not os.path.isdir(self.out_dir) or not os.access(self.out_dir, os.W_OK):
-            message_dialog(self, "Can't save there", "The folder {} doesn't exist or isn't writable. Choose "
-                           "another folder.".format(self.out_dir))
-            return
-        names = self._piece_names()
-        targets = [(p, os.path.join(self.out_dir, names[p])) for p in self.pieces if p in names]
-        if any(os.path.abspath(t) == os.path.abspath(self.path) for p, t in targets):
-            message_dialog(self, "That would replace the video", "A piece would be saved over the video being "
-                           "split. Choose another name.")
-            return
-        exist = [t for p, t in targets if os.path.exists(t)]
-        if exist:
-            message_dialog(self, "Replace existing files?", "{} of the pieces already exist{} ({}). Replace {}?"
-                           .format(len(exist), "s" if len(exist) == 1 else "", os.path.basename(exist[0]) +
-                                   (", …" if len(exist) > 1 else ""), "it" if len(exist) == 1 else "them"),
-                           kind="question", buttons=[("Cancel", False, None), ("Replace", True, "destructive")],
-                           on_response=lambda r: r and self._split(targets))
-            return
-        self._split(targets)
-
-    def _set_busy(self, busy):
-        for w in (self.threshold_scale, self.min_spin, self.name_entry, self.ext_drop, self.dir_btn,
-                  self.mode_drop, self.crf_spin, self.piece_view):
-            w.set_sensitive(not busy)
-        self.progress.set_visible(busy)
-        self.progress.set_fraction(0)
-        self.cancel_btn.set_visible(busy)
-        self.split_btn.set_visible(not busy)
-
-    def _split(self, targets):
-        remove_stale_partials(self.out_dir)
-        exact = not self._fast()
-        ext = self.exts[self.ext_drop.get_selected()]
-        s = RenderSettings(round_up_even(self.src['width']), round_up_even(self.src['height']),
-                           Fraction(self.fps).limit_denominator(1001), crf=int(self.crf_spin.get_value()), ext=ext)
-        # pieces of one video are all the same kind of HDR: kept as HDR when this ffmpeg can
-        s.hdr = hdr_plan(self.caps, [self.src['color']], True, ext)[0]
-        self.split_job = Job(name="split")
-        self.result_paths = []
-        self.folder_btn.set_visible(False)
-        self._set_busy(True)
-        wanted = dict(targets)
-        for piece in self.pieces:
-            self._set_row_status(piece, "waiting…" if piece in wanted else "")
-        self.status.set_text("Saving {} piece{}…".format(len(targets), "" if len(targets) == 1 else "s"))
-        # the thread gets its own copies: nothing it reads changes under it
-        threading.Thread(target=self._split_thread, args=(self.split_job, targets, list(self.pieces), exact, s),
-                         daemon=True, name="split").start()
-
-    def _split_thread(self, job, targets, pieces, exact, s):
-        err = None
-        try:
-            if exact:
-                self._exact_split(job, targets, pieces, s)
-            else:
-                self._copy_split(job, targets, pieces)
-        except Cancelled:
-            err = "cancelled"
-        except UserError as e:
-            err = e
-        except OSError as e:
-            err = UserError("Couldn't save the pieces: {}".format(e.strerror or e))
-        except Exception as e:
-            report_exception(*sys.exc_info(), context="split")
-            err = UserError(str(e))
-        finally:
-            self._remove_partials()
-        idle(self._split_done, err, len(targets))
-
-    def _exact_split(self, job, targets, pieces, s):
-        """ re-encode the kept pieces: one ffmpeg run for each stretch of consecutive kept pieces, so the
-        video is read through once, without seeking to every cut """
-        wanted = dict(targets)
-        runs, run = [], []
-        for piece in pieces:
-            if piece in wanted:
-                run.append(piece)
-            elif run:
-                runs.append(run)
-                run = []
-        if run:
-            runs.append(run)
-        total = sum(b - a for a, b in wanted) or 1.0
-        done = 0.0
-        eps = 0.25 / self.fps
-        missing = []
-        for k, run in enumerate(runs):
-            start, end = run[0][0], run[-1][1]
-            tag = ".split-{}-{}-{}".format(os.getpid(), int(time.time()), k)
-            name = tag + "-%04d.partial-{}{}".format(os.getpid(), s.ext)
-            pattern = os.path.join(self.out_dir.replace("%", "%%"), name)
-            made = lambda i, name=name: os.path.join(self.out_dir, name.replace("%04d", "{:04d}".format(i)))
-            for i in range(1, len(run) + 1):
-                self.partials.add(made(i))
-            cmd = split_command(self.caps, self.src, (start, end), end >= pieces[-1][1],
-                                [p[0] for p in run[1:]], s, pattern, eps)
-            ends = [p[1] - start for p in run]
-
-            def progress(f, run=run, ends=ends, length=end - start, done=done):
-                at = f * length
-                current = min(bisect.bisect_right(ends, at), len(run) - 1)
-                idle(self._run_progress, run, current, at, (done + at) / total)
-            job.run_progress(cmd, end - start, progress, background=True)
-            for i, piece in enumerate(run, 1):
-                if os.path.exists(made(i)):
-                    os.replace(made(i), wanted[piece])
-                    self.partials.discard(made(i))
-                    idle(self._piece_saved, piece, wanted[piece])
-                else:
-                    missing.append(os.path.basename(wanted[piece]))
-                    idle(self._set_row_status, piece, "✗ not made")
-            done += end - start
-        if missing:
-            raise UserError("{} of the pieces weren't made: {}.".format(len(missing), ", ".join(missing[:5]) +
-                                                                       (", …" if len(missing) > 5 else "")),
-                            "ffmpeg finished without an error but didn't write these files. The others "
-                            "were saved.")
-
-    def _run_progress(self, run, current, at, overall):
-        """ in a stretch being encoded: the pieces before `current` are done, that one is under way """
-        for i, piece in enumerate(run):
-            if i < current:
-                self._set_row_status(piece, "✓ encoded")
-            elif i == current:
-                length = piece[1] - piece[0]
-                f = (at - (piece[0] - run[0][0])) / length if length > 0 else 1
-                self._set_row_status(piece, "{} %".format(int(min(1, max(0, f)) * 100)))
-        self.progress.set_fraction(overall)
-
-    def _copy_split(self, job, targets, pieces):
-        """ copy each kept piece without re-encoding; the pieces start on clean keyframes already """
-        times = self.data.snapshot()[0]
-        total = sum(b - a for (a, b), t in targets) or 1.0
-        done = 0.0
-        eps = 0.25 / self.fps
-        for piece, target in targets:
-            folder, name = os.path.split(target)
-            stem, ext = os.path.splitext(name)
-            partial = os.path.join(folder, ".{}.partial-{}{}".format(stem, os.getpid(), ext))
-            self.partials.add(partial)
-            length = piece[1] - piece[0]
-            frames = bisect.bisect_left(times, piece[1] - eps) - bisect.bisect_left(times, piece[0] - eps)
-            cmd = copy_split_command(self.caps, self.src, piece, piece[1] >= pieces[-1][1], partial, eps, frames)
-            job.run_progress(cmd, length, lambda f, piece=piece, length=length, done=done:
-                             idle(self._split_progress, piece, f, (done + f * length) / total), background=True)
-            if not os.path.exists(partial):
-                raise UserError("{} wasn't made.".format(os.path.basename(target)),
-                                "ffmpeg finished without an error but didn't write the file.")
-            os.replace(partial, target)
-            self.partials.discard(partial)
-            done += length
-            idle(self._piece_saved, piece, target)
-
-    def _remove_partials(self):
-        for p in list(self.partials):
-            try:
-                os.remove(p)
-            except OSError:
-                pass
-            self.partials.discard(p)
-
-    def _split_progress(self, piece, f, overall):
-        self._set_row_status(piece, "{} %".format(int(f * 100)))
-        self.progress.set_fraction(overall)
-
-    def _piece_saved(self, piece, target):
-        self.result_paths.append(target)
-        self._set_row_status(piece, "✓ saved")
-
-    def _split_done(self, err, count):
-        self.split_job = None
-        if self.closing:  # stopped by closing the window
-            self.close()
-            return
-        self._set_busy(False)
-        for piece, item in self.items.items():  # pieces of an unfinished stretch were removed with it
-            if item.status not in ("✓ saved", "✗ not made"):
-                self._set_row_status(piece, "")
-        saved = len(self.result_paths)
-        if saved:
-            self.folder_btn.set_visible(True)
-        if err == "cancelled":
-            self.status.set_text("Stopped. {} of {} pieces were saved.".format(saved, count))
-        elif err is not None:
-            self.status.set_text("Failed: {}".format(str(err).splitlines()[0] if str(err) else "error"))
-            message_dialog(self, "The video couldn't be split", str(err), getattr(err, "details", None))
+    def update_make(self):
+        st = self.st
+        files = st.output == 1
+        self.files_box.set_visible(files)
+        self.quality_label.set_visible(not st.fast)
+        self.crf_spin.set_visible(not st.fast)
+        n = len(st.kept())
+        self.pieces_title.set_text("{} · {} kept".format(len(st.pieces), n))
+        self.make_btn.set_label(("Save {} File{}" if files else "Make {} Clip{}").format(n, "" if n == 1 else "s"))
+        ok, why = st.can_make()
+        self.make_btn.set_sensitive(ok)
+        self.make_btn.set_tooltip_text(why)
+        if files:
+            hint = "Saved as they are in the video: without the crop, turn, stabilization or mute."
+            if st.fast and st.lost:
+                hint += " {} cut{} can't be made without re-encoding (red).".format(st.lost, "" if st.lost == 1
+                                                                                   else "s")
         else:
-            self.status.set_text("Saved {} piece{}.".format(saved, "" if saved == 1 else "s"))
-            if self.app.split_only and self.app.from_nautilus:
-                self.app.notify("Video split", "{} pieces of {}".format(saved, os.path.basename(self.path)))
-                self.close()
-                return
-            if not self.is_active():
-                self.app.notify("Video split", "{} pieces of {}".format(saved, os.path.basename(self.path)))
+            hint = "Each piece kept becomes a clip in the list, with this clip's crop and settings."
+        self.out_hint.set_text(hint)
+        self.make_note.set_text(st.save_note if files else "")
+        self.make_note.set_visible(files and bool(st.save_note))
 
-    # ----- closing
+    def save_changed(self):
+        st = self.st
+        busy = st.save_job is not None
+        for w in self.busy_widgets:
+            w.set_sensitive(not busy)
+        self.save_bar.set_visible(busy)
+        self.save_bar.set_fraction(st.save_fraction)
+        self.cancel_btn.set_visible(busy)
+        self.make_btn.set_visible(not busy)
+        self.folder_btn.set_visible(not busy and bool(st.result_paths) and st.output == 1)
+        if not busy:
+            for piece, box in self.bound.items():
+                box.status.set_text(st.status.get(piece, ""))
+        self.update_make()
 
-    def _on_close_request(self, *_):
-        if self.split_job is not None:
-            def answer(r):
-                if r and self.split_job is not None:
-                    self.closing = True
-                    self.split_job.cancel()
-            message_dialog(self, "Stop splitting?", "The pieces already saved are kept; the ones still being "
-                           "made are removed.", kind="question",
-                           buttons=[("Keep going", False, None), ("Stop", True, "destructive")], on_response=answer)
-            return True
-        self.dispose_work()
-        return False
-
-    def dispose_work(self):
-        self.closing = True
-        for job in [self.analysis_job, self.gop_job] + list(self.thumb_jobs.values()):
-            if job is not None:
-                job.cancel()
-        for worker in (self.preview_worker, self.cut_worker, self.gop_worker):
-            worker.stop()
-        if self.recompute_timer:
-            GLib.source_remove(self.recompute_timer)
-            self.recompute_timer = None
-        self.app.split_windows.discard(self)
+    def _make(self):
+        if self.st.output == 0:
+            self.st.make_clips()
+        else:
+            self.st.start_save()
 
 
 # ---------------------------------------------------------------- application
@@ -6930,8 +9213,7 @@ class App(BaseApp):
         super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.NON_UNIQUE)
         self.paths, self.notes = paths, notes
         self.from_nautilus = from_nautilus  # then the app closes once the video is saved
-        self.split_only = split_only  # only the split windows, one per video given
-        self.split_windows = set()
+        self.split_only = split_only  # opened to split: the first video given is shown in the Split tab
         self.caps = Caps()
         self.caps_known = threading.Event()
         self.light = JobQueue("light", max(2, min(8, (os.cpu_count() or 2))))
@@ -6954,23 +9236,16 @@ class App(BaseApp):
         if self.window is not None:
             self.window.present()
             return
-        if self.split_only and not self.split_windows:
-            self.light.submit(self._check_caps, priority=-1, name="caps")
-            videos = [p for p in self.paths if os.path.splitext(p)[1].lower() not in IMAGE_EXTS]
-            if not videos:
-                # nothing given: ask for the video, keeping the app alive meanwhile
-                self.hold()
-                pick_video(None, "Split which video?", lambda path: (path and self.open_split(path),
-                                                                     self.release()))
-            for path in videos:
-                self.open_split(path)
-            for note in self.notes:
-                log(note)
-            return
         self.window = MainWindow(self)
         self.window.present()
         for note in self.notes:
             self.window.add_banner("warning", note)
+        if self.split_only:
+            videos = [p for p in self.paths if os.path.splitext(p)[1].lower() not in IMAGE_EXTS]
+            if videos:
+                self.window.pending_split = os.path.abspath(videos[0])
+            else:  # nothing given: ask which
+                GLib.idle_add(lambda: (self.window.choose_split(), False)[1])
         self.window.add_paths(self.paths)
         self.light.submit(self._check_caps, priority=-1, name="caps")
         self.light.submit(lambda job: remove_stale_temporary_files(), priority=9, name="cleanup")
@@ -6983,20 +9258,13 @@ class App(BaseApp):
         log("ffmpeg:", self.caps.describe().replace("\n", "; "))
         if self.window is not None:
             idle(self.window.caps_ready)
-        elif not self.caps.ok:
-            idle(lambda: [message_dialog(w, "ffmpeg isn't working", "\n\n".join(m for k, m, d in self.caps.problems))
-                          for w in list(self.split_windows)[:1]])
-
-    def open_split(self, path, parent=None):
-        win = SplitWindow(self, path, parent)
-        win.present()
-        return win
 
     def do_shutdown(self):
         kill_all_children()  # also stops anything new from starting
         remove_session_dir()
-        for w in list(self.split_windows):
-            w._remove_partials()
+        if self.window is not None:
+            for st in self.window.split_states.values():
+                st.remove_partials()
         if self.window is not None and self.window.partial_path:
             try:
                 os.remove(self.window.partial_path)
@@ -7027,17 +9295,17 @@ class App(BaseApp):
             return
         if self.caps.stab_method != "vidstab":
             c.stab_state = 'ready'
-            c.emit("stab")
+            c.emit(ClipEvent.STAB)
             return
         try:
             spec = stab_analysis_spec(c)
         except (UserError, Cancelled) as e:
             c.stab_state, c.stab_error = 'error', str(e)
-            c.emit("stab")
+            c.emit(ClipEvent.STAB)
             return
         if os.path.exists(spec['trf']):
             c.stab_state, c.stab_progress = 'ready', 1.0
-            c.emit("stab")
+            c.emit(ClipEvent.STAB)
             return
         job = c.stab_job
         if job is not None and not job.cancelled and getattr(job, "key", None) == spec['key']:
@@ -7049,7 +9317,7 @@ class App(BaseApp):
         def progress(f):
             if c.stab_job is job_ref[0]:
                 c.stab_progress = f
-                c.emit("stab")
+                c.emit(ClipEvent.STAB)
 
         def work(job):
             try:
@@ -7067,11 +9335,11 @@ class App(BaseApp):
                 log("stabilization analysis failed", c.path, err, err.details or "")
             else:
                 c.stab_state, c.stab_progress = 'ready', 1.0
-            c.emit("stab")
+            c.emit(ClipEvent.STAB)
         job_ref = [None]
         c.stab_job = job_ref[0] = self.heavy.submit(work, priority, name="vidstabdetect")
         c.stab_job.key = spec['key']
-        c.emit("stab")
+        c.emit(ClipEvent.STAB)
 
     @staticmethod
     def drop_proxy(c):
@@ -7115,7 +9383,7 @@ class App(BaseApp):
             return
         if os.path.exists(spec['out']):
             self._set_proxy(c, spec)
-            c.emit("proxy")
+            c.emit(ClipEvent.PROXY)
             return
         if c.proxy_state == 'ready':
             c.proxy_state = 'none'  # the settings or the trim changed since it was made
@@ -7140,7 +9408,7 @@ class App(BaseApp):
         def progress(job, f):
             if c.proxy_job is job:
                 c.proxy_progress = f
-                c.emit("proxy")
+                c.emit(ClipEvent.PROXY)
 
         def done(job, err):
             if c.proxy_job is not job:
@@ -7151,10 +9419,10 @@ class App(BaseApp):
                 log("stabilized preview failed", c.path, err, err.details or "")
             else:
                 self._set_proxy(c, spec)
-            c.emit("proxy")
+            c.emit(ClipEvent.PROXY)
         c.proxy_job = self.heavy.submit(work, 1, name="proxy")
         c.proxy_job.key = spec['key']
-        c.emit("proxy")
+        c.emit(ClipEvent.PROXY)
 
 
 def main():

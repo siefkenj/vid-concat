@@ -4,7 +4,7 @@
 # VC_TEST_DISPLAY=1 to use the current display instead (to watch them).
 #
 #   tests/run.sh              all tests
-#   tests/run.sh cli split    only these (cli, pipeline, split, gui)
+#   tests/run.sh cli split    only these (cli, pipeline, frames, times, split, editor, gui)
 
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
@@ -19,7 +19,7 @@ if [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; then
 fi
 
 "$here/make_media.sh" || exit 1
-tests=${*:-cli pipeline split gui}
+tests=${*:-cli pipeline frames times split editor gui}
 failed=""
 for t in $tests; do
     echo
@@ -27,7 +27,12 @@ for t in $tests; do
     case $t in
         cli) sh "$here/test_cli.sh" ;;
         pipeline) python3 "$here/test_pipeline.py" ;;
+        frames) python3 "$here/test_frames.py" ;;
+        times) python3 "$here/test_times.py" ;;
         split) python3 "$here/test_split.py" ;;
+        # (without the sound system's complaints: a virtual display has no sound card)
+        editor) out=$(python3 "$here/test_editor.py" 2>&1); st=$?
+                printf '%s\n' "$out" | grep -v "^ALSA lib\|pw.conf\|ALSOFT"; [ $st -eq 0 ] ;;
         gui) sh "$here/test_gui_smoke.sh" ;;
         *) echo "unknown test: $t"; false ;;
     esac || failed="$failed $t"

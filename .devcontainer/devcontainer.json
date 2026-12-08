@@ -7,12 +7,13 @@
         // What the script needs to run, and what the tests need:
         //   ffmpeg (with vid.stab, x264, x265, vpx, opus)        encoding, probing, stabilization
         //   python3-gi, gir1.2-gtk-4.0, gir1.2-adw-1             the window (PyGObject, GTK 4, libadwaita)
-        //   libgtk-4-media-gstreamer, gstreamer1.0-*             video playback in the editor
+        //   libgtk-4-media-gstreamer, gstreamer1.0-*             video playback in the editor (plugins-bad:
+        //                                                        AV1, which plugins-good and libav can't decode)
         //   zenity, libnotify-bin                                error dialogs before GTK loads; notifications
         //   xvfb, xdotool, imagemagick                           headless window tests and screenshots
         //   vim                                                  the editor for commit messages
         "ghcr.io/devcontainers-extra/features/apt-packages:1": {
-            "packages": "ffmpeg,python3-gi,python3-gi-cairo,gir1.2-gtk-4.0,gir1.2-adw-1,libgtk-4-media-gstreamer,gstreamer1.0-plugins-good,gstreamer1.0-libav,zenity,libnotify-bin,xvfb,xdotool,imagemagick,vim"
+            "packages": "ffmpeg,python3-gi,python3-gi-cairo,gir1.2-gtk-4.0,gir1.2-adw-1,libgtk-4-media-gstreamer,gstreamer1.0-plugins-good,gstreamer1.0-plugins-bad,gstreamer1.0-libav,zenity,libnotify-bin,xvfb,xdotool,imagemagick,vim"
         },
         // A desktop you can open in the browser (forwarded port 6080, password "vscode"), to try the
         // window by hand. The tests don't use it; they start their own virtual display.

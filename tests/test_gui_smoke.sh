@@ -55,7 +55,7 @@ smoke() {  # smoke NAME WINDOW-TITLE-REGEX ARGS...
 smoke "combine window" "Vid Combine \\([0-9.]+\\)" "$media/a.mp4" "$media/rot.mp4" "$media/pic.jpg" "$media/shaky.mp4" \
     "$media/corrupt.mp4" "$media/it's [a]:b,c;d.mp4"
 smoke "folder" "Vid Combine \\([0-9.]+\\)" "$media"
-smoke "split window" "Split Video" --split "$media/cuts.mp4"
+smoke "split" "Vid Combine \\([0-9.]+\\)" --split "$media/cuts.mp4"
 
 rm -rf "$work"
 [ "$failed" -eq 0 ] && echo "gui: OK"

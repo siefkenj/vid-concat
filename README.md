@@ -6,13 +6,23 @@ over ffmpeg. It runs from a terminal or from the Files (Nautilus) **Scripts** me
 - **Combine:**
   - Reorder clips by dragging or with Alt+↑ / Alt+↓.
   - Trim each clip, crop it (with a magnifier at the edges), turn or mirror it, mute it, or
-    stabilize it (vid.stab, like OpenShot).
-  - Preview the result.
+    stabilize it (vid.stab, like OpenShot; its settings are in the clip's Stabilize tab).
+  - Set a trim's start or end to the frame shown with **Use Current** (or I / O). While a
+    trimmed clip plays, its time counts from the start of the trim; hover over it for the time
+    in the whole video.
   - Each clip is encoded on its own, so a change re-encodes only that clip.
-- **Split:**
-  - Finds the cuts in a video and proposes where to split it.
-  - Saves the pieces either exactly at the cut frame (re-encoded), or fast without re-encoding
-    (each cut moves to the next keyframe where a copied piece plays cleanly).
+- **Times or frames:** the Time / Frames switch in the title bar shows times in seconds or as
+  frame numbers. Every time box takes either: `12.5`, `1:05.5`, `0:01:05:12` (a timecode) or
+  `300f`, and `+10f` or `-2s` to move from where it is. In Frames, a plain whole number is a frame.
+- **Split** (a clip's Split tab, between its Edit and Stabilize tabs):
+  - Finds the scene cuts in the clip's kept part, starting when the tab is first opened, and
+    proposes a split point at each; the search can be cancelled and carried on later. Split
+    points can also be placed by hand (S).
+  - Drag a split point, or move it a frame at a time with ← / →, while the three frames before it
+    and the three from it on are shown.
+  - Makes the pieces into clips in the list (each keeping the clip's crop and settings), or saves
+    them as video files: exactly at the split point (re-encoded), or fast without re-encoding (each
+    split point moves to the next keyframe where a copied piece plays cleanly).
   - It reads the video once from start to end and doesn't seek to every cut, so it suits videos
     many gigabytes long.
 - **Temporary files** live in RAM (`/dev/shm` or `$XDG_RUNTIME_DIR`), so nothing is left behind,
@@ -41,7 +51,7 @@ Run `./vid-combine.py --check` to see what your ffmpeg supports.
 ```
 
 To use it from Files, link it into the scripts folder. A link whose name contains "split" opens
-the split window instead:
+the video in the Split tab:
 
 ```sh
 ln -s "$PWD/vid-combine.py" ~/.local/share/nautilus/scripts/"Vid Combine"
@@ -54,7 +64,7 @@ When started from Files, the app closes once the video is saved.
 
 ```sh
 tests/run.sh                # everything (about a minute)
-tests/run.sh cli split      # some: cli, pipeline, split, gui
+tests/run.sh cli split      # some: cli, pipeline, frames, split, editor, gui
 ```
 
 The tests make their own media with ffmpeg the first time (`tests/make_media.sh`, into
@@ -65,8 +75,19 @@ The tests make their own media with ffmpeg the first time (`tests/make_media.sh`
   missing Python, PyGObject or ffmpeg.
 - `test_pipeline.py`: combining end to end: crop, trim, turn and mirror, stabilization, pictures,
   no-audio and odd-named clips, non-square pixels, part reuse, and A/V sync.
+- `test_frames.py`: the editor's frames are exact: the frame times read from a video's packets are
+  those of the frames ffmpeg decodes, and seeking to a frame gives that very picture, also with an
+  uneven frame rate, a missing frame, or a file that starts after 0.
+- `test_times.py`: what a time box reads from what is typed (seconds, m:s, timecode, frame numbers),
+  in seconds and in frames, and stepping a frame at a time by the frames' real times.
 - `test_split.py`: finding cuts, and splitting exactly and without re-encoding; the frame counts
   must come out exact.
+- `test_editor.py`: drives the clip editor in the real window: playing with GStreamer, with ffmpeg's
+  frames (alone, with GStreamer's sound, and with GStreamer on trial), pausing, seeking, a trim
+  changed while playing, the stabilized preview, the hover preview and the Split tab; stepping frame
+  by frame (each frame shown at once, unevenly spaced ones exactly), and a trimmed clip stopping on
+  its last frame.
+  Fails on a wrong playhead or play button, a stale picture, or an ffmpeg process left behind.
 - `test_gui_smoke.sh`: opens the windows, then quits with SIGTERM. Fails on an exception, or on a
   RAM folder or ffmpeg process left behind.
 

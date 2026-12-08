@@ -228,6 +228,41 @@ render(s, os.path.join(out_dir, "mixed.mkv"))
 assert video_color(os.path.join(out_dir, "mixed.mkv")) == ("yuv420p", "bt709", "bt709"), \
     video_color(os.path.join(out_dir, "mixed.mkv"))
 
+# splitting a clip at a frame (the Split tab, making clips): the two parts are the whole kept part, no frame
+# lost or doubled
+cuts = vc.Clip(vctest.media("cuts.mp4"))
+cuts.apply_probe(vc.probe_file(caps, cuts.path, vc.Job()))
+cuts.trim_in, cuts.trim_out = 1.0, 8.0
+cuts.crop, cuts.stab["enabled"] = (40, 20, 560, 320), False
+assert cuts.split_point(1.02) is None and cuts.split_point(7.99) is None  # nothing left on one side
+# the cut is at the frame shown there: the first starting at or after the playhead
+fps = float(cuts.fps)
+assert abs(cuts.split_point(3.0) - 3.0) < 1e-9 and abs(cuts.split_point(3.0 + 0.6 / fps) - (3.0 + 1 / fps)) < 1e-9
+s = vc.RenderSettings(640, 360, Fraction(30), crf=0, preset="ultrafast", ext=".mkv")
+
+
+def frame_sums(c, name):
+    out = os.path.join(WORK, name + ".mkv")
+    p = vc.part_spec(caps, c, s, parts_dir, False)
+    vc.Job().run_progress(p["cmd"][:-1] + [out], p["duration"], lambda f: None)
+    md5 = subprocess.check_output(["ffmpeg", "-v", "error", "-i", out, "-map", "0:v", "-vf", "scale=32:18",
+                                   "-f", "framemd5", "-"]).decode()
+    return [line.rsplit(",", 1)[-1].strip() for line in md5.splitlines() if line and not line.startswith("#")]
+
+
+whole = frame_sums(cuts, "whole")
+for at in (3.34, 1.06, 7.92):  # each the frame shown there: the second part starts on it
+    first = vc.Clip(cuts.path)
+    first.apply_probe(vc.probe_file(caps, cuts.path, vc.Job()))
+    first.trim_in, first.trim_out, first.crop, first.stab = 1.0, 8.0, cuts.crop, dict(cuts.stab)
+    t = first.split_point(at)
+    second = first.duplicate()
+    second.trim_in, first.trim_out = t, t
+    assert second.id != first.id and second.crop == first.crop and second.stab is not first.stab
+    a, b = frame_sums(first, "first"), frame_sums(second, "second")
+    print("split at {:.4f}: {} + {} frames of {}".format(t, len(a), len(b), len(whole)))
+    assert a + b == whole, (t, len(a), len(b), len(whole))
+
 vc.remove_session_dir()
 shutil.rmtree(WORK)
 print("pipeline: OK")
