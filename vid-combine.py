@@ -74,7 +74,7 @@ from fractions import Fraction
 
 APP_NAME = "Vid Combine"
 APP_ID = "io.github.vidcombine.CombineVideos"
-VERSION = "2.36"  # a minor bump for every change
+VERSION = "2.42"  # a minor bump for every change
 TITLE = "{} ({})".format(APP_NAME, VERSION)  # the main window's title
 # the output sizes offered after the clips' own (in the Auto menu): a few landscape, a few portrait
 COMMON_SIZES = [(3840, 2160, "4K"), (1920, 1080, "1080p"), (1280, 720, "720p"),
@@ -1259,6 +1259,7 @@ DEFAULT_STAB = {
     'zoom': 0,            # extra zoom in percent
     'edges': 'black',     # black; keep: fill with the previous frame
 }
+MAX_SMOOTHING = 10000  # the most the Smoothing box takes: more than any frame rate's default (960 fps: 5440)
 
 
 def default_smoothing(fps):
@@ -1267,7 +1268,7 @@ def default_smoothing(fps):
     window averages ±N frames evenly, where vid.stab's gaussian over ±N has most of its weight within ±N/3, so
     the two let through camera swings of the same speed (half power at about 15 s at 30 fps) at vid.stab ≈ 1.7
     × OpenShot. """
-    return max(1, int(round(DEFAULT_STAB['smoothing'] * float(fps or 30) / 30)))
+    return max(1, min(MAX_SMOOTHING, int(round(DEFAULT_STAB['smoothing'] * float(fps or 30) / 30))))
 
 
 class ClipEvent(enum.Enum):
@@ -1327,7 +1328,7 @@ class Clip:
                  "stab_state", "stab_progress", "stab_error", "stab_job",
                  "proxy", "proxy_state", "proxy_progress", "proxy_job",
                  "play_fallback", "play_failures", "play_ok",
-                 "thumb", "thumb_orient", "list_thumb", "list_thumb_for", "thumb_failed",
+                 "thumb", "thumb_orient", "thumb_span", "list_thumb", "list_thumb_for", "thumb_failed",
                  "edit_position", "strip", "strip_requested", "strip_jobs")
     _ids = itertools.count(1)
 
@@ -1361,6 +1362,7 @@ class Clip:
         # pictures
         self.thumb = None  # the whole (turned) frame; the editor draws the crop on top of it
         self.thumb_orient = (0, False)
+        self.thumb_span = None  # (start, end or None) of the part of the video the thumbnail's frame is from
         self.list_thumb = None  # what the list shows: cropped like the clip, from its kept part
         self.list_thumb_for = None  # the (crop, time) list_thumb was made for
         self.thumb_failed = False
@@ -1386,10 +1388,21 @@ class Clip:
         c.edits = self.edits.copy()
         c.play_fallback, c.play_failures, c.play_ok = self.play_fallback, self.play_failures, self.play_ok
         c.thumb, c.thumb_orient, c.thumb_failed = self.thumb, self.thumb_orient, self.thumb_failed
+        c.thumb_span = self.thumb_span
         c.list_thumb, c.list_thumb_for = self.list_thumb, self.list_thumb_for
         c.strip = dict(self.strip)  # only those made: the ones on their way go to this clip
         c.strip_requested = set(c.strip)
         return c
+
+    def thumb_fits(self):
+        """ is the thumbnail a frame of the kept part, so the editor can show it until the frame at the playhead
+        comes? (A piece split off a video starts with the whole video's, of some other scene.) """
+        if self.thumb is None:
+            return False
+        if self.is_image or self.thumb_span is None:
+            return True
+        lo, hi = self.thumb_span
+        return lo >= self.trim_in - 1e-6 and (self.trim_out is None or (hi is not None and hi <= self.trim_out + 1e-6))
 
     def drop_strip(self):
         """ forget the filmstrip, and stop making the frames on their way """
@@ -1714,7 +1727,7 @@ def stab_motions(caps, trf, w, h, job):
         job.run([caps.ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
                  "color=size={}x{}:rate=30".format(w, h), "-vf",
                  "format=yuv420p,vidstabtransform=input={}:debug=1".format(ff_quote(trf)), "-frames:v", "1",
-                 "-f", "null", "-"], timeout=120, background=True, cwd=folder)
+                 "-f", "null", "-"], background=True, cwd=folder)  # (no time limit: long clips take a while)
         motions = []
         try:
             with open(os.path.join(folder, "global_motions.trf")) as f:
@@ -1733,6 +1746,47 @@ def stab_motions(caps, trf, w, h, job):
     return motions
 
 
+def smooth_path(cols, mu):
+    """ each of the columns (of the same length) smoothed as vid.stab smooths the camera path: a gaussian,
+    weights exp(-(k / (mu / 2))²) for the frames k = -mu…mu around each, divided by the weights of the frames
+    in the clip. Worked out exactly that way every h = mu / 16 frames and in between by cubic interpolation,
+    so it takes as long whatever the smoothing (exactly, it would take mu times as long: minutes for an hour
+    at 60 fps). The smoothed path is smooth enough that the interpolation is off by about 2e-4 of the
+    camera's shake: around a hundredth of a pixel, under a tenth at the largest smoothing. (What it misses
+    is the small kinks the window's cut-off edges make, so a closer h only gains as much as it costs.) """
+    n = len(cols[0]) if cols else 0
+    if not mu or not n:
+        return [list(col) for col in cols]
+    sig2 = (mu / 2.0) ** 2
+    ker = [math.exp(-((k - mu) ** 2) / sig2) for k in range(2 * mu + 1)]
+
+    def at(i):  # exact, at frame i; also a little past either end (the window then reaches fewer frames)
+        lo, hi = max(0, i - mu), min(n, i + mu + 1)
+        kk = ker[lo - i + mu:hi - i + mu]
+        ws = sum(kk)
+        return [sum(map(float.__mul__, kk, col[lo:hi])) / ws for col in cols]
+    h = mu // 16
+    if h <= 1:
+        return [list(c) for c in zip(*[at(i) for i in range(n)])]
+    # nodes at -h, 0, h, 2h, … far enough past the end for every frame to have two on each side
+    last = (n - 1) // h + 2
+    nodes = [at(j * h) for j in range(-1, last + 1)]  # nodes[j + 1] is at j * h
+    weights = []  # the cubic's weights of the four nodes about frame j * h + r, for each r
+    for r in range(h):
+        t = r / h
+        weights.append((-t * (t - 1) * (t - 2) / 6, (t + 1) * (t - 1) * (t - 2) / 2,
+                        -(t + 1) * t * (t - 2) / 2, (t + 1) * t * (t - 1) / 6))
+    out = []
+    for c in range(len(cols)):
+        ys = [node[c] for node in nodes]
+        col = []
+        for j in range((n - 1) // h + 1):
+            y0, y1, y2, y3 = ys[j:j + 4]
+            col.extend(a * y0 + b * y1 + d * y2 + e * y3 for a, b, d, e in weights)
+        out.append(col[:n])
+    return out
+
+
 def stab_path(motions, stab, w, h, zoom_speed=0.25):
     """ how vidstabtransform moves each frame, [(x, y, angle, zoom)], from the camera's motions: the path they
     add up to, less that path smoothed (a gaussian over `smoothing` frames each side), then zoomed as
@@ -1744,21 +1798,10 @@ def stab_path(motions, stab, w, h, zoom_speed=0.25):
     if not n:
         return []
     # the camera's path. Not its zoom: vid.stab measures it, but ffmpeg's filter drops it (smoothZoom=0)
-    cols = [list(itertools.accumulate(m[i] for m in motions)) for i in range(3)] + [[0.0] * n]
-    mu = max(0, int(stab['smoothing']))
-    if mu:
-        sig2 = (mu / 2.0) ** 2
-        ker = [math.exp(-((k - mu) ** 2) / sig2) for k in range(2 * mu + 1)]
-        smooth = [[0.0] * n for _ in range(4)]
-        for i in range(n):
-            lo, hi = max(0, i - mu), min(n, i + mu + 1)
-            kk = ker[lo - i + mu:hi - i + mu]
-            ws = sum(kk)
-            for col, out in zip(cols, smooth):
-                out[i] = sum(map(float.__mul__, kk, col[lo:hi])) / ws
-        ts = [[cols[c][i] - smooth[c][i] for c in range(4)] for i in range(n)]
-    else:
-        ts = [[cols[c][i] for c in range(4)] for i in range(n)]
+    cols = [list(itertools.accumulate(m[i] for m in motions)) for i in range(3)]
+    smooth = smooth_path(cols, max(0, int(stab['smoothing'])))
+    ts = [[a - b for a, b in zip(col, sm)] for col, sm in zip(cols, smooth)]
+    ts = [list(t) + [0.0] for t in zip(*ts)]
     extra = float(stab['zoom'])
     if stab['zoom_mode'] == 'auto' and n > 1:  # one zoom for the whole clip, enough for all but 1 % of frames
         cut = int(n * 0.01)
@@ -1793,14 +1836,17 @@ def stab_required_zoom(t, w, h):
     return 100.0 * (1.0 - zm)
 
 
-def stab_moves_spec(clip, analysis):
+def stab_moves_spec(clip, analysis, first=0):
     """ the file of each frame's move that stabilizing the clip with vid.stab takes (stab_filter); the
-    moves follow from the analysis and the smoothing and zoom, and are made by write_stab_moves """
+    moves follow from the analysis and the smoothing and zoom, and are made by write_stab_moves. With
+    `first`, the clip is a piece of the analysed one starting at its frame `first`: it gets those frames'
+    moves, from the camera path of the whole. """
     st = clip.stab
     keep = {k: st[k] for k in ('smoothing', 'zoom_mode', 'zoom')}
-    key = hashlib.sha1("m1|{}|{}|{}|{}|{}|{}".format(analysis['key'], keep['smoothing'], keep['zoom_mode'],
-                                                     keep['zoom'], clip.width, clip.height).encode()).hexdigest()
-    return {'trf': analysis['trf'], 'stab': keep, 'width': clip.width, 'height': clip.height,
+    key = hashlib.sha1("m2|{}|{}|{}|{}|{}|{}|{}".format(analysis['key'], keep['smoothing'], keep['zoom_mode'],
+                                                        keep['zoom'], clip.width, clip.height, first)
+                       .encode()).hexdigest()
+    return {'trf': analysis['trf'], 'stab': keep, 'width': clip.width, 'height': clip.height, 'first': first,
             'file': os.path.join(session_dir("stab"), key + ".moves")}
 
 
@@ -1810,7 +1856,8 @@ def write_stab_moves(caps, spec, job):
     if os.path.exists(spec['file']):
         return spec['file']
     w, h = spec['width'], spec['height']
-    moves = stab_path(stab_motions(caps, spec['trf'], w, h, job), spec['stab'], w, h) or [(0.0, 0.0, 0.0, 0.0)]
+    moves = stab_path(stab_motions(caps, spec['trf'], w, h, job), spec['stab'], w, h)[spec.get('first', 0):]
+    moves = moves or [(0.0, 0.0, 0.0, 0.0)]
     tmp = "{}.{}.tmp".format(spec['file'], os.getpid())
     try:
         with open(tmp, "w") as f:
@@ -1886,30 +1933,40 @@ def frame_filter(caps, w, h, orient=(0, False), color=None, crop=None):
 
 
 def extract_rgb(caps, path, stream_index, t, w, h, job, accurate=True, background=False, crop=None,
-                orient=(0, False), color=None):
+                orient=(0, False), color=None, kept=None):
     """ one frame (turned and mirrored per `orient`, then cropped to (x, y, w, h)) as raw RGB bytes
     of exactly w x h pixels. An HDR frame (per `color`, the video's color_info) is made SDR, as it
-    would look washed out shown as it is. """
+    would look washed out shown as it is. `kept`: (start, end or None) of the clip's kept part, which a
+    frame that needn't be accurate must still come from (a short piece of a split video may have no
+    keyframe of its own: then it is the frame at t, decoded exactly). """
     vf = frame_filter(caps, w, h, orient, color, crop)
     seek = ["-ss", secs(t)] if t else []
-    attempts = []
+    attempts = []  # (input options, a filter before the others)
     if not accurate:
         # any frame near t will do: decode only keyframes, which is several times faster (a 4K HEVC frame:
         # 0.1 s instead of 0.45 s). That gives the first keyframe from t on, or, when there is none after
-        # t, the first one in the video.
+        # t, the first one in the video; in a kept part, the first from t to its end, or none.
         nokey = ["-skip_frame", "nokey", "-threads", "1"]
-        attempts += [nokey + seek, nokey] if seek else [nokey]
-    attempts.append(seek)
+        if kept is None:
+            attempts += [(nokey + seek, None), (nokey, None)] if seek else [(nokey, None)]
+        else:
+            end = kept[1]
+            # (a trim on the frames' times, from t: an input -t goes by the packets as they are read, so with
+            # B-frames a keyframe shown a little after the end comes all the same; rawvideo ignores an output
+            # one)
+            attempts.append((nokey + seek, "trim=end={}".format(secs(end - (t or 0)))
+                             if end is not None and end > (t or 0) else None))
+    attempts.append((seek, None))
     if t:
-        attempts.append(["-sseof", "-1"])  # past the last frame there is nothing; take one near the end
-    for args in attempts:
+        attempts.append((["-sseof", "-1"], None))  # past the last frame there is nothing; take one near the end
+    for args, first in attempts:
         cmd = [caps.ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error"] + args
         cmd += ["-i", path, "-map", "0:{}".format(stream_index), "-frames:v", "1",
-                "-vf", vf, "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]
+                "-vf", ",".join(filter(None, [first, vf])), "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]
         try:
             out, _ = job.run(cmd, timeout=60, background=background)
         except UserError:
-            if args is attempts[-1]:
+            if args is attempts[-1][0]:
                 raise
             continue
         if len(out) == w * h * 3:
@@ -2135,11 +2192,12 @@ def detect_crop(caps, clip, job):
         end = clip.trim_out if clip.trim_out is not None else clip.duration
         times = [start + (end - start) * f for f in (0.1, 0.3, 0.5, 0.7, 0.9)]
     w, h = clip.vw, clip.vh
+    kept = None if clip.is_image else (clip.trim_in, clip.trim_out)  # (not frames of another piece of it)
     found = []
     for t in times:
         job.check()
         data = extract_rgb(caps, clip.path, clip.video_index, t, w, h, job, accurate=False, background=True,
-                           orient=clip.orient, color=clip.color)
+                           orient=clip.orient, color=clip.color, kept=kept)
         b = find_borders(data, w, h)
         if b:
             found.append(b)
@@ -2216,17 +2274,23 @@ def output_frame(s, preview):
     return W, H
 
 
-def part_spec(caps, c, s, parts_dir, preview=False):
+def part_spec(caps, c, s, parts_dir, preview=False, whole=None):
     """ how to encode one clip into its part of the output. Each clip is its own small ffmpeg job,
     so progress shows clip by clip and an unchanged clip's part can be reused next time. A preview is
-    always SDR; otherwise HDR is kept as s.hdr says, or the clip is made SDR. """
+    always SDR; otherwise HDR is kept as s.hdr says, or the clip is made SDR. `whole`: the clip that c is a
+    piece of (the Split tab's Export Separate Clips), whose vid.stab analysis and camera path it shares, so
+    it is stabilized just as the whole is shown (not smoothed and zoomed on its own); on the main thread. """
     W, H = output_frame(s, preview)
     hdr_out = None if preview else s.hdr
     sdr = sdr_filter(c.color) if needs_sdr(caps, c.color, hdr_out) else None
     fps = "{}/{}".format(s.fps.numerator, s.fps.denominator)
     method = caps.stab_method if c.stab_on else None
-    analysis = stab_analysis_spec(c) if method == "vidstab" else None
-    moves = stab_moves_spec(c, analysis) if analysis else None
+    analysis = stab_analysis_spec(whole or c) if method == "vidstab" else None
+    first = 0
+    if analysis and whole is not None:  # the piece's first frame, counted in the whole's kept part
+        table, fps = frame_table(caps, c.path, c.video_index), float(c.fps or 30)
+        first = max(0, frame_at(c.trim_in, fps, table) - frame_at(whole.trim_in, fps, table))
+    moves = stab_moves_spec(c, analysis, first) if analysis else None
     cmd = [caps.ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "warning", "-y", "-progress", "pipe:1", "-nostats"]
     if not c.is_image:
         cmd += seek_args(*clip_range(c))
@@ -3033,6 +3097,7 @@ class FrameView(Gtk.Widget):
         self.add_css_class("frameview")
         self.src_w = self.src_h = 0
         self.sar = 1.0
+        self.shown_any = False  # a picture has been shown (a texture or a playing video)
         self.texture = None
         self.blank = False   # the still is of another time than the playhead's: a checkerboard instead
         self.paintable = None
@@ -3081,6 +3146,7 @@ class FrameView(Gtk.Widget):
     def set_texture(self, texture):
         self._set_paintable(None)
         self.texture = texture
+        self.shown_any = self.shown_any or texture is not None
         self.blank = False
         self.queue_draw()
 
@@ -3092,6 +3158,7 @@ class FrameView(Gtk.Widget):
 
     def set_paintable(self, paintable):
         self._set_paintable(paintable)
+        self.shown_any = self.shown_any or paintable is not None
         self.queue_draw()
 
     def _set_paintable(self, p):
@@ -4008,7 +4075,8 @@ class Timeline(Gtk.Widget):
 
 class ScrubPreview(Gtk.Widget):
     """ while the timeline is hovered or dragged: the frame under the pointer, large, between a strip
-    of frames from the 3 s before it and a strip from the 3 s after it. It lies over the bottom of the
+    of frames from the 3 s before it and a strip from the 3 s after it (in Frames mode, the three frames
+    right before it and the three right after). It lies over the bottom of the
     picture, takes no clicks, and hides when the pointer leaves the timeline, so it never gets in the
     way of cropping. """
     SIDE = 3            # frames in each strip
@@ -4681,7 +4749,7 @@ class Player:
             view = self.ed.view
             if view.paintable is m:
                 view.set_paintable(None)
-                if self.clip.thumb is not None and view.texture is None:
+                if self.clip.thumb_fits() and view.texture is None:
                     view.set_texture(self.clip.thumb)
                 elif not self.ed.stills.is_current():
                     view.set_blank(True)  # the still from before it played, of another time now
@@ -5052,7 +5120,7 @@ class ClipEditor(Gtk.Box):
         self.set_focusable(True)
         clip.listen(self._on_clip_event)
 
-        if clip.thumb is not None:
+        if clip.thumb_fits():  # until the frame at the playhead comes
             self.view.set_texture(clip.thumb)
         self._sync_from_clip()
         self._request_strip()
@@ -5096,7 +5164,8 @@ class ClipEditor(Gtk.Box):
 
     def set_tab(self, name):
         """ show the Edit, Stabilize or Split tab. The picture, the timeline and the Trim section are in each.
-        A stabilized clip is shown stabilized in each; in the Stabilize tab, as its Preview section says.
+        A stabilized clip is shown stabilized in each (with vid.stab; deshake's only in the Stabilize tab: see
+        _apply_mode); in the Stabilize tab, as its Preview section says.
         The Split tab shows the whole frame (no crop). """
         if self.clip.is_image:
             name = "edit"
@@ -5372,7 +5441,7 @@ class ClipEditor(Gtk.Box):
         g = self._grid(box)
         g.set_margin_top(6)
         st = c.stab
-        self.smooth_spin = spin(1, 1000, 1, value=st['smoothing'], width=5,
+        self.smooth_spin = spin(1, MAX_SMOOTHING, 1, value=st['smoothing'], width=5,
                                 cb=lambda: self._stab_changed())
         self.smooth_spin.set_tooltip_text("Frames before and after used to smooth the camera path. "
                                           "Higher = steadier, but slow pans lag more. "
@@ -5527,7 +5596,10 @@ class ClipEditor(Gtk.Box):
             elif self.stab_shown() and clip.proxy_state == 'ready':
                 self.player.release()
                 self.stills.request(force=True)
-        elif what is ClipEvent.THUMB and self.view.texture is None and self.view.paintable is None:
+        elif (what is ClipEvent.THUMB and self.view.texture is None and self.view.paintable is None
+              and not self.view.shown_any and clip.thumb_fits()):
+            # only while nothing has been shown yet: later, the view is empty only for a moment (playing
+            # stops, say), and a thumbnail made meanwhile (after a trim) would stand in for the frame there
             self.view.set_texture(clip.thumb)
 
     def _changed(self):
@@ -5828,15 +5900,18 @@ class ClipEditor(Gtk.Box):
         self._apply_mode()
 
     def _apply_mode(self):
-        """ show a stabilized clip stabilized, in every tab; in the Stabilize tab, as its Preview section
-        says: as recorded, stabilized, or both side by side """
+        """ show a stabilized clip stabilized; in the Stabilize tab, as its Preview section says: as recorded,
+        stabilized, or both side by side. The other tabs show it stabilized only with vid.stab (the clip's own
+        frames, moved): deshake's is a small video of the kept part only, too coarse to crop or split on. """
         c = self.clip
         on = c.stab_on and self.caps.stab_method is not None
         mode = "original"
-        if on:
-            mode = self.main.stab_preview if self.tab == "stabilize" else "stabilized"
+        if on and self.tab == "stabilize":
+            mode = self.main.stab_preview
             if mode == "compare" and not self.live_stab():
                 mode = "stabilized"  # (deshake's small stabilized video can't play beside the clip)
+        elif on and self.live_stab():
+            mode = "stabilized"
         self.set_mode(mode)
         if c.is_image:
             return
@@ -5896,6 +5971,8 @@ class ClipEditor(Gtk.Box):
             shown = "{} / {}".format(fmt_time(max(0.0, self.position - c.trim_in)), fmt_time(c.effective_duration))
             whole = "{} / {}".format(fmt_time(self.position), fmt_time(c.duration))
         self.time_label.set_text(shown)
+        if self.split_tab is not None and self.tab == "split":
+            self.split_tab.playhead_moved()  # (its frames view shades the side the playhead is on)
         trimmed = not c.is_image and (c.trim_in > 0 or c.trim_out is not None)
         self.time_label.set_tooltip_text("In the whole video: " + whole if trimmed else None)
 
@@ -5916,6 +5993,9 @@ class ClipEditor(Gtk.Box):
         self.preview_at = (t, x, handle)
         end = max(0.0, c.duration - 0.05)
         out = self._out()
+        if Units.frames:
+            self._frames_preview(t, x, handle, out)
+            return
 
         # until a frame comes it is a checkerboard: a nearby filmstrip picture would be the wrong frame
         mkey = round(min(t, end) * 10) / 10
@@ -5948,6 +6028,41 @@ class ClipEditor(Gtk.Box):
         if wanted:
             self.side_frames.request([(k, k) for k in wanted], self._preview_fetcher(ScrubPreview.SIDE_PX),
                                      self._preview_ready)
+        else:
+            self.side_frames.forget()
+
+    def _frames_preview(self, t, x, handle, out):
+        """ the hover preview in Frames mode: the very frame at t (the one a click there shows), numbered as
+        the time boxes number it, between the three frames right before it and the three right after """
+        c = self.clip
+        fps, table = self._frame_times()
+        total = len(table) if table is not None and len(table) else max(1, frame_at(c.duration, fps))
+        k = min(frame_at(t, fps, table), total - 1)
+        wanted = []
+
+        def frame(j, cache):
+            """ (texture, cut out?) of frame j; its key in the caches, and where to seek for it """
+            key = ("frame", j)
+            seek = table.seek_time(j) if table is not None and len(table) else max(0.0, (j - 0.5) / fps)
+            start = frame_start(j, fps, table)
+            texture = cache.get(key)
+            if texture is None and cache is self.side_frames:
+                wanted.append((key, seek))
+            return texture, not c.trim_in - 1e-6 <= start <= out + 1e-6, key, seek
+
+        tex, mcut, mkey, mseek = frame(k, self.middle_frames)
+        middle = tex or self.side_frames.get(mkey)
+        caption = "frame {}".format(k) + (" \u00b7 cut" if mcut else "")
+        n = ScrubPreview.SIDE
+        before = [frame(j, self.side_frames)[:2] if j >= 0 else (False, False) for j in range(k - n, k)]
+        after = [frame(j, self.side_frames)[:2] if j < total else (False, False) for j in range(k + 1, k + n + 1)]
+        self.scrub_preview.show_at(x, c.vw * float(c.vsar) / c.vh, (middle, caption, mcut), before, after,
+                                   hatch=handle is None)
+        self.middle_frames.request([(mkey, mseek)], self._preview_fetcher(ScrubPreview.MIDDLE_PX),
+                                   self._preview_ready)
+        if wanted:
+            wanted.sort(key=lambda w: abs(w[0][1] - k))  # the nearest first
+            self.side_frames.request(wanted, self._preview_fetcher(ScrubPreview.SIDE_PX), self._preview_ready)
         else:
             self.side_frames.forget()
 
@@ -6052,7 +6167,9 @@ class ClipEditor(Gtk.Box):
             k = bisect.bisect_right(table.times, t + 1e-4) - 1 - table.at(p['start'])
         else:
             k = int(math.floor(t * fps + 1e-3)) - frame_at(p['start'], fps)
-        x, y, a, z = moves[min(max(k, 0), len(moves) - 1)]
+        if not 0 <= k < len(moves):
+            return None  # outside the kept part, which is all that was analysed: shown as it is
+        x, y, a, z = moves[k]
         turn, mirror = c.orient
         r = math.radians(turn)
         sar = float(c.sar)
@@ -6785,6 +6902,11 @@ class MainWindow(Gtk.ApplicationWindow):
         """ a frame a little way into the kept part of the clip """
         return None if c.is_image else c.trim_in + min(c.effective_duration * 0.1, 5.0)
 
+    @staticmethod
+    def _thumb_kept(c):
+        """ the part of the clip its thumbnail's frame must come from (extract_rgb's kept) """
+        return None if c.is_image else (c.trim_in, c.trim_out)
+
     def _thumbnail(self, job, c, snap):
         """ in a worker: the thumbnail of clip c, as it was when asked for (snap) """
         if c.removed or not self.caps.ffmpeg:
@@ -6794,19 +6916,20 @@ class MainWindow(Gtk.ApplicationWindow):
         orient = snap.orient
         try:
             data = extract_rgb(self.caps, snap.path, snap.video_index, self._thumb_time(snap), tw, th, job,
-                               accurate=False, background=True, orient=orient, color=snap.color)
+                               accurate=False, background=True, orient=orient, color=snap.color,
+                               kept=self._thumb_kept(snap))
         except UserError as e:
             log("no thumbnail for", c.path, "|", e)
             idle(self._thumb_failed, c)
             return
-        idle(self._thumb_done, c, tw, th, data, orient)
+        idle(self._thumb_done, c, tw, th, data, orient, self._thumb_kept(snap))
 
     def _list_thumb_wanted(self, c):
         """ (crop, time) the list thumbnail should show, or None when the plain thumbnail will do """
         t = self._thumb_time(c)
-        if c.effective_crop is None and (t is None or abs(t - min(c.duration * 0.1, 5.0)) < 0.01):
-            return None
-        return (c.effective_crop, t, c.orient)
+        if c.effective_crop is None and (c.is_image or (c.trim_in <= 0 and c.trim_out is None)):
+            return None  # (an end trimmed off can leave the plain one's frame out, though its time is kept)
+        return (c.effective_crop, t, c.orient, self._thumb_kept(c))
 
     def _refresh_list_thumb(self, c):
         """ after an edit: remake the list thumbnail if the crop or trim changed (once the edits settle) """
@@ -6825,7 +6948,10 @@ class MainWindow(Gtk.ApplicationWindow):
             self.thumb_timers.pop(c.id, None)
             if c.removed or self._list_thumb_wanted(c) != want:
                 return False
-            crop, t, orient = want
+            if c.thumb is not None and not c.thumb_fits():  # the editor's too: of the kept part
+                self.app.light.submit(lambda job, snap=c.snapshot(): self._thumbnail(job, c, snap), priority=1,
+                                      name="thumbnail")
+            crop, t, orient, kept = want
             w, h = (crop[2], crop[3]) if crop else (c.vw, c.vh)
             th = 126
             tw = max(2, min(400, int(th * w * float(c.vsar) / h)))
@@ -6833,7 +6959,7 @@ class MainWindow(Gtk.ApplicationWindow):
             def work(job):
                 try:
                     data = extract_rgb(self.caps, c.path, c.video_index, t, tw, th, job, accurate=False,
-                                       background=True, crop=crop, orient=orient, color=c.color)
+                                       background=True, crop=crop, orient=orient, color=c.color, kept=kept)
                 except UserError as e:
                     log("no thumbnail for", c.path, "|", e)
                     return
@@ -6853,10 +6979,10 @@ class MainWindow(Gtk.ApplicationWindow):
         c.emit(ClipEvent.THUMB)
 
     @staticmethod
-    def _thumb_done(c, tw, th, data, orient=(0, False)):
+    def _thumb_done(c, tw, th, data, orient=(0, False), span=None):
         if c.orient != orient:
             return  # turned or mirrored again meanwhile; a newer one is on its way
-        c.thumb, c.thumb_orient = rgb_texture(tw, th, data), orient
+        c.thumb, c.thumb_orient, c.thumb_span = rgb_texture(tw, th, data), orient, span
         c.emit(ClipEvent.THUMB)
 
     def _on_clip_event(self, clip, what):
@@ -7824,109 +7950,6 @@ def propose_cuts(times, scores, threshold, min_len, duration, fixed=(), start=0.
     return sorted(found)
 
 
-def split_command(caps, src, run, at_end, cuts, s, pattern, eps):
-    """ one ffmpeg run that re-encodes a stretch run = (start, end) of the source and cuts it into pieces
-    at `cuts`, each piece starting on its exact frame. The source is read straight through: one seek to
-    the start of the stretch (with the file's index, so it is quick even in a huge file) and no seeking
-    per piece. A keyframe is forced on each cut frame and the segment muxer starts a new file there.
-    eps (a quarter frame) keeps the frame at `start` and drops the one at `end`. HDR is kept as s.hdr
-    says, or made SDR. """
-    start, end = run
-    v_args, a_args = codec_args(caps, s)
-    if not s.hdr:
-        v_args = v_args + ["-pix_fmt", "yuv420p"]
-        if needs_sdr(caps, src.get('color'), None):
-            v_args += ["-vf", sdr_filter(src['color'])]
-    cmd = [caps.ffmpeg, "-nostdin", "-y", "-hide_banner", "-loglevel", "error", "-progress", "pipe:1"]
-    offset = 0.0
-    if start > 0:
-        offset = max(0.0, start - eps)
-        cmd += ["-ss", secs(offset)]
-    cmd += ["-i", src['path']]
-    if not at_end:
-        cmd += ["-t", secs(end - start)]
-    cmd += ["-map", "0:{}".format(src['video_index'])]
-    if src['audio_index'] is not None:
-        cmd += ["-map", "0:{}".format(src['audio_index'])]
-    cmd += ["-map_metadata", "0", "-map_chapters", "-1"] + v_args
-    if src['audio_index'] is not None:
-        cmd += a_args
-    # in the output, frame t of the source is at t - offset; split just before each cut frame
-    inner = [secs(max(0.0, c - offset - eps)) for c in cuts]
-    if inner:
-        cmd += ["-force_key_frames", ",".join(inner)]
-    cmd += ["-f", "segment", "-reset_timestamps", "1", "-segment_start_number", "1"]
-    if inner:
-        # half a frame of leeway for the keyframe a piece starts on: in .mp4, with B-frames and a stretch not
-        # starting at 0, the muxer can see it a little early and would let a cut go by (ffmpeg's docs
-        # suggest this for keyframes forced at the segment times); the frame before a cut is 3/4 frame away
-        cmd += ["-segment_times", ",".join(inner), "-segment_time_delta", secs(2 * eps)]
-    if s.ext in (".mp4", ".m4v", ".mov"):
-        cmd += ["-segment_format_options", "movflags=+faststart"]
-    return cmd + [pattern]
-
-
-def copy_split_command(caps, src, piece, last, partial, eps, frames=None):
-    """ ffmpeg command copying one piece without re-encoding. The piece starts on a keyframe; the seek
-    there uses the file's index, so it is quick even in a huge file, and nothing is decoded. `frames`
-    (the piece's frame count) stops the video exactly: -t alone lets a few frames of the next piece in. """
-    start, end = piece
-    cmd = [caps.ffmpeg, "-nostdin", "-y", "-hide_banner", "-loglevel", "error", "-progress", "pipe:1"]
-    if start > 0:
-        cmd += ["-ss", secs(start + eps)]  # lands on the keyframe at `start`, the last one before this
-    cmd += ["-i", src['path']]
-    if not last:
-        cmd += ["-t", secs(end - start)]
-        if frames:
-            cmd += ["-frames:v", str(frames)]
-    cmd += ["-map", "0:{}".format(src['video_index'])]
-    if src['audio_index'] is not None:
-        cmd += ["-map", "0:{}".format(src['audio_index'])]
-    cmd += ["-c", "copy", "-map_metadata", "0", "-map_chapters", "-1", "-avoid_negative_ts", "make_zero"]
-    if partial.endswith((".mp4", ".m4v", ".mov")):
-        cmd += ["-movflags", "+faststart"]
-    return cmd + [partial]
-
-
-def gop_check(caps, src, keys, job, eps, packets=24):
-    """ for keyframe times `keys` (ffmpeg's times, as the analysis gives them): does a piece copied from
-    there play cleanly? Not when the keyframe opens an "open GOP": frames shown just before it are
-    stored just after it and depend on the frames before, so the previous piece loses its last frames
-    and this one starts with broken ones. ffprobe reads a few packets after each keyframe (an indexed
-    seek, nothing decoded); one that is shown earlier than the keyframe means an open GOP.
-    {time: True (clean) or False}. A keyframe it can't find counts as clean. """
-    start = src.get('start') or 0.0
-    found = {}
-    for i in range(0, len(keys), 100):
-        chunk = keys[i:i + 100]
-        job.check()
-        # just past each keyframe, so the seek lands on it rather than on the one before
-        intervals = ",".join("{}%+#{}".format(secs(k + start + eps), packets) for k in chunk)
-        cmd = [caps.ffprobe, "-v", "error", "-select_streams", str(src['video_index']), "-read_intervals",
-               intervals, "-show_entries", "packet=pts_time,flags", "-of", "csv=p=0", src['path']]
-        out, _ = job.run(cmd, timeout=300, background=True)
-        packets_read = []
-        for line in out.decode("utf-8", "replace").splitlines():
-            parts = line.strip().split(",")
-            try:
-                packets_read.append((float(parts[0]), "K" in parts[1]))
-            except (ValueError, IndexError):
-                continue  # "N/A"
-        for k in chunk:
-            kt = k + start
-            found[k] = True
-            for j, (pt, key) in enumerate(packets_read):
-                if key and abs(pt - kt) < 0.002:
-                    for pt2, key2 in packets_read[j + 1:j + packets]:
-                        if key2:
-                            break
-                        if pt2 < kt - 0.0005:
-                            found[k] = False
-                            break
-                    break
-    return found
-
-
 class SplitData:
     """ what the analysis has found. Its thread adds to it; the window and the cut-finding worker read
     copies. One lock, held only briefly, so the window never waits on the analysis. """
@@ -7940,7 +7963,6 @@ class SplitData:
         self.origin = 0.0    # the graph's time scale: from origin (where the part split starts) to duration
         self.duration = 0.0
         self.reached = 0.0
-        self.gop = {}        # keyframe time (to the ms) -> a piece copied from there plays cleanly
 
     def set_duration(self, duration, origin=None):
         with self.lock:
@@ -7994,7 +8016,7 @@ class SplitData:
 
     def snapshot(self):
         with self.lock:
-            return list(self.times), list(self.scores), list(self.keyframes), dict(self.gop)
+            return list(self.times), list(self.scores), list(self.keyframes)
 
     def pic(self, k):
         with self.lock:
@@ -8009,8 +8031,7 @@ def clip_source(clip):
 class CutGraph(Gtk.Widget):
     """ in the Split tab, just above the timeline and on its scale (they line up, also while it zooms): how
     much the picture changes at each moment, the threshold line, and the split points. Yellow: a cut found
-    in the video; blue: one placed by hand; dashed: left out; red: one that can't be made without
-    re-encoding. A click on one selects it; drag it, or press the arrow keys (a frame; Shift: 10), to move
+    in the video; blue: one placed by hand; dashed: left out. A click on one selects it; drag it, or press the arrow keys (a frame; Shift: 10), to move
     it; a double click or Delete leaves a found one out (or uses it again) or removes one placed by hand.
     A click anywhere else places one there. It only draws and tells the tab (SplitTab): the numbers are
     worked out elsewhere. """
@@ -8025,7 +8046,7 @@ class CutGraph(Gtk.Widget):
         self.set_focusable(True)
         self.bins, self.origin, self.end, self.reached = [], 0.0, 0.0, 0.0
         self.threshold = 0.3
-        self.cuts = []         # [(time, kind)] as shown: "auto", "off", "manual", "lost"
+        self.cuts = []         # [(time, kind)] as shown: "auto", "off", "manual"
         self.selected = None   # the index in cuts of the selected one
         self.piece = None      # (start, end) of the piece picked in the list
         self.hover_x = None
@@ -8181,11 +8202,11 @@ class CutGraph(Gtk.Widget):
             if i == self.selected:  # a white glow around it
                 snap.append_color(C("rgba(255,255,255,0.28)"), R(cx - 6, 0, 13, H))
                 snap.append_color(C("white"), R(cx - 6, 0, 13, 13))
-            if kind in ("off", "lost"):
-                dash = C("rgba(200,200,200,0.55)") if kind == "off" else C("rgba(255,90,90,0.8)")
+            if kind == "off":
+                dash = C("rgba(200,200,200,0.55)")
                 for yy in range(top, H, 6):
                     snap.append_color(dash, R(cx, yy, 1, 3))
-                snap.append_color(C("#8a8a8a") if kind == "off" else C("#ff5a5a"), R(cx - 4, 2, 9, 9))
+                snap.append_color(C("#8a8a8a"), R(cx - 4, 2, 9, 9))
                 snap.append_color(C("#1b1b1b"), R(cx - 3, 3, 7, 7))
             else:
                 color = C("#4fd1ff") if kind == "manual" else C("#ffd400")
@@ -8198,8 +8219,11 @@ class CutGraph(Gtk.Widget):
 
 class CutFrames(Gtk.Widget):
     """ in the Split tab, under the picture: the three frames before a split point and the three from it on,
-    with a line where it cuts, so it can be checked (and moved) frame by frame """
+    with a line where it cuts, so it can be checked (and moved) frame by frame. The side the playhead is on,
+    the piece being looked at, is shaded, with an arrow from the cut along it. """
     GAP, SEP = 4, 16  # between frames; between the two sides of the cut
+    ARROW = 12        # px under the captions for the arrow
+    PAD = 5           # px the shading reaches beyond the frames
 
     def __init__(self):
         super().__init__()
@@ -8209,10 +8233,16 @@ class CutFrames(Gtk.Widget):
         self.title = ""
         self.frames = []  # [(texture, None while it comes, or False: none, outside the video; caption; cut off?)]
         self.note = ""
+        self.side = 0     # the side the playhead is on: -1 the frames before the cut, 1 those from it on
 
-    def show_frames(self, title, frames):
-        self.title, self.frames, self.note = title, frames, ""
+    def show_frames(self, title, frames, side=0):
+        self.title, self.frames, self.note, self.side = title, frames, "", side
         self.queue_draw()
+
+    def set_side(self, side):
+        if side != self.side:
+            self.side = side
+            self.queue_draw()
 
     def show_note(self, note):
         self.title, self.frames, self.note = "", [], note
@@ -8240,24 +8270,38 @@ class CutFrames(Gtk.Widget):
             return
         th = self._text(snap, self.title, 12, 4, W - 24, bold=True)
         n, half = len(self.frames), len(self.frames) // 2
-        cap = 16
-        h = H - th - 10 - cap
+        cap, pad = 16, self.PAD
+        h = H - th - 10 - cap - self.ARROW
         w = h * self.aspect
-        room = W - 24 - (n - 2) * self.GAP - self.SEP
+        room = W - 24 - 2 * pad - (n - 2) * self.GAP - self.SEP
         if n * w > room:
             w = room / n
             h = w / self.aspect
         total = n * w + (n - 2) * self.GAP + self.SEP
-        x = (W - total) / 2
+        x0 = (W - total) / 2
+        xs = [x0 + i * (w + self.GAP) + (self.SEP - self.GAP if i >= half else 0) for i in range(n)]
         y = th + 8
+        cx = xs[half] - self.SEP / 2  # the cut
+        if self.side:
+            # behind the side the playhead is on: shading around its frames and captions, and an arrow from
+            # the cut to its far end
+            left, right = (xs[0] - pad, cx - 3) if self.side < 0 else (cx + 3, xs[-1] + w + pad)
+            snap.append_color(C("rgba(53,132,228,0.22)"), R(left, y - pad, right - left, h + cap + self.ARROW + pad))
+            ay = y + h + cap + self.ARROW / 2
+            tip = left + 4 if self.side < 0 else right - 4
+            arrow = C("#8fbef5")
+            snap.append_color(arrow, R(min(cx, tip), ay - 1, abs(tip - cx), 2))
+            for turn in (45, -45):  # the head: two short bars meeting at the tip
+                snap.save()
+                snap.translate(P(tip, ay))
+                snap.rotate(turn if self.side > 0 else 180 - turn)
+                snap.append_color(arrow, R(-7, -1, 8, 2))
+                snap.restore()
+        snap.append_color(C("black"), R(cx - 2, y - 4, 4, h + 8))
+        snap.append_color(C("#ffd400"), R(cx - 1, y - 4, 2, h + 8))
         for i, (texture, caption, cut) in enumerate(self.frames):
-            if i == half:  # the cut: a line between the frame before it and the first one after
-                x += self.SEP - self.GAP
-                snap.append_color(C("black"), R(x - self.SEP / 2 - 2, y - 4, 4, h + 8))
-                snap.append_color(C("#ffd400"), R(x - self.SEP / 2 - 1, y - 4, 2, h + 8))
-            ScrubPreview._frame(snap, texture, x, y, w, h, cut)
-            self._text(snap, caption, x, y + h + 2, w, bold=i == half, color="#ddd" if i == half else "#999")
-            x += w + self.GAP
+            ScrubPreview._frame(snap, texture, xs[i], y, w, h, cut)
+            self._text(snap, caption, xs[i], y + h + 2, w, bold=i == half, color="#ddd" if i == half else "#999")
 
 
 class PieceItem(GObject.Object):
@@ -8269,8 +8313,8 @@ class PieceItem(GObject.Object):
 
 
 class SplitAnalysis:
-    """ the search for scene cuts in a stretch of one video: one ffmpeg pass filling a SplitData, and the
-    keyframe checks that saving pieces without re-encoding needs. It goes on while other clips are shown,
+    """ the search for scene cuts in a stretch of one video: one ffmpeg pass filling a SplitData. It goes on
+    while other clips are shown,
     and can be stopped part way and carried on later. The clips made from the pieces share it (they are of
     the same file); `users` are the SplitStates told how it goes. """
     BINS = 1200
@@ -8288,11 +8332,6 @@ class SplitAnalysis:
         self.done = False   # searched to the end of the stretch
         self.error = None   # why the search failed
         self.users = []
-        self.gop_job = Job(name="keyframes")
-        self.gop_lock = threading.Lock()
-        self.gop_queue = []     # keyframes waiting to be checked
-        self.gop_asked = set()  # keyframes queued or being checked
-        self.gop_worker = LatestOnly("split-keyframes")
         self.closed = False
 
     @property
@@ -8372,48 +8411,11 @@ class SplitAnalysis:
         for st in list(self.users):
             st.analysis_changed(new_pics, final)
 
-    def check_keyframes(self, keys):
-        """ have the keyframe worker find out which of `keys` are clean places to cut without re-encoding """
-        keys = [k for k in keys if k not in self.gop_asked]
-        if not keys or self.closed:
-            return
-        self.gop_asked.update(keys)
-        with self.gop_lock:
-            self.gop_queue.extend(keys)
-        self.gop_worker.request(self._run_keyframe_checks)
-
-    def _run_keyframe_checks(self, _job):
-        """ in the keyframe worker: check everything queued (a later request may replace an earlier one in
-        the worker, so the work is in the queue rather than in the request). Its processes are gop_job's,
-        cancelled only when the search is let go of: a check is never given up half done. """
-        src, caps, eps = self.src, self.caps, 0.25 / self.fps
-        while True:
-            with self.gop_lock:
-                keys, self.gop_queue = self.gop_queue, []
-            if not keys:
-                return
-            try:
-                found = gop_check(caps, src, keys, self.gop_job, eps)
-            except UserError as e:
-                log("couldn't check keyframes:", e)
-                found = {k: True for k in keys}
-            with self.data.lock:
-                self.data.gop.update({round(k, 3): ok for k, ok in found.items()})
-            idle(self._keyframes_checked, keys)
-
-    def _keyframes_checked(self, keys):
-        self.gop_asked.difference_update(keys)
-        if not self.closed:
-            for st in list(self.users):
-                st.schedule_recompute(0)
-
     def stop(self):
         """ for good: nobody uses it any more """
         self.closed = True
-        for job in (self.job, self.gop_job):
-            if job is not None:
-                job.cancel()
-        self.gop_worker.stop()
+        if self.job is not None:
+            self.job.cancel()
 
 
 class SplitState:
@@ -8731,15 +8733,16 @@ class SplitState:
         try:
             parts_dir = session_dir("parts")
             clips = [self.piece_clip(p) for p, t in targets]
-            parts = [part_spec(self.caps, c, s, parts_dir) for c in clips]
+            parts = [part_spec(self.caps, c, s, parts_dir, whole=self.clip) for c in clips]
         except (UserError, OSError) as e:
             message_dialog(main, "Can't start", str(e), getattr(e, "details", None))
             return
         if not ram_ok:
-            # one piece at a time is in RAM: its part, and its motion data
-            need = max([estimate_part_bytes(self.caps, c, s) +
-                        (3000 * float(c.fps or 30) * c.effective_duration if p['analysis'] else 0)
+            # one piece at a time is in RAM: its part; and the motion data, which is the whole clip's
+            need = max([estimate_part_bytes(self.caps, c, s)
                         for c, p in zip(clips, parts) if not os.path.exists(p['out'])] or [0])
+            if any(p['analysis'] for p in parts):
+                need += 3000 * float(self.clip.fps or 30) * self.clip.effective_duration
             warning = ram_warning(need, 0, os.path.dirname(session_dir()))
             if warning:
                 message_dialog(main, "This may not fit in RAM", warning, kind="warning",
@@ -8771,8 +8774,9 @@ class SplitState:
                          daemon=True, name="split").start()
 
     def _export_thread(self, job, targets, parts, s):
-        """ each piece in turn: encoded as Export Video encodes a clip (its motion analyzed first, if it is
-        stabilized), then made into the finished file as Export Video joins the clips """
+        """ each piece in turn: encoded as Export Video encodes a clip (if it is stabilized, the whole clip's
+        motion is analyzed first, once: the pieces share it), then made into the finished file as Export
+        Video joins the clips """
         err = None
         total = sum(p['duration'] for p in parts) or 1.0
         done = 0.0
@@ -8974,7 +8978,9 @@ class SplitTab:
         # taking the room left; what to make of them below it
         outer, box = box, Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, vexpand=True)
         outer.append(box)
-        self.pieces_title = label("", css="hint")
+        # "N · M kept": as wide whatever the numbers, so ticking pieces doesn't change the side bar's width
+        self.pieces_title = label("", xalign=1.0, css="hint", width_chars=18, max_width_chars=18,
+                                  ellipsize=Pango.EllipsizeMode.START)
         ed._section(box, "Pieces", end=[self.pieces_title])
         self.store = Gio.ListStore.new(PieceItem)
         self.selection = Gtk.SingleSelection(model=self.store, autoselect=False, can_unselect=True)
@@ -9158,8 +9164,7 @@ class SplitTab:
         i = self.hover if self.hover is not None and self.hover < len(st.shown) else st.index(st.selected)
         if i is not None and i < len(st.shown):
             t, kind = st.shown[i]
-            what = {"auto": "Found cut", "off": "Found cut, left out", "manual": "Split point",
-                    "lost": "Cut that needs re-encoding"}[kind]
+            what = {"auto": "Found cut", "off": "Found cut, left out", "manual": "Split point"}[kind]
             self._show_frames_at(t, "{} at {}  ·  the 3 frames before it | the 3 from it on".format(what, fmt_time(t)))
             return
         piece = self._selected_piece()
@@ -9190,10 +9195,18 @@ class SplitTab:
                 tex = rgb_texture(*split_thumb_size(a.src), data) if data else None
             caption = fmt_time(tt) if k == 0 else "{:+d}".format(k)
             frames.append((tex, caption, not lo - 1e-6 <= tt < end - 1e-6))
-        self.strip.show_frames(title, frames)
+        self.strip.show_frames(title, frames, self._side(t))
         self.shown_at = (t, title)
         # all six each time: asked for the same ones again, the cache carries on rather than starting over
         self.frames.request(wanted, self.ed._preview_fetcher(self.FRAME_PX), self._frame_ready)
+
+    def _side(self, t):
+        """ the side of the split point at t the playhead is on: 1 its frame and those after, -1 before """
+        return 1 if self.ed.position >= t - 0.5 / float(self.ed.clip.fps or 30) else -1
+
+    def playhead_moved(self):
+        if self.shown_at is not None:
+            self.strip.set_side(self._side(self.shown_at[0]))
 
     def _frame_ready(self, key, tex):
         if self.shown_at is not None:
@@ -9575,6 +9588,13 @@ class App(BaseApp):
                 idle(done, job, moves, None)
             except UserError as e:
                 idle(done, job, None, e)
+            except OSError as e:  # (the RAM folder full, say)
+                idle(done, job, None, UserError("Couldn't work out the stabilization: {}".format(e.strerror or e)))
+            except Cancelled:
+                raise  # (another one took its place)
+            except Exception as e:  # reported, and the picture doesn't wait for it for ever
+                report_exception(*sys.exc_info(), context="stab path")
+                idle(done, job, None, UserError(str(e)))
 
         def done(job, moves, err):
             if c.proxy_job is not job:

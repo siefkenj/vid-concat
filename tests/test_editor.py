@@ -336,7 +336,7 @@ def trimmed_end():
 
 def tabs_and_time():
     """ the Stabilize tab has the Trim section and the settings; its button stabilizes the clip, which is then
-    shown stabilized in every tab; its Preview section picks as recorded, stabilized or side by side there
+    shown stabilized in every tab (with vid.stab); its Preview section picks as recorded, stabilized or side by side there
     (kept from clip to clip); the Split tab starts looking for cuts the first time it is shown; a trimmed
     clip's time counts from the start of the trim, the time in the whole video on hover """
     p = panel_for(SHORT)
@@ -353,9 +353,9 @@ def tabs_and_time():
             assert p.stab_btn.get_label() == "Stop Stabilizing" and btns["stabilized"].get_active()
             btns["original"].set_active(True)  # the Preview section: in the Stabilize tab only
             assert p.mode == "original" and app.window.stab_preview == "original"
-            for tab in ("edit", "split"):  # stabilized in the others
+            for tab in ("edit", "split"):  # stabilized in the others (deshake's small video: as recorded)
                 p.set_tab(tab)
-                assert p.mode == "stabilized", (tab, p.mode)
+                assert p.mode == ("stabilized" if p.live_stab() else "original"), (tab, p.mode)
             p.set_tab("stabilize")
             assert p.mode == "original" and btns["original"].get_active()
             if p.live_stab():
@@ -567,7 +567,7 @@ def latest_only():
 
 def split_tab():
     """ the Split tab: the search starts by itself; stopped part way, it carries on; a split point shows the three frames before it
-    and the three from it on, sharp once they come; the arrow keys move it a frame; the pieces become clips
+    and the three from it on, sharp once they come, the playhead's side shaded; the arrow keys move it a frame; the pieces become clips
     in the list, each keeping the clip's settings; nothing of ffmpeg is left behind """
     cuts = vctest.media("cuts.mp4")
     win = app.window
@@ -595,6 +595,20 @@ def split_tab():
         return len(f) == 6 and all(x[0] not in (None, False) and x[0].get_height() == tab.FRAME_PX for x in f)
     yield from wait(sharp, 15, "the six frames around the cut")
     assert tab.strip.frames[3][1] == vc.fmt_time(t0), (tab.strip.frames[3][1], t0)
+    # the side the playhead is on is shaded: the cut's own frame and those after; moved before it, those before
+    assert tab.strip.side == 1, tab.strip.side
+    p.seek(t0 - 2 / 30)
+    assert tab.strip.side == -1, tab.strip.side
+    p.seek(t0)
+    assert tab.strip.side == 1, tab.strip.side
+    # the "N · M kept" count is as wide whatever its numbers, so ticking pieces leaves the side bar as it is
+    natural = lambda: tab.pieces_title.measure(vc.Gtk.Orientation.HORIZONTAL, -1)[1]
+    shown = tab.pieces_title.get_text()
+    tab.pieces_title.set_text("1 · 1 kept")
+    narrow = natural()
+    tab.pieces_title.set_text("1234 · 1234 kept")
+    assert natural() == narrow, (narrow, natural())
+    tab.pieces_title.set_text(shown)
     tab.on_nudge(1)
     t1 = st.selected
     assert abs(t1 - t0 - 1 / 30) < 0.002, (t0, t1)
@@ -639,6 +653,8 @@ def split_tab():
         assert "codec_type=audio" in out.split(), (name, out)
         assert abs(float(info["duration"]) - (b - a)) < 0.1, (name, info["duration"], b - a)
 
+    whole_thumb = p.clip.thumb
+    assert whole_thumb is not None and p.clip.thumb_fits()
     tab.make_btn.emit("clicked")
     yield from wait(lambda: len(win.clips) == count + len(pieces) - 1, 5, "the pieces in the list")
     made = [c for c in win.clips if c.path == cuts]
@@ -646,13 +662,19 @@ def split_tab():
     assert all(abs(a - x) < 1e-6 and abs(b - y) < 1e-6 for (a, b), (x, y) in zip(got, pieces)), (got, pieces)
     assert all(c.crop == (10, 10, 400, 300) for c in made), [c.crop for c in made]
     assert win.panel.tab == "edit" and win.panel.clip is made[0]
+    # the whole video's thumbnail (of another scene) isn't shown as a piece's picture while its frame comes;
+    # each piece gets one of its own
+    assert win.panel.view.texture is not whole_thumb and not made[-1].thumb_fits()
+    yield from wait(lambda: all(c.thumb_fits() for c in made), 15, "each piece's own thumbnail")
+    assert all(c.thumb is not whole_thumb for c in made)
     for c in made:
         win.remove_clip(c)
     yield from wait(lambda: not ffmpeg_on(cuts), 10, "ffmpeg reading cuts.mp4 to stop")
 
 
 def hover_preview():
-    """ hovering over the timeline: the frame under the pointer, enlarged, and the frames beside it come """
+    """ hovering over the timeline: the frame under the pointer, enlarged, and the frames beside it come; in
+    Frames mode, exactly the frame pointed at and its neighbours """
     p = panel_for(LONG)
     fresh(p, fallback="too slow")
     p._on_scrub_preview(6.0, 200)  # (what the timeline calls as the pointer moves over it)
@@ -663,6 +685,31 @@ def hover_preview():
     yield from wait(lambda: p.middle_frames.get(12.0) is not None, 10, "the enlarged frame, moved on")
     p._on_scrub_preview(None, 0)
     assert p.preview_at is None
+    # in Frames mode: the very frame pointed at, numbered as the time boxes number it, and the frames right
+    # before and after it
+    yield from wait(lambda: p._frame_times()[1] is not None, 10, "the times of the clip's frames")
+    table = p._frame_times()[1]
+    vc.Units.frames = True
+    try:
+        t = (table.times[150] + table.times[151]) / 2  # between two frame starts: the later one is shown there
+        k = table.at(t)
+        # the frame it should show, made first (it holds up the main loop: not just before the next scenario)
+        src, c = p.stills.source(), p.clip
+        mh = vc.ScrubPreview.MIDDLE_PX
+        mw = max(2, int(mh * c.vw * float(c.vsar) / c.vh))
+        exact = vc.rgb_texture(mw, mh, vc.extract_rgb(p.caps, src[0], src[1], table.seek_time(k), mw, mh, vc.Job()))
+        p._on_scrub_preview(t, 200)
+        assert p.scrub_preview.middle[1] == "frame {}".format(k), p.scrub_preview.middle[1]
+        yield from wait(lambda: p.middle_frames.get(("frame", k)) is not None, 10, "the frame pointed at")
+        # (all six, so none is still being made when the next scenario starts)
+        yield from wait(lambda: all(p.side_frames.get(("frame", j)) is not None for j in range(k - 3, k + 4) if j != k),
+                        15, "the frames right before and after it")
+        png = lambda tex: tex.save_to_png_bytes().get_data()
+        assert png(p.middle_frames.get(("frame", k))) == png(exact), "not the frame pointed at"
+        p._on_scrub_preview(None, 0)
+        yield from sleep(1)  # (the next scenario times an animation in 20 ms ticks: the main loop settles first)
+    finally:
+        vc.Units.frames = False
 
 
 def trim_zoom():

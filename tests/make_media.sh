@@ -67,12 +67,9 @@ make cuts.mp4 -f lavfi -i "testsrc2=size=640x360:rate=30:duration=3" -f lavfi -i
     -map "[v]" -map 4:a -c:v libx264 -preset veryfast -g 250 -c:a aac -shortest
 # (x265's pools=none: in a container its thread pools can't set their memory policy and say so for every
 # frame, "set_mempolicy: Operation not permitted")
-# HEVC with open GOPs (x265's default): its keyframes after the first are no clean place to cut without
-# re-encoding; and the same with closed GOPs, where they are
+# HEVC with open GOPs (x265's default): frames stored after a keyframe are shown before it (test_frames)
 make open_gop.mkv -f lavfi -i "testsrc2=size=640x360:rate=30:duration=4" \
     -c:v libx265 -preset ultrafast -x265-params "keyint=30:min-keyint=30:open-gop=1:log-level=error:pools=none" -pix_fmt yuv420p
-make closed_gop.mkv -f lavfi -i "testsrc2=size=640x360:rate=30:duration=4" \
-    -c:v libx265 -preset ultrafast -x265-params "keyint=30:min-keyint=30:open-gop=0:log-level=error:pools=none" -pix_fmt yuv420p
 # HDR: PQ (HDR10, with a mastering display and light level) and HLG, both 10-bit BT.2020 HEVC
 hdr10="log-level=error:pools=none:master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1):max-cll=1000,300"
 make hdr_pq.mkv -f lavfi -i "testsrc2=size=640x360:rate=30:duration=2" -f lavfi -i "$(tone 500 2)" \

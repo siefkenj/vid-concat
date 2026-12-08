@@ -1,7 +1,10 @@
 """ the combine pipeline end to end: probing, per-clip parts (crop, trim, turn, stabilization, muting,
 odd names), joining, part reuse, and A/V sync. Run under a display (xvfb-run). """
+import itertools
 import json
+import math
 import os
+import random
 import shutil
 import subprocess
 import time
@@ -199,6 +202,43 @@ if caps.stab_method == "vidstab":
     unpadded = gray_frames("vidstabtransform=input={}:relative=0:smoothing=0:crop=black".format(vc.ff_quote(still)),
                            3)[2]
     assert any(unpadded[y * W + 35] > 16 for y in range(10, H - 10, H // 7)), "vid.stab no longer blurs the edge?"
+
+    # a piece of a stabilized clip (Export Separate Clips) is stabilized as the whole is: the same analysis,
+    # and the whole's moves from the piece's first frame on (not smoothed and zoomed on its own)
+    piece = sh.snapshot()
+    piece.trim_in = 2.0
+    s30 = vc.RenderSettings(640, 360, Fraction(30), ext=".mkv")
+    whole_p, piece_p = vc.part_spec(caps, sh, s30, parts_dir), vc.part_spec(caps, piece, s30, parts_dir, whole=sh)
+    assert piece_p["analysis"]["key"] == whole_p["analysis"]["key"] and piece_p["moves"]["first"] == 30, \
+        (piece_p["analysis"]["key"], piece_p["moves"]["first"])
+    read_moves = lambda m: [line.split()[1:] for line in open(vc.write_stab_moves(caps, m, vc.Job()))
+                            if not line.startswith("#")]
+    whole_m, piece_m = read_moves(whole_p["moves"]), read_moves(piece_p["moves"])
+    assert piece_m == whole_m[30:] and len(piece_m) > 50, (len(piece_m), len(whole_m))
+
+# the camera path's smoothing (smooth_path) is vid.stab's gaussian: exactly at small smoothings, and within a
+# small fraction of a pixel of it at large ones, where it is worked out exactly only every few frames
+def exact_smooth(cols, mu):
+    n, sig2 = len(cols[0]), (mu / 2.0) ** 2
+    ker = [math.exp(-((k - mu) ** 2) / sig2) for k in range(2 * mu + 1)]
+    out = [[0.0] * n for _ in cols]
+    for i in range(n):
+        lo, hi = max(0, i - mu), min(n, i + mu + 1)
+        kk = ker[lo - i + mu:hi - i + mu]
+        for col, o in zip(cols, out):
+            o[i] = sum(map(float.__mul__, kk, col[lo:hi])) / sum(kk)
+    return out
+
+
+rng = random.Random(3)  # shake of a few px a frame, a jolt now and then
+shake = [(rng.gauss(0, 3) + (40 if i % 997 == 0 else 0), rng.gauss(0, 3), rng.gauss(0, 0.002)) for i in range(4000)]
+path = [list(itertools.accumulate(m[k] for m in shake)) for k in range(3)]
+for mu in (20, 170, 400):
+    err = max(abs(x - y) for ca, cb in zip(vc.smooth_path(path, mu), exact_smooth(path, mu)) for x, y in zip(ca, cb))
+    print("  smoothing {}: within {:.4f} px of vid.stab's".format(mu, err))
+    assert err < (1e-9 if mu < 32 else 0.05), (mu, err)
+assert all(abs(x - y) < 1e-3 for x, y in zip(vc.smooth_path([[1.0, 2.0]], 50)[0],  # shorter than the window
+                                            exact_smooth([[1.0, 2.0]], 50)[0]))
 
 # HDR: kept when every clip is the same kind of HDR, otherwise all made SDR; pictures are always SDR
 def video_color(path):

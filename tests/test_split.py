@@ -1,6 +1,5 @@
-""" splitting: finding the cuts, proposing where to split, and cutting exactly (re-encoded) or at
-keyframes (copied). Run under a display (xvfb-run). """
-import glob
+""" splitting: finding the cuts and proposing where to split (the pieces are saved as Export Video saves a
+clip: test_pipeline). Run under a display (xvfb-run). """
 import os
 import shutil
 import subprocess
@@ -43,61 +42,17 @@ print("cuts", cuts)
 # the "life" scene changes a lot right after its cut; the shortest-piece rule keeps just the cut
 assert [round(t, 2) for t, s in cuts] == [3.0, 5.5, 7.5], cuts
 
-# exact (re-encoded): pieces 1 and 2 in one stretch, piece 3 left out, piece 4 alone (made-up cut at 8.5)
-eps = 0.25 / 30
-s = vc.RenderSettings(640, 360, vc.Fraction(30), crf=23, preset="ultrafast", ext=".mkv")
-
-
-def run(stretch, at_end, inner, tag):
-    pattern = os.path.join(OUT, tag + "-%04d.mkv")
-    cmd = vc.split_command(caps, src, stretch, at_end, inner, s, pattern, eps)
-    vc.Job().run_progress(cmd, stretch[1] - stretch[0], lambda f: None)
-    return sorted(glob.glob(os.path.join(OUT, tag + "-*.mkv")))
-
-
-made = run((0.0, 5.5), False, [3.0], "r1") + run((7.5, 10.0), True, [8.5], "r2")
-counts = [frames(f) for f in made]
-print("exact:", counts)
-assert counts == [90, 75, 30, 45], counts
-
-# exact into .mp4 too (the segment muxer behaves differently there)
-s4 = vc.RenderSettings(640, 360, vc.Fraction(30), crf=23, preset="ultrafast", ext=".mp4")
-pattern = os.path.join(OUT, "m-%04d.mp4")
-vc.Job().run_progress(vc.split_command(caps, src, (0.0, 10.0), True, [3.0, 5.5, 7.5], s4, pattern, eps), 10,
-                      lambda f: None)
-counts = [frames(f) for f in sorted(glob.glob(os.path.join(OUT, "m-*.mp4")))]
-print("exact mp4:", counts)
-assert counts == [90, 75, 60, 75], counts
-
-# a stretch not starting at 0 (a trimmed part, or after a piece left out), into .mp4 with B-frames: no cut lost
-s4m = vc.RenderSettings(640, 360, vc.Fraction(30), crf=23, preset="medium", ext=".mp4")
-pattern = os.path.join(OUT, "b-%04d.mp4")
-vc.Job().run_progress(vc.split_command(caps, src, (2.0, 9.0), False, [3.0, 5.5, 7.5], s4m, pattern, eps), 7,
-                      lambda f: None)
-counts = [frames(f) for f in sorted(glob.glob(os.path.join(OUT, "b-*.mp4")))]
-print("exact mp4 from 2 s:", counts)
-assert counts == [30, 75, 60, 45], counts
-
-# copied (no re-encoding): each piece starts on a keyframe, and has exactly its own frames
-key_pieces = list(zip(keys, keys[1:] + [10.0]))
-counts = []
-for i, piece in enumerate(key_pieces):
-    out = os.path.join(OUT, "c-{:04d}.mp4".format(i + 1))
-    n = sum(1 for t in times if piece[0] - eps <= t < piece[1] - eps)
-    cmd = vc.copy_split_command(caps, src, piece, i == len(key_pieces) - 1, out, eps, n)
-    vc.Job().run_progress(cmd, piece[1] - piece[0], lambda f: None)
-    counts.append((n, frames(out)))
-print("copied (expected, got):", counts)
-assert all(a == b for a, b in counts), counts
-assert sum(b for a, b in counts) == total
-
-# open GOPs: a keyframe whose GOP is open is no clean place to cut without re-encoding
-for name, clean in (("open_gop.mkv", False), ("closed_gop.mkv", True)):
-    g = vc.probe_file(caps, vctest.media(name), vc.Job())
-    g['path'] = vctest.media(name)
-    found = vc.gop_check(caps, g, [1.0, 2.0, 3.0], vc.Job(), 0.25 / 30)
-    print(name, found)
-    assert all(v is clean for v in found.values()), found
+# a piece's thumbnail (and Auto-Crop's frames) come from the piece, also when it has no keyframe of its own:
+# not the next keyframe after it, nor the video's first one
+for lo, hi in ((3.6, 5.4), (8.0, None)):
+    t = lo + 0.18
+    fast = vc.extract_rgb(caps, src['path'], src['video_index'], t, 64, 36, vc.Job(), accurate=False, kept=(lo, hi))
+    exact = vc.extract_rgb(caps, src['path'], src['video_index'], t, 64, 36, vc.Job())
+    unkept = vc.extract_rgb(caps, src['path'], src['video_index'], t, 64, 36, vc.Job(), accurate=False)
+    assert fast == exact != unkept, ("piece", lo, hi)
+# a piece with a keyframe in it still gets the quick one
+fast = vc.extract_rgb(caps, src['path'], src['video_index'], 5.0, 64, 36, vc.Job(), accurate=False, kept=(4.0, 7.0))
+assert fast == vc.extract_rgb(caps, src['path'], src['video_index'], 5.5, 64, 36, vc.Job())
 
 # the analysis' store: the graph's bins, and the cap on pictures (the weakest go first)
 d = vc.SplitData(100)
