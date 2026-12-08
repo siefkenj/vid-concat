@@ -121,6 +121,8 @@ def render(s, out, preview=False):
             vc.run_stab_analysis(caps, p["analysis"], vc.Job(), lambda f: None)
             n = sum(1 for line in open(p["analysis"]["trf"]) if line.startswith("Frame"))
             assert 80 <= n <= 100, "the analysis should cover just the kept 3 s (~90 frames), not {}".format(n)
+        if p["moves"]:
+            vc.write_stab_moves(caps, p["moves"], vc.Job())
         cmd = p["cmd"][:-1] + [p["out"] + ".tmp.mkv"]
         vc.Job().run_progress(cmd, p["duration"], lambda f: None)
         os.replace(p["out"] + ".tmp.mkv", p["out"])
@@ -156,6 +158,47 @@ render(vc.RenderSettings(w, h, fps, ext=".mp4"), os.path.join(out_dir, "preview.
 if "libvpx-vp9" in caps.encoders and "libopus" in caps.encoders:
     render(vc.RenderSettings(640, 360, fps, crf=30, ext=".webm"), os.path.join(out_dir, "small.webm"))
 
+
+# vid.stab: the saved video is made with the moves the stabilized view draws (stab_path), and those are the
+# moves vid.stab's own smoothing makes; with black edges, the edge is clean (not vid.stab's 10 px blur)
+if caps.stab_method == "vidstab":
+    def gray_frames(vf, n=None):
+        cmd = (["ffmpeg", "-v", "error"] + vc.seek_args(*vc.clip_range(sh)) + ["-i", sh.path, "-vf",
+               "setpts=PTS-STARTPTS," + vf + ",format=gray"] + (["-frames:v", str(n)] if n else [])
+               + ["-f", "rawvideo", "-"])
+        raw = subprocess.run(cmd, capture_output=True, check=True).stdout
+        size = sh.width * sh.height
+        return [raw[i * size:(i + 1) * size] for i in range(len(raw) // size)]
+
+    spec = vc.stab_analysis_spec(sh)
+    W, H = sh.width, sh.height
+    for zoom_mode, zoom in (("none", 0), ("auto", 0), ("none", 5)):
+        st = dict(sh.stab, smoothing=20, zoom_mode=zoom_mode, zoom=zoom, edges="keep")
+        moves = {'trf': spec['trf'], 'stab': st, 'width': W, 'height': H,
+                 'file': os.path.join(WORK, "{}-{}.moves".format(zoom_mode, zoom))}
+        vc.write_stab_moves(caps, moves, vc.Job())
+        ours = gray_frames(vc.stab_filter("vidstab", st, moves['file']))
+        theirs = gray_frames("vidstabtransform=input={}:smoothing=20:optzoom={}:zoom={}:crop=keep:interpol=bicubic"
+                             .format(vc.ff_quote(spec['trf']), {"none": 0, "auto": 1}[zoom_mode], zoom))
+        assert len(ours) == len(theirs) > 80, (len(ours), len(theirs))
+        inner = [y * W + x for y in range(H // 5, H * 4 // 5, 3) for x in range(W // 5, W * 4 // 5, 3)]
+        worst = max(sum(abs(a[i] - b[i]) for i in inner) / len(inner) for a, b in zip(ours, theirs))
+        print("vid.stab with our moves ({} zoom {}): within {:.2f} grey levels of its own".format(zoom_mode, zoom,
+                                                                                                   worst))
+        assert worst < 0.5, (zoom_mode, zoom, worst)
+    # a frame moved 40 px right: black up to the picture, which starts at once (vid.stab alone fades it in)
+    still = os.path.join(WORK, "right40.moves")
+    with open(still, "w") as f:
+        f.writelines("{} 40 0 0 0 0\n".format(i) for i in range(200))
+    plain = gray_frames("null", 3)[2]
+    moved = gray_frames(vc.stab_filter("vidstab", dict(sh.stab, edges="black"), still), 3)[2]
+    for y in range(10, H - 10, H // 7):
+        r, src = moved[y * W:(y + 1) * W], plain[y * W:(y + 1) * W]
+        assert max(r[:40]) <= 16, ("not black left of the picture", y, list(r[30:42]))
+        assert all(abs(r[x] - src[x - 40]) <= 2 for x in range(40, 60)), ("the picture's edge isn't kept", y)
+    unpadded = gray_frames("vidstabtransform=input={}:relative=0:smoothing=0:crop=black".format(vc.ff_quote(still)),
+                           3)[2]
+    assert any(unpadded[y * W + 35] > 16 for y in range(10, H - 10, H // 7)), "vid.stab no longer blurs the edge?"
 
 # HDR: kept when every clip is the same kind of HDR, otherwise all made SDR; pictures are always SDR
 def video_color(path):

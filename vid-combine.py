@@ -74,8 +74,11 @@ from fractions import Fraction
 
 APP_NAME = "Vid Combine"
 APP_ID = "io.github.vidcombine.CombineVideos"
-VERSION = "2.28"  # a minor bump for every change
+VERSION = "2.36"  # a minor bump for every change
 TITLE = "{} ({})".format(APP_NAME, VERSION)  # the main window's title
+# the output sizes offered after the clips' own (in the Auto menu): a few landscape, a few portrait
+COMMON_SIZES = [(3840, 2160, "4K"), (1920, 1080, "1080p"), (1280, 720, "720p"),
+                (1080, 1920, "1080p portrait"), (720, 1280, "720p portrait")]
 # nothing is kept here any more (everything temporary is in RAM, see session_dir, and messages go to the
 # console); earlier versions left a log and temporary files, which are removed at start-up
 OLD_CACHE_DIR = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "vid-combine")
@@ -331,9 +334,9 @@ class Job:
                 self._procs.remove(p)
         _forget(p)
 
-    def run(self, cmd, timeout=None, background=False):
-        """ run cmd and return (stdout bytes, stderr text); raise UserError on failure """
-        p = self.popen(cmd, background, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    def run(self, cmd, timeout=None, background=False, cwd=None):
+        """ run cmd (in the folder cwd) and return (stdout bytes, stderr text); raise UserError on failure """
+        p = self.popen(cmd, background, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd)
         try:
             out, err = p.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
@@ -1250,11 +1253,21 @@ DEFAULT_STAB = {
     'enabled': False,
     'shakiness': 5,       # 1-10: how shaky the footage is (analysis)
     'accuracy': 15,       # 1-15: accuracy of the motion detection (analysis)
-    'smoothing': 15,      # frames before and after used to smooth the camera path
-    'zoom_mode': 'auto',  # auto: zoom just enough to hide edges; adaptive; none
+    'smoothing': 170,     # frames before and after used to smooth the camera path (at 30 fps: see
+                          # default_smoothing)
+    'zoom_mode': 'none',  # none; auto: zoom just enough to hide edges; adaptive
     'zoom': 0,            # extra zoom in percent
-    'edges': 'keep',      # keep: fill with the previous frame; black
+    'edges': 'black',     # black; keep: fill with the previous frame
 }
+
+
+def default_smoothing(fps):
+    """ a new clip's smoothing: DEFAULT_STAB's at 30 fps, and as many seconds at another frame rate. It counts
+    frames, so the picture's size doesn't come into it. 170 smooths as much as OpenShot's window of 100: its
+    window averages ±N frames evenly, where vid.stab's gaussian over ±N has most of its weight within ±N/3, so
+    the two let through camera swings of the same speed (half power at about 15 s at 30 fps) at vid.stab ≈ 1.7
+    × OpenShot. """
+    return max(1, int(round(DEFAULT_STAB['smoothing'] * float(fps or 30) / 30)))
 
 
 class ClipEvent(enum.Enum):
@@ -1360,6 +1373,8 @@ class Clip:
     def apply_probe(self, info):
         self.info = FileInfo(**info)
         self.state = 'ok'
+        if self.stab['smoothing'] == DEFAULT_STAB['smoothing'] and not self.is_image:
+            self.stab['smoothing'] = default_smoothing(self.fps)  # (not one chosen already)
 
     def duplicate(self):
         """ another clip of the same file: the same file info (it is shared) and a copy of the edits.
@@ -1655,26 +1670,171 @@ def run_stab_analysis(caps, spec, job, on_progress):
         return spec['trf']
 
 
-def stab_filter(method, stab, trf):
+STAB_PAD = 8  # black added around a frame before vidstabtransform moves it, so the empty edge is clean
+
+
+def stab_filter(method, stab, moves=None):
+    """ the filters that stabilize a clip. With vid.stab, `moves` is the file of each frame's move
+    (write_stab_moves): the moves the stabilized view draws, which vidstabtransform makes as they are
+    (relative=0 and smoothing=0: no smoothing or zoom of its own). Two things are worked around:
+    - `copy` hands vidstabtransform a frame of its own each time. vid.stab before 2026-07 (all its
+      releases) remembers the decoder's frame when it can't change a frame in place, and later copies a
+      frame into it when it can: the decoder's next frames are made from the damaged one, which shows as
+      smeared blocks that grow until the next keyframe. ffmpeg's filter avoids that only since 2026-11
+      (master since 2026-04); a frame that is always writable makes every frame go the in-place way.
+    - With black edges, vid.stab blurs the frame's edge pixels 10 px out into the black (fixed in its
+      code): a black border added first (and cut off after) is what gets blurred, so the edge is crisp. """
     if method == "vidstab":
-        optzoom = {"auto": 1, "adaptive": 2, "none": 0}[stab['zoom_mode']]
-        return ("vidstabtransform=input={}:smoothing={}:optzoom={}:zoom={}:crop={}:interpol=bicubic"
-                .format(ff_quote(trf), int(stab['smoothing']), optzoom, stab['zoom'], stab['edges']))
+        move = ("vidstabtransform=input={}:relative=0:smoothing=0:optzoom=0:zoom=0:crop={}:interpol=bicubic"
+                .format(ff_quote(moves), stab['edges']))
+        if stab['edges'] == 'black':
+            move = "pad=iw+{d}:ih+{d}:{p}:{p}:black,{m},crop=iw-{d}:ih-{d}:{p}:{p}".format(
+                d=2 * STAB_PAD, p=STAB_PAD, m=move)
+        return "copy," + move
     if method == "deshake":
         return "deshake=edge={}".format("blank" if stab['edges'] == 'black' else "mirror")
     return None
 
 
-def proxy_size(clip, max_h=720):
+_motions = collections.OrderedDict()  # (motion data file, width, height) -> stab_motions()
+_motions_lock = threading.Lock()
+
+
+def stab_motions(caps, trf, w, h, job):
+    """ the camera's motion from each frame to the next, [(x, y, angle, zoom)] (pixels, radians, %), as
+    vidstabtransform works it out from the analysis (trf) of w x h frames: it writes them to the file
+    global_motions.trf in the folder it runs in, when asked to (debug), before it sees a frame """
+    key = (trf, w, h)
+    with _motions_lock:
+        if key in _motions:
+            _motions.move_to_end(key)
+            return _motions[key]
+    folder = tempfile.mkdtemp(prefix="motions-", dir=session_dir("stab"))
+    try:
+        job.run([caps.ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+                 "color=size={}x{}:rate=30".format(w, h), "-vf",
+                 "format=yuv420p,vidstabtransform=input={}:debug=1".format(ff_quote(trf)), "-frames:v", "1",
+                 "-f", "null", "-"], timeout=120, background=True, cwd=folder)
+        motions = []
+        try:
+            with open(os.path.join(folder, "global_motions.trf")) as f:
+                for line in f:
+                    parts = line.split()
+                    if len(parts) >= 5 and not line.startswith("#"):
+                        motions.append(tuple(float(v) for v in parts[1:5]))
+        except (OSError, ValueError) as e:
+            raise UserError("This ffmpeg's vid.stab doesn't tell the camera's motion ({}).".format(e))
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+    with _motions_lock:
+        _motions[key] = motions
+        while len(_motions) > 8:
+            _motions.popitem(last=False)
+    return motions
+
+
+def stab_path(motions, stab, w, h, zoom_speed=0.25):
+    """ how vidstabtransform moves each frame, [(x, y, angle, zoom)], from the camera's motions: the path they
+    add up to, less that path smoothed (a gaussian over `smoothing` frames each side), then zoomed as
+    zoom_mode and zoom say. The smoothing and the auto zoom are vid.stab's own (relative motions, the gaussian
+    path, no limits on the shift or angle); the adaptive zoom is worked out from where the frame's corners go.
+    The stabilized view draws these moves and the saved video is made with them (stab_filter), so the two
+    agree. """
+    n = len(motions)
+    if not n:
+        return []
+    # the camera's path. Not its zoom: vid.stab measures it, but ffmpeg's filter drops it (smoothZoom=0)
+    cols = [list(itertools.accumulate(m[i] for m in motions)) for i in range(3)] + [[0.0] * n]
+    mu = max(0, int(stab['smoothing']))
+    if mu:
+        sig2 = (mu / 2.0) ** 2
+        ker = [math.exp(-((k - mu) ** 2) / sig2) for k in range(2 * mu + 1)]
+        smooth = [[0.0] * n for _ in range(4)]
+        for i in range(n):
+            lo, hi = max(0, i - mu), min(n, i + mu + 1)
+            kk = ker[lo - i + mu:hi - i + mu]
+            ws = sum(kk)
+            for col, out in zip(cols, smooth):
+                out[i] = sum(map(float.__mul__, kk, col[lo:hi])) / ws
+        ts = [[cols[c][i] - smooth[c][i] for c in range(4)] for i in range(n)]
+    else:
+        ts = [[cols[c][i] for c in range(4)] for i in range(n)]
+    extra = float(stab['zoom'])
+    if stab['zoom_mode'] == 'auto' and n > 1:  # one zoom for the whole clip, enough for all but 1 % of frames
+        cut = int(n * 0.01)
+        xs, ys = sorted(t[0] for t in ts), sorted(t[1] for t in ts)
+        extra += 100 * max(2 * max(xs[n - cut - 1], abs(xs[cut])) / w, 2 * max(ys[n - cut - 1], abs(ys[cut])) / h)
+        extra = max(-60.0, min(60.0, extra))  # as vid.stab limits it
+    elif stab['zoom_mode'] == 'adaptive' and n > 1:  # each frame's, changing by zoom_speed % a frame at most
+        zooms = [stab_required_zoom(t, w, h) for t in ts]
+        for i in range(n - 1):
+            zooms[i + 1] = max(zooms[i + 1], zooms[i] - zoom_speed)
+        for i in range(n - 1, 0, -1):
+            zooms[i - 1] = max(zooms[i - 1], zooms[i] - zoom_speed)
+        for t, z in zip(ts, zooms):
+            t[3] = max(t[3], z)
+    for t in ts:
+        t[3] = min(90.0, t[3] + extra)  # (at 100 % the picture would shrink to nothing)
+    return [tuple(t) for t in ts]
+
+
+def stab_required_zoom(t, w, h):
+    """ the zoom (%) that leaves no empty edge in a w x h frame moved by t (x, y, angle, zoom) """
+    x, y, a = t[0], t[1], t[2]
+    cx, cy = w / 2.0, h / 2.0
+    ca, sa = math.cos(-a), math.sin(-a)
+    zm = float("inf")
+    for dx, dy in ((-cx, -cy), (cx, -cy), (-cx, cy), (cx, cy)):  # each corner, as taken from the frame
+        for v, o, size in ((ca * dx + sa * dy, cx - x, w), (-sa * dx + ca * dy, cy - y, h)):
+            if v > 1e-9:
+                zm = min(zm, (size - o) / v)
+            elif v < -1e-9:
+                zm = min(zm, -o / v)
+    return 100.0 * (1.0 - zm)
+
+
+def stab_moves_spec(clip, analysis):
+    """ the file of each frame's move that stabilizing the clip with vid.stab takes (stab_filter); the
+    moves follow from the analysis and the smoothing and zoom, and are made by write_stab_moves """
+    st = clip.stab
+    keep = {k: st[k] for k in ('smoothing', 'zoom_mode', 'zoom')}
+    key = hashlib.sha1("m1|{}|{}|{}|{}|{}|{}".format(analysis['key'], keep['smoothing'], keep['zoom_mode'],
+                                                     keep['zoom'], clip.width, clip.height).encode()).hexdigest()
+    return {'trf': analysis['trf'], 'stab': keep, 'width': clip.width, 'height': clip.height,
+            'file': os.path.join(session_dir("stab"), key + ".moves")}
+
+
+def write_stab_moves(caps, spec, job):
+    """ write the moves (after the analysis): stab_path's, in vid.stab's plain transforms format
+    (frame, x, y, angle, zoom, extra), which vidstabtransform reads when the file isn't an analysis """
+    if os.path.exists(spec['file']):
+        return spec['file']
+    w, h = spec['width'], spec['height']
+    moves = stab_path(stab_motions(caps, spec['trf'], w, h, job), spec['stab'], w, h) or [(0.0, 0.0, 0.0, 0.0)]
+    tmp = "{}.{}.tmp".format(spec['file'], os.getpid())
+    try:
+        with open(tmp, "w") as f:
+            f.write("# each frame's move: frame x y angle zoom extra\n")
+            for i, (x, y, a, z) in enumerate(moves):
+                f.write("{} {:.6f} {:.6f} {:.9f} {:.6f} 0\n".format(i, x, y, a, z))
+        os.replace(tmp, spec['file'])
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+    return spec['file']
+
+
+def proxy_size(clip, max_h=360):
     h = min(clip.height, max_h)
     h -= h % 2
     return round_up_even(h * clip.width * clip.sar / clip.height), h
 
 
 def proxy_spec(caps, clip):
-    """ the stabilized low-res preview of the kept part of a clip (the crop is drawn on top, not baked in) """
+    """ the stabilized low-res preview of the kept part of a clip (the crop is drawn on top, not baked in),
+    with deshake (vid.stab's is drawn as it plays: App._request_live) """
     method = caps.stab_method
-    analysis = stab_analysis_spec(clip) if method == "vidstab" else None
+    analysis = None
     st = clip.stab
     start, length = clip_range(clip)
     sdr = sdr_filter(clip.color) if needs_sdr(caps, clip.color, None) else None
@@ -1691,9 +1851,8 @@ def proxy_spec(caps, clip):
 def render_proxy(caps, spec, job, on_progress):
     if os.path.exists(spec['out']):
         return spec['out']
-    trf = spec['analysis'] and spec['analysis']['trf']
     # HDR is made SDR first: the stabilizers only work in 8 bits, too few for HDR without banding
-    vf = ",".join(filter(None, ["setpts=PTS-STARTPTS", spec['sdr'], stab_filter(spec['method'], spec['stab'], trf),
+    vf = ",".join(filter(None, ["setpts=PTS-STARTPTS", spec['sdr'], stab_filter(spec['method'], spec['stab']),
                                 "scale={}:{},setsar=1,format=yuv420p".format(spec['width'], spec['height'])]))
     tmp = spec['out'] + ".{}.tmp.mp4".format(os.getpid())
     cmd = ([caps.ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-progress", "pipe:1", "-nostats"]
@@ -2067,6 +2226,7 @@ def part_spec(caps, c, s, parts_dir, preview=False):
     fps = "{}/{}".format(s.fps.numerator, s.fps.denominator)
     method = caps.stab_method if c.stab_on else None
     analysis = stab_analysis_spec(c) if method == "vidstab" else None
+    moves = stab_moves_spec(c, analysis) if analysis else None
     cmd = [caps.ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "warning", "-y", "-progress", "pipe:1", "-nostats"]
     if not c.is_image:
         cmd += seek_args(*clip_range(c))
@@ -2081,7 +2241,7 @@ def part_spec(caps, c, s, parts_dir, preview=False):
             if sdr:  # the stabilizers only work in 8 bits, too few for HDR without banding: SDR first
                 v.append(sdr)
                 sdr = None
-            v.append(stab_filter(method, c.stab, analysis and analysis['trf']))
+            v.append(stab_filter(method, c.stab, moves and moves['file']))
     if orient_filter(c.orient):
         v.append(orient_filter(c.orient))
     if c.effective_crop:
@@ -2115,7 +2275,7 @@ def part_spec(caps, c, s, parts_dir, preview=False):
     key = hashlib.sha1("part1|{}|{}".format(file_identity(c.path), shlex.join(cmd[1:])).encode()).hexdigest()
     out = os.path.join(parts_dir, key + ".mkv")
     return {'clip_id': c.id, 'name': c.name, 'cmd': cmd + [out], 'out': out, 'duration': c.effective_duration,
-            'analysis': analysis}
+            'analysis': analysis, 'moves': moves}
 
 
 def estimate_part_bytes(caps, c, s, preview=False):
@@ -2878,6 +3038,11 @@ class FrameView(Gtk.Widget):
         self.paintable = None
         self.paintable_orient = (0, False)  # textures arrive turned and mirrored; a playing video is done here
         self.paintable_natural = None  # (w, h) of the video before turning, in square pixels
+        # how to move the picture shown, to show it stabilized: () -> None, or (dx, dy, degrees, scale): shifted
+        # (a fraction of its width and height), then turned and zoomed about the middle of the frame; black
+        # shows where moving it leaves the frame empty
+        self.stab_at = None
+        self.compare = False  # side by side: the picture as recorded at the left, stabilized at the right
         self.on_drag_end = None
         self._paintable_ids = []
         self.message = "Loading…"
@@ -2956,13 +3121,22 @@ class FrameView(Gtk.Widget):
 
     # ----- geometry
 
+    COMPARE_TOP = 28  # side by side: room above the pictures for what each is
+
     def _layout(self):
-        """ (x, y, scale) of the picture in the widget, or None """
+        """ (x, y, scale) of the picture in the widget, or None. Side by side, of the one at the right: the
+        stabilized picture, with the crop on it (the one at the left is only to look at) """
         W, H = self.get_width(), self.get_height()
         if not self.src_w or W < 20 or H < 20:
             return None
         m = 12
         dw = self.src_w * self.sar
+        if self.compare:
+            top = self.COMPARE_TOP
+            k = min((W - 3 * m) / (2 * dw), (H - m - top) / self.src_h)
+            if k <= 0:
+                return None
+            return (W + m) / 2, top + (H - m - top - self.src_h * k) / 2, k
         k = min((W - 2 * m) / dw, (H - 2 * m) / self.src_h)
         return (W - dw * k) / 2, (H - self.src_h * k) / 2, k
 
@@ -3187,6 +3361,26 @@ class FrameView(Gtk.Widget):
         return fx, fy, h, typed
 
     def _draw_image(self, snap, rect, nearest=False):
+        move = self.stab_at() if self.stab_at is not None and (self.paintable is not None or
+                                                               (self.texture is not None and not self.blank)) else None
+        if move is None:
+            self._draw_frame(snap, rect, nearest)
+            return
+        dx, dy, deg, scale = move
+        w, h = rect.get_width(), rect.get_height()
+        cx, cy = rect.get_x() + w / 2, rect.get_y() + h / 2
+        snap.push_clip(rect)
+        snap.append_color(C("black"), rect)
+        snap.save()
+        snap.translate(P(cx, cy))
+        snap.rotate(deg)
+        snap.scale(scale, scale)
+        snap.translate(P(dx * w - cx, dy * h - cy))
+        self._draw_frame(snap, rect, nearest)
+        snap.restore()
+        snap.pop()
+
+    def _draw_frame(self, snap, rect, nearest=False):
         # a playing video wins once it has a frame; until then keep showing the still
         if self.paintable is not None and self.paintable.get_intrinsic_width() > 0:
             w, h = rect.get_width(), rect.get_height()
@@ -3237,6 +3431,13 @@ class FrameView(Gtk.Widget):
             return
         ox, oy, k = L
         iw, ih = self.src_w * self.sar * k, self.src_h * k
+        if self.compare:  # as recorded at the left, whole (the crop is on the stabilized one)
+            lx = ox - 12 - iw
+            snap.push_clip(R(lx, oy, iw, ih))
+            self._draw_frame(snap, R(lx, oy, iw, ih))
+            snap.pop()
+            for x, text in ((lx, "Original"), (ox, "Stabilized")):
+                self._text(snap, x + 4, oy - 22, text)
         if not self.crop:
             self._draw_image(snap, R(ox, oy, iw, ih))
         else:
@@ -4012,7 +4213,7 @@ class StillFrames:
                 return
             current = self.is_current()
             exact = [f for f in c.strip.values() if f[2] and abs(f[0] - ed.position) <= self._half_frame()] \
-                if ed.mode == "original" and not current else []
+                if not ed.preview_video() and not current else []
             if exact:
                 ed.view.set_texture(exact[0][1])
                 self.showing(ed.position)  # a small picture: the sharp frame is still to be fetched
@@ -4036,7 +4237,7 @@ class StillFrames:
     def source(self):
         """ (path, stream index, width, height, clip time at its start) to take still frames from """
         c = self.ed.clip
-        if self.ed.mode == "stabilized":
+        if self.ed.preview_video():
             if c.proxy_state != 'ready':
                 return None
             p = c.proxy  # made without the turn; it is turned as frames are taken from it
@@ -4054,7 +4255,7 @@ class StillFrames:
             return None
         if c.is_image:
             return src, None
-        if ed.mode == "stabilized":
+        if ed.preview_video():
             # the stabilized preview starts at the trim start; outside the kept part show its nearest end
             return src, min(max(ed.position - src[4], 0.0), max(0.0, c.effective_duration - 0.05))
         return src, ed.position
@@ -4119,7 +4320,7 @@ class StillFrames:
         self.wanted_pos = ed.position
         self.pending = None
         caps, orient = ed.caps, c.orient
-        color = None if ed.mode == "stabilized" else c.color  # the stabilized preview is SDR
+        color = None if ed.preview_video() else c.color  # the stabilized preview is SDR
         run = None
         if k is not None:
             self._note_direction(key, k)
@@ -4193,7 +4394,7 @@ class StillFrames:
             if 0 <= k + 2 * d < len(table) and self._find(key, k + 2 * d)[0] is None:
                 ed, src = self.ed, key[0]
                 run = self._new_run(key, k)
-                color = None if ed.mode == "stabilized" else ed.clip.color
+                color = None if ed.preview_video() else ed.clip.color
                 self.worker.request(self._decoder(run, ed.caps, src[0], src[1], src[2], src[3], key[1], color))
                 return
 
@@ -4398,7 +4599,7 @@ class Player:
 
     def _start(self):
         c = self.clip
-        if self.ed.mode == "original" and not c.play_ok and self.ed.caps.ffmpeg:
+        if not self.ed.preview_video() and not c.play_ok and self.ed.caps.ffmpeg:
             # not known whether GStreamer plays this picture in real time: ffmpeg's frames start at once,
             # and GStreamer plays beside them (its sound only) until it shows it keeps up. Known not to,
             # it still plays the sound when it has no decoder for the picture (so decodes only the sound)
@@ -4496,7 +4697,7 @@ class Player:
             return
         c = self.clip
         if not m.has_video():
-            if self.media_path == c.path and self.ed.mode == "original" and not c.play_ok and self.ed.caps.ffmpeg:
+            if self.media_path == c.path and not self.ed.preview_video() and not c.play_ok and self.ed.caps.ffmpeg:
                 # GStreamer opened the file but has no decoder for its picture: it would play only the sound
                 # under a still picture, so ffmpeg's frames play it
                 if self.state == self.TRIAL:  # on trial beside them: they go on alone
@@ -4774,6 +4975,7 @@ class ClipEditor(Gtk.Box):
         self.tab = "edit"  # or "stabilize" or "split"
         self.split_tab = None  # made when first shown
         self.stab_timer = None
+        self.stab_message = None  # what the view says about the stabilized view, while it says it
         self.zoom_timer = None  # until the filmstrip of a changed trim is asked for
         # (before the widgets: setting them up can move the playhead)
         self.stills = StillFrames(self)  # the sharp frame at the playhead while it doesn't play
@@ -4789,6 +4991,7 @@ class ClipEditor(Gtk.Box):
         self.view.paintable_natural = (clip.width * float(clip.sar), clip.height)
         self.view.on_crop_changed = self._crop_from_view
         self.view.on_drag_end = self._changed  # the output size, held while dragging, catches up
+        self.view.stab_at = self._stab_move
         left.append(self.view)
         # frames for the scrub preview: time (to 0.1 s) -> texture, the middle one large, the strips small
         # the hover preview: the frame under the pointer enlarged, and strips of frames beside it. What is
@@ -4821,7 +5024,6 @@ class ClipEditor(Gtk.Box):
         name.set_markup("<b>{}</b>".format(GLib.markup_escape_text(clip.name)))
         name.set_tooltip_text(clip.path)
         top.append(name)
-        top.append(self.mode_box)
         body = Gtk.Box(vexpand=True)
         body.append(left)
         # a fixed width, so the picture doesn't jump about when clicking from clip to clip
@@ -4829,13 +5031,13 @@ class ClipEditor(Gtk.Box):
         self.side_stack.set_size_request(340, -1)
         self.side_stack.add_named(self._side_page(self._build_sidebar()), "edit")
         if not clip.is_image:
-            self.side_stack.add_named(self._side_page(self._build_stab_page()), "stabilize")
+            self.side_stack.add_named(self._build_stab_page(), "stabilize")
         body.append(self.side_stack)
         # the scrub preview lies over the whole panel, the side bar too, so its frames can be large
         content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         content.append(top)
         # a line under the title row: the side bar's scroll shade starts there, rather than seeming to come
-        # from under the Original / Stabilized buttons
+        # from under the tab buttons
         content.append(Gtk.Separator())
         content.append(body)
         overlay = Gtk.Overlay(hexpand=True, vexpand=True)
@@ -4861,6 +5063,7 @@ class ClipEditor(Gtk.Box):
             self.app.request_stab(clip, priority=1)
         if main.editor_tab != "edit" and not clip.is_image:
             self.set_tab(main.editor_tab)
+        self._apply_mode()
 
     # ----- layout
 
@@ -4892,8 +5095,9 @@ class ClipEditor(Gtk.Box):
             box.add_controller(wheel)
 
     def set_tab(self, name):
-        """ show the Edit, Stabilize or Split tab. The picture, the timeline and the Trim section are in each;
-        the Split tab shows the whole frame (no crop), as recorded (not the stabilized preview). """
+        """ show the Edit, Stabilize or Split tab. The picture, the timeline and the Trim section are in each.
+        A stabilized clip is shown stabilized in each; in the Stabilize tab, as its Preview section says.
+        The Split tab shows the whole frame (no crop). """
         if self.clip.is_image:
             name = "edit"
         split = name == "split"
@@ -4907,7 +5111,7 @@ class ClipEditor(Gtk.Box):
             self.split_slot.append(self.split_tab.strip)
             self.split_slot.append(self.split_tab.graph)
             self.side_stack.add_named(self.split_tab.page, "split")
-            self._wheel_scrolls(self.split_tab.page)
+            self._wheel_scrolls(self.split_tab.scroller)
         self.trim_box.get_parent().remove(self.trim_box)
         slot = (self.split_tab.trim_slot if split else self.stab_trim_slot if name == "stabilize"
                 else self.trim_home)
@@ -4917,9 +5121,7 @@ class ClipEditor(Gtk.Box):
         self.side_stack.set_visible_child_name(name)
         self.split_slot.set_visible(split)
         self.add_split_btn.set_visible(split)
-        self.mode_box.set_visible(not split)
         if split:
-            self.mode_orig.set_active(True)
             self.split_tab.cuts_changed()
         else:
             self.timeline.update(marks=[])
@@ -4944,20 +5146,8 @@ class ClipEditor(Gtk.Box):
                                         tooltip_text="Place a split point at this frame (S)")
         self.add_split_btn.connect("clicked", lambda *_: self.split_tab and self.split_tab.place_at_playhead())
         row.append(self.add_split_btn)
-        # Original / Stabilized; it goes in the title bar
-        box = self.mode_box = Gtk.Box()
-        box.add_css_class("linked")
-        box.add_css_class("mode-switch")
-        self.mode_orig = Gtk.ToggleButton(label="Original", active=True,
-                                          tooltip_text="Show the clip as recorded (full resolution)")
-        self.mode_stab = Gtk.ToggleButton(label="Stabilized", group=self.mode_orig,
-                                          tooltip_text="Show a low-resolution preview of the stabilized clip")
-        self.mode_orig.connect("toggled", lambda b: b.get_active() and self.set_mode("original"))
-        self.mode_stab.connect("toggled", lambda b: b.get_active() and self.set_mode("stabilized"))
-        box.append(self.mode_orig)
-        box.append(self.mode_stab)
         if c.is_image:
-            for w in (row, box, self.timeline):
+            for w in (row, self.timeline):
                 w.set_visible(False)
         return row
 
@@ -5130,12 +5320,11 @@ class ClipEditor(Gtk.Box):
             box.append(label("Cut the clip into pieces at its scene cuts, or where you choose: as clips in this "
                              "list, or as video files.", css="hint", wrap=True))
 
-            # stabilization: switched on or off here; its settings are in the Stabilize tab
-            self.stab_switches = [Gtk.Switch(sensitive=self.caps.stab_method is not None)]
-            open_stab = Gtk.Button(label="Open Stabilize Tab", tooltip_text="The stabilization settings, and "
-                                   "how far the analysis has got")
+            # stabilization: in the Stabilize tab
+            open_stab = Gtk.Button(label="Stabilize Video", tooltip_text="Steady a shaky camera: preview it, "
+                                   "and choose how")
             open_stab.connect("clicked", lambda *_: self.set_tab("stabilize"))
-            self._section(box, "Stabilize", self.stab_switches[0], end=[open_stab])
+            self._section(box, "Stabilize", end=[open_stab])
             self.stab_summary = label("", css="hint", wrap=True)
             box.append(self.stab_summary)
 
@@ -5149,7 +5338,9 @@ class ClipEditor(Gtk.Box):
         return box
 
     def _build_stab_page(self):
-        """ the Stabilize tab's side bar: the Trim section (moved here while it is shown), then the settings """
+        """ the Stabilize tab's side bar: the Trim section (moved here while it is shown), then the Stabilize
+        section: first the button that stabilizes the clip (or stops stabilizing it) and how it is going,
+        then its settings """
         c = self.clip
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin_start=12, margin_end=12,
                       margin_bottom=12, margin_top=6)
@@ -5157,27 +5348,35 @@ class ClipEditor(Gtk.Box):
         box.append(self.stab_trim_slot)
         self._sections = 1  # (each section below gets a line above it)
         method = self.caps.stab_method
-        self.stab_switch = Gtk.Switch(sensitive=method is not None)
-        self.stab_switches.append(self.stab_switch)
-        for sw in self.stab_switches:
-            sw.connect("notify::active", lambda sw, _p: self._stab_enable(sw.get_active()))
-        self._section(box, "Stabilize", self.stab_switch)
         if method == "vidstab":
-            box.append(label("Two passes like OpenShot: track the camera's motion, then smooth its path and "
-                             "move each frame to match. Use “Stabilized” above the picture to preview it.",
-                             css="hint", wrap=True))
+            about = ("Two passes like OpenShot: track the camera's motion, then smooth its path and move each "
+                     "frame to match.")
         elif method == "deshake":
-            box.append(label("Using ffmpeg's basic deshake filter, because this ffmpeg has no vid.stab.\n"
-                             + install_hint("vidstab"), css="hint", wrap=True, selectable=True))
+            about = ("Using ffmpeg's basic deshake filter, because this ffmpeg has no vid.stab.\n"
+                     + install_hint("vidstab"))
         else:
-            box.append(label("Not available: this ffmpeg has neither vid.stab nor deshake.\n"
-                             + install_hint("vidstab"), css="hint", wrap=True, selectable=True))
+            about = "Not available: this ffmpeg has neither vid.stab nor deshake.\n" + install_hint("vidstab")
+        self._section(box, "Stabilize", help=about if method == "vidstab" else None)
+        row = Gtk.Box(spacing=6)
+        self.stab_btn = Gtk.Button(label="Stabilize Clip", sensitive=method is not None)
+        self.stab_btn.connect("clicked", lambda *_: self._stab_toggle())
+        row.append(self.stab_btn)
+        self.stab_bar = Gtk.ProgressBar(visible=False, hexpand=True, valign=Gtk.Align.CENTER)
+        row.append(self.stab_bar)
+        box.append(row)
+        # (asking only for a narrow width, it wraps rather than widening the side bar)
+        self.stab_status = label("", css="hint", wrap=True, max_width_chars=20)
+        box.append(self.stab_status)
+        if method != "vidstab":
+            box.append(label(about, css="hint", wrap=True, selectable=True))
         g = self._grid(box)
+        g.set_margin_top(6)
         st = c.stab
-        self.smooth_spin = spin(1, 100, 1, value=st['smoothing'], width=5,
+        self.smooth_spin = spin(1, 1000, 1, value=st['smoothing'], width=5,
                                 cb=lambda: self._stab_changed())
         self.smooth_spin.set_tooltip_text("Frames before and after used to smooth the camera path. "
-                                          "Higher = steadier, but slow pans lag more.")
+                                          "Higher = steadier, but slow pans lag more. "
+                                          "OpenShot's smoothing window of N is about 1.7 × N here.")
         self.zoom_modes = ["auto", "adaptive", "none"]
         self.zoom_dd = dropdown(["Zoom to hide edges", "Adaptive zoom", "No zoom"],
                                 self.zoom_modes.index(st['zoom_mode']), cb=lambda: self._stab_changed())
@@ -5194,11 +5393,21 @@ class ClipEditor(Gtk.Box):
         for i, (name, w) in enumerate(rows):
             g.attach(label(name), 0, i, 1, 1)
             g.attach(w, 1, i, 1, 1)
-        self.stab_status = label("", css="hint", wrap=True)
-        box.append(self.stab_status)
-        self.stab_bar = Gtk.ProgressBar(visible=False)
-        box.append(self.stab_bar)
-        return box
+        self._section(box, "Preview")
+        row = Gtk.Box(css_classes=["linked", "mode-switch"], halign=Gtk.Align.START)
+        self.preview_btns = {}
+        for key, text, tip in (("original", "Original", "Show the clip as recorded"),
+                               ("stabilized", "Stabilized", "Show the clip stabilized"),
+                               ("compare", "Side by Side", "The clip as recorded at the left, stabilized at "
+                                                           "the right (with the crop)")):
+            b = Gtk.ToggleButton(label=text, tooltip_text=tip)
+            if self.preview_btns:
+                b.set_group(self.preview_btns["original"])
+            b.connect("toggled", lambda b, key=key: b.get_active() and self._preview_picked(key))
+            row.append(b)
+            self.preview_btns[key] = b
+        box.append(row)
+        return self._side_page(box)
 
     # ----- keeping the widgets in step with the clip
 
@@ -5221,14 +5430,18 @@ class ClipEditor(Gtk.Box):
                 self.trim_out_spin.set_value(self._out())
                 self.trim_reset.set_sensitive(c.trim_in > 0 or c.trim_out is not None)
                 self._show_trim_length()
-                for sw in self.stab_switches:
-                    sw.set_active(c.stab['enabled'])
+                on = c.stab['enabled']
+                self.stab_btn.set_label("Stop Stabilizing" if on else "Stabilize Clip")
+                self.stab_btn.set_tooltip_text("Use the clip as recorded, not stabilized" if on else
+                                               "Steady the camera in this clip, with the settings below")
+                if on:
+                    self.stab_btn.remove_css_class("suggested-action")
+                else:
+                    self.stab_btn.add_css_class("suggested-action")
                 for w in self.stab_controls:
-                    w.set_sensitive(c.stab['enabled'])
+                    w.set_sensitive(self.caps.stab_method is not None)
+                self._apply_mode()
                 self._update_stab_status()
-                self.mode_stab.set_sensitive(c.stab_on and self.caps.stab_method is not None)
-                if not c.stab_on and self.mode == "stabilized":
-                    self.mode_orig.set_active(True)
             self.timeline.update(duration=c.duration, trim_in=c.trim_in, trim_out=c.trim_out, position=self.position,
                                  aspect=c.vw * float(c.vsar) / c.vh, strip=c.strip,
                                  fps=float(c.fps or 30))
@@ -5237,21 +5450,34 @@ class ClipEditor(Gtk.Box):
     def _update_stab_status(self):
         c = self.clip
         bar_visible = False
-        if not c.stab_on:
-            text = ""
+        if self.caps.stab_method is None:
+            text = "Not available in this ffmpeg."
+        elif not c.stab_on:
+            text = "Not stabilized."
         elif c.stab_state == 'analyzing':
             text = "Analyzing camera motion…"
             bar_visible = True
             self.stab_bar.set_fraction(c.stab_progress)
         elif c.stab_state == 'error':
             text = "Analysis failed: {}".format(c.stab_error)
-        elif self.mode == "stabilized" and c.proxy_state == 'rendering':
+        elif self.live_stab():  # (working out how to move the frames takes a moment: no bar)
+            if c.stab_state != 'ready':
+                text = ""
+            elif c.proxy_state == 'error':
+                text = "The stabilized view failed; see the log."
+            elif not self.stab_shown():
+                text = "Clip stabilized. Shown as recorded: see Preview below."
+            else:
+                text = "Clip stabilized{}.".format(
+                    "" if c.stab['edges'] == 'black' else " (shown with black edges: the saved video fills "
+                    "them with earlier frames)")
+        elif self.stab_shown() and c.proxy_state == 'rendering':
             text = "Making the stabilized preview…"
             bar_visible = True
             self.stab_bar.set_fraction(c.proxy_progress)
         elif c.stab_state == 'ready':
-            text = ("Showing the stabilized preview (lower resolution)." if self.mode == "stabilized"
-                    else "Ready. Use “Stabilized” above the picture to preview it.")
+            text = ("Clip stabilized (shown at a lower resolution)." if self.stab_shown()
+                    else "Clip stabilized. Shown as recorded: see Preview below.")
         else:
             text = ""
         self.stab_status.set_text(text)
@@ -5260,14 +5486,26 @@ class ClipEditor(Gtk.Box):
         if self.caps.stab_method is None:
             summary = "Not available in this ffmpeg: see the Stabilize tab."
         elif not c.stab_on:
-            summary = "Steady a shaky camera. The settings are in the Stabilize tab."
+            summary = "Steady a shaky camera: smooth its path and move each frame to match."
         elif bar_visible:
             summary = "{} {}%".format(text, int(100 * (c.stab_progress if c.stab_state == 'analyzing'
                                                        else c.proxy_progress)))
         else:
-            summary = text or "On."
+            summary = "Stabilized." if c.stab_state == 'ready' else text or "Stabilized."
         self.stab_summary.set_text(summary)
-        if self.mode == "stabilized" and c.proxy_state != 'ready':
+        if self.live_stab():
+            # on the picture until it can be shown stabilized
+            msg = None
+            if self.stab_shown() and c.stab_on and self._stab_moves() is None:
+                msg = ("Analyzing camera motion… {}%".format(int(c.stab_progress * 100))
+                       if c.stab_state == 'analyzing' else "Stabilization failed; see the log."
+                       if c.stab_state == 'error' or c.proxy_state == 'error' else "Working out the stabilization…")
+            if msg is not None:
+                self.view.set_message(msg)
+            elif self.stab_message is not None and self.view.message == self.stab_message:
+                self.view.set_message("")
+            self.stab_message = msg
+        elif self.stab_shown() and c.proxy_state != 'ready':
             self.view.set_message(
                 "Analyzing camera motion… {}%".format(int(c.stab_progress * 100)) if c.stab_state == 'analyzing'
                 else "Preparing stabilized preview… {}%".format(int(c.proxy_progress * 100))
@@ -5280,11 +5518,13 @@ class ClipEditor(Gtk.Box):
         elif what is ClipEvent.STAB:
             if not self.clip.is_image:
                 self._update_stab_status()
-            if self.mode == "stabilized":
+            if self.stab_shown():
                 self._ensure_proxy()
         elif what is ClipEvent.PROXY:
             self._update_stab_status()
-            if self.mode == "stabilized" and clip.proxy_state == 'ready':
+            if self.live_stab():
+                self.view.queue_draw()  # (the frames are moved as they are drawn)
+            elif self.stab_shown() and clip.proxy_state == 'ready':
                 self.player.release()
                 self.stills.request(force=True)
         elif what is ClipEvent.THUMB and self.view.texture is None and self.view.paintable is None:
@@ -5530,11 +5770,12 @@ class ClipEditor(Gtk.Box):
 
     # ----- stabilization
 
-    def _stab_enable(self, on):
-        """ a Stabilize switch (in the Edit tab or the Stabilize tab) was flipped """
-        if self.updating:
-            return
+    def _stab_toggle(self):
+        """ Stabilize Clip / Stop Stabilizing: stabilized, the clip is shown so """
+        on = not self.clip.stab['enabled']
         self.clip.stab['enabled'] = on
+        if on and self.main.stab_preview == "original":
+            self.main.stab_preview = "stabilized"  # (to see what it does)
         self._stab_changed()
 
     def _stab_changed(self):
@@ -5556,14 +5797,14 @@ class ClipEditor(Gtk.Box):
         """ wait until the values stop changing before starting new work """
         if self.stab_timer:
             GLib.source_remove(self.stab_timer)
-        self.stab_timer = GLib.timeout_add(600, self._stab_settled)
+        self.stab_timer = GLib.timeout_add(300, self._stab_settled)
 
     def _stab_settled(self):
         self.stab_timer = None
         c = self.clip
         if c.stab_on:
             self.app.request_stab(c, priority=1)
-            if self.mode == "stabilized":
+            if self.stab_shown():
                 self._ensure_proxy()
         else:
             self.app.cancel_stab(c)
@@ -5576,12 +5817,56 @@ class ClipEditor(Gtk.Box):
             self.player.release()  # it was playing an out-of-date preview
         self._update_stab_status()
 
+    def stab_shown(self):
+        """ is the picture shown stabilized (alone, or beside the clip as recorded)? """
+        return self.mode != "original"
+
+    def _preview_picked(self, key):
+        if self.updating:
+            return
+        self.main.stab_preview = key
+        self._apply_mode()
+
+    def _apply_mode(self):
+        """ show a stabilized clip stabilized, in every tab; in the Stabilize tab, as its Preview section
+        says: as recorded, stabilized, or both side by side """
+        c = self.clip
+        on = c.stab_on and self.caps.stab_method is not None
+        mode = "original"
+        if on:
+            mode = self.main.stab_preview if self.tab == "stabilize" else "stabilized"
+            if mode == "compare" and not self.live_stab():
+                mode = "stabilized"  # (deshake's small stabilized video can't play beside the clip)
+        self.set_mode(mode)
+        if c.is_image:
+            return
+        with self.updating:
+            self.preview_btns[mode].set_active(True)
+        btns = self.preview_btns
+        btns["stabilized"].set_sensitive(on)
+        btns["compare"].set_sensitive(on and self.live_stab())
+        why = ("Not available in this ffmpeg" if self.caps.stab_method is None else
+               "Stabilize the clip first" if not on else
+               "Not with ffmpeg's deshake filter (this ffmpeg has no vid.stab)")
+        btns["stabilized"].set_tooltip_text("Show the clip stabilized" if on else why)
+        btns["compare"].set_tooltip_text("The clip as recorded at the left, stabilized at the right (with the crop)"
+                                         if btns["compare"].get_sensitive() else why)
+
     def set_mode(self, mode):
+        """ "original", "stabilized", or "compare" (both side by side) """
         if mode == self.mode:
             return
         self.mode = mode
+        self.view.compare = mode == "compare"
+        self.view.queue_draw()
+        if self.live_stab():  # the same frames, only drawn moved: playing and the still carry on
+            if mode != "original":
+                self._ensure_proxy()
+            else:
+                self._update_stab_status()
+            return
         self.player.release()
-        if mode == "stabilized":
+        if mode != "original":
             self._ensure_proxy()
         self.view.set_message("" if mode == "original" else self.view.message)
         self.stills.request(force=True)
@@ -5719,7 +6004,7 @@ class ClipEditor(Gtk.Box):
             self.stills.moved()
 
     def _outside_kept_part(self):
-        return self.mode == "stabilized" and not (self.clip.trim_in <= self.position <= self._out())
+        return self.preview_video() and not (self.clip.trim_in <= self.position <= self._out())
 
     def update_outside_message(self):
         self.view.set_message("Outside the kept part: the stabilized preview only covers the trimmed clip"
@@ -5727,10 +6012,61 @@ class ClipEditor(Gtk.Box):
 
     # ----- what the player and the stills use
 
+    def live_stab(self):
+        """ is the stabilized view the clip's own frames, moved as they are drawn (vid.stab), rather than a
+        small stabilized video made of it (deshake)? """
+        return self.caps.stab_method == "vidstab"
+
+    def preview_video(self):
+        """ is a small stabilized video shown and played, rather than the clip? """
+        return self.stab_shown() and not self.live_stab()
+
+    def _stab_moves(self):
+        """ how vid.stab moves each frame, for the stabilized view (None while not known) """
+        p = self.clip.proxy
+        return p if p and p.get('live') else None
+
+    def _stab_move(self):
+        """ for the view (FrameView.stab_at): how to move the picture in it, to show it stabilized. Its frame
+        is the one playing, or the still's. vid.stab takes the picture at p (from the frame's middle) from
+        zoom * turn(angle) p - (x, y), so moves it by (x, y), then turns it by -angle and enlarges it by 1 / zoom.
+        That is the frame as recorded; the view's picture is turned and mirrored, so the move is too. """
+        c = self.clip
+        if not self.stab_shown() or not c.stab_on or not self.live_stab():
+            return None
+        p = self._stab_moves()
+        if p is None:
+            return None
+        v = self.view
+        if v.paintable is not None and v.paintable.get_intrinsic_width() > 0:
+            t = v.paintable.get_timestamp() / 1e6  # (it plays the clip itself: its time is the clip's)
+        else:
+            t = self.stills.shown_pos
+        if t is None:
+            return None
+        fps, table = self._frame_times()
+        moves = p['live']
+        # the frame shown at t: the last one starting by then (a played frame's time may be a little past its
+        # start). The moves start with the first frame from the analysis' start on.
+        if table is not None and len(table):
+            k = bisect.bisect_right(table.times, t + 1e-4) - 1 - table.at(p['start'])
+        else:
+            k = int(math.floor(t * fps + 1e-3)) - frame_at(p['start'], fps)
+        x, y, a, z = moves[min(max(k, 0), len(moves) - 1)]
+        turn, mirror = c.orient
+        r = math.radians(turn)
+        sar = float(c.sar)
+        ux, uy = x * sar, y  # in square pixels
+        dx, dy = ux * math.cos(r) - uy * math.sin(r), ux * math.sin(r) + uy * math.cos(r)
+        if mirror:
+            dx = -dx
+        sw, sh = rotated_size(c.width * sar, c.height, c.rotate)
+        return dx / sw, dy / sh, math.degrees(a if mirror else -a), 1.0 / max(0.05, 1.0 - z / 100.0)
+
     def media_source(self):
         """ (path, clip time at its start) of what GStreamer plays: the clip, or its stabilized preview
         (None while that isn't ready) """
-        if self.mode == "stabilized":
+        if self.preview_video():
             if self.clip.proxy_state != 'ready':
                 return None
             return self.clip.proxy['path'], self.clip.proxy['start']
@@ -6051,7 +6387,7 @@ class ClipRow(Gtk.ListBoxRow):
             badges.append("stabilized" + state)
         if c.muted and c.has_audio:
             badges.append("muted")
-        self.badges.set_text(" · ".join(badges))
+        self.badges.set_text("\n".join(badges))  # one a line
         self.badges.set_visible(bool(badges))
         self.stab_spinner.set_visible(c.stab_on and c.stab_state == 'analyzing')
         self.stab_spinner.set_spinning(c.stab_on and c.stab_state == 'analyzing')
@@ -6077,13 +6413,14 @@ class MainWindow(Gtk.ApplicationWindow):
         self.rows = {}
         self.panel = None  # the ClipEditor of the selected clip
         self.editor_tab = "edit"  # the panel's tab: "edit", or "split" (kept from clip to clip)
+        self.stab_preview = "stabilized"  # the Stabilize tab's Preview: "original", "stabilized" or "compare"
         self.split_states = {}  # clip id -> SplitState, once its Split tab has been shown
         self.pending_split = None  # a video being added, to show in the Split tab once it has been read
         self.force_close = False
         self.thumb_timers = {}
         self.reordering = False
         self.changed_timer = None
-        self.sizes_shown = None  # the sizes in the "Sizes in clips" menu, so it is rebuilt only when they change
+        self.sizes_shown = None  # the clips' sizes in the Auto menu, so it is rebuilt only when they change
         self.mute_all = False
         self.size_auto = self.fps_auto = self.name_auto = self.dir_auto = True
         self.out_dir = None
@@ -6263,6 +6600,11 @@ class MainWindow(Gtk.ApplicationWindow):
 
         g.attach(label("Size"), 0, 1, 1, 1)
         size = Gtk.Box(spacing=4)
+        self.sizes_btn = Gtk.MenuButton(label="Auto", margin_end=4,
+                                        tooltip_text="Use the size of one of the clips, or a common size")
+        self.sizes_pop = Gtk.Popover()
+        self.sizes_btn.set_popover(self.sizes_pop)
+        size.append(self.sizes_btn)
         self.w_spin = spin(16, 16384, 2, cb=lambda: self._size_edit("w"), width=6)
         self.h_spin = spin(16, 16384, 2, cb=lambda: self._size_edit("h"), width=6)
         size.append(self.w_spin)
@@ -6272,10 +6614,6 @@ class MainWindow(Gtk.ApplicationWindow):
         self.lock_check = Gtk.CheckButton(label="Lock aspect ratio", margin_start=4)
         self.lock_check.connect("toggled", lambda *_: self._remember_aspect())
         size.append(self.lock_check)
-        self.sizes_btn = Gtk.MenuButton(label="Sizes in clips", tooltip_text="Use the size of one of the clips")
-        self.sizes_pop = Gtk.Popover()
-        self.sizes_btn.set_popover(self.sizes_pop)
-        size.append(self.sizes_btn)
         self.auto_btn = icon_button("edit-undo-symbolic", "Back to the automatic size and frame rate",
                                     self._auto_settings)
         size.append(self.auto_btn)
@@ -6947,8 +7285,11 @@ class MainWindow(Gtk.ApplicationWindow):
             if not self.caps.checked:
                 parts.append("checking ffmpeg…")
             self.status.set_text(" · ".join(parts) or "No clips yet")
-        can = bool(ok) and not waiting and self.caps.checked and self.caps.ok and self.render_job is None
+        exporting = any(st.save_job is not None for st in self.split_states.values())
+        can = bool(ok) and not waiting and self.caps.checked and self.caps.ok and self.render_job is None \
+            and not exporting
         self.combine_btn.set_sensitive(can)
+        self.combine_btn.set_tooltip_text("Not while pieces of a clip are being exported" if exporting else None)
 
     def _fill_sizes(self, ok):
         counts = {}
@@ -6959,13 +7300,22 @@ class MainWindow(Gtk.ApplicationWindow):
             return
         self.sizes_shown = counts
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-        for (w, h), n in sorted(counts.items(), key=lambda kv: -kv[1]):
-            b = Gtk.Button(label="{} × {}   ({} clip{})".format(w, h, n, "" if n == 1 else "s"))
+
+        def item(w, h, note):
+            b = Gtk.Button(label="{} × {}   ({})".format(w, h, note))
             b.add_css_class("flat")
-            b.connect("clicked", lambda _b, w=w, h=h: self._pick_size(w, h))
+            b.get_child().set_xalign(0.0)
+            b.connect("clicked", lambda _b: self._pick_size(w, h))
             box.append(b)
+        # the clips' sizes, most used first; then the common ones that aren't among them
+        for (w, h), n in sorted(counts.items(), key=lambda kv: -kv[1]):
+            item(w, h, "{} clip{}".format(n, "" if n == 1 else "s"))
         if not counts:
-            box.append(label("No clips yet"))
+            box.append(label("No clips yet", css="hint", margin_start=12, margin_top=4, margin_bottom=4))
+        box.append(Gtk.Separator(margin_top=4, margin_bottom=4))
+        for w, h, note in COMMON_SIZES:
+            if (w, h) not in counts:
+                item(w, h, note)
         self.sizes_pop.set_child(box)
 
     def _pick_size(self, w, h):
@@ -7084,9 +7434,10 @@ class MainWindow(Gtk.ApplicationWindow):
     def _ram_keep(self, parts):
         """ the temporary files still needed: this run's parts and motion data, and each clip's
         current motion data and stabilized preview (which the editor may be using) """
-        keep = {p['out'] for p in parts} | {p['analysis']['trf'] for p in parts if p['analysis']}
+        keep = ({p['out'] for p in parts} | {p['analysis']['trf'] for p in parts if p['analysis']}
+                | {p['moves']['file'] for p in parts if p['moves']})
         for c in self.clips:
-            if c.proxy:
+            if c.proxy and c.proxy.get('path'):
                 keep.add(c.proxy['path'])
             if c.state == 'ok' and c.stab_on and self.caps.stab_method == "vidstab":
                 try:
@@ -7158,6 +7509,8 @@ class MainWindow(Gtk.ApplicationWindow):
                     run_stab_analysis(self.caps, spec, job,
                                       lambda f, cid=cid: idle(self._row_status, cid,
                                                               "analyzing camera motion {}%".format(int(f * 100))))
+                if p['moves']:
+                    write_stab_moves(self.caps, p['moves'], job)
                 idle(self._render_status, ("Previewing " if preview else "Encoding ") + which + "…")
                 tmp = "{}.tmp-{}.mkv".format(p['out'][:-4], os.getpid())
                 if shutil.disk_usage(parts_dir).free < 32 * 2**20:
@@ -8078,31 +8431,19 @@ class SplitState:
         self.moved = set()    # found cuts moved elsewhere: left out where they were, and not shown there
         self.skipped = set()  # pieces not wanted, as (start, end) to the ms
         self.selected = None  # the time of the selected split point (as in cuts)
-        self.output = 0       # 0: clips in the list; 1: video files
-        stem = os.path.splitext(os.path.basename(clip.path))[0]
-        self.prefix = safe_stem(stem, "video") + "-part"
-        self.out_dir = os.path.dirname(os.path.abspath(clip.path))
-        ext = os.path.splitext(clip.path)[1].lower()
-        self.ext = ext if ext in OUTPUT_EXTS else OUTPUT_EXTS[0]
-        self.fast = False
-        self.crf = 18
-        # worked out by the cut worker: the split points [(time, kind)] as found, and as shown (in fast mode
-        # moved to keyframes: the same order, so an index is the same split point in both), and the pieces
+        # worked out by the cut worker: the split points [(time, kind)] (as shown: the same list as cuts),
+        # and the pieces between them
         self.cuts, self.shown, self.pieces = [], [], []
-        self.lost = 0            # cuts that can't be made without re-encoding
-        self.start_lost = False  # fast, trimmed: no clean keyframe in the kept part to start a piece on
-        self.gop_pending = []    # keyframes the pieces need checked before a fast save
-        self.pieces_fast = False  # the pieces are worked out for saving without re-encoding
         self.compute_gen = 0
         self.recompute_timer = None
         self.cut_worker = LatestOnly("split-cuts")
-        # saving the pieces as files
+        # exporting the pieces as files
         self.save_job = None
-        self.partials = set()    # unfinished files, removed if saving stops
+        self.partials = set()    # unfinished and temporary files, removed when exporting stops
         self.result_paths = []
         self.status = {}         # piece -> how saving it is going
         self.save_fraction = 0.0
-        self.save_note = ""      # how saving went
+        self.save_note = ""      # how exporting went
         self.closing = False
         self.view = None
         self.shown_once = False  # the Split tab has shown it: the search started then, by itself
@@ -8176,10 +8517,6 @@ class SplitState:
             self.min_len = min_len
         self.schedule_recompute(60)
 
-    def fast_now(self):
-        """ the pieces are to be saved without re-encoding: that needs the keyframes a search finds """
-        return self.output == 1 and self.fast and self.searched()
-
     def schedule_recompute(self, delay):
         if self.closing:
             return
@@ -8195,61 +8532,26 @@ class SplitState:
         self.compute_gen += 1
         lo, end = self.bounds()
         params = dict(gen=self.compute_gen, threshold=self.threshold, min_len=self.min_len,
-                      manual=tuple(self.manual), off=frozenset(self.off), moved=frozenset(self.moved),
-                      fast=self.fast_now(), lo=lo, end=end,
+                      manual=tuple(self.manual), off=frozenset(self.off), moved=frozenset(self.moved), lo=lo, end=end,
                       data=self.analysis.data if self.analysis is not None else None)
         self.cut_worker.request(lambda job: self._compute(**params))
         return False
 
-    def _compute(self, gen, threshold, min_len, manual, off, moved, fast, lo, end, data):
-        """ in the cut worker: the cuts, where they really fall (keyframes in fast mode), and the pieces """
-        times, scores, keyframes, gop = data.snapshot() if data is not None else ([], [], [], {})
+    def _compute(self, gen, threshold, min_len, manual, off, moved, lo, end, data):
+        """ in the cut worker: the cuts and the pieces between them """
+        times, scores = data.snapshot()[:2] if data is not None else ([], [])
         manual = [t for t in manual if lo < t < end]
         found = propose_cuts(times, scores, threshold, min_len, end, manual, start=lo)
         cuts = sorted([(t, "off" if round(t, 3) in off else "auto") for t, s in found if round(t, 3) not in moved] +
                       [(t, "manual") for t in manual])
-        shown, pending, start = cuts, set(), lo
-        if fast:
-            # without re-encoding a piece can only start on a keyframe, and only on a clean one (not an
-            # open GOP's): each cut moves to the next such keyframe, or is lost when there is none
-            shown = []
-            for t, kind in cuts:
-                i = bisect.bisect_left(keyframes, t - 1e-6)
-                while i < len(keyframes) and gop.get(round(keyframes[i], 3)) is False:
-                    i += 1
-                if i < len(keyframes) and keyframes[i] < end:
-                    k = keyframes[i]
-                    if kind != "off" and round(k, 3) not in gop:
-                        pending.add(k)
-                    shown.append((k, kind))
-                else:
-                    shown.append((t, "off" if kind == "off" else "lost"))
-            if lo > 0:  # a trimmed start is a cut too: the first piece starts at the next clean keyframe
-                i = bisect.bisect_left(keyframes, lo - 1e-6)
-                while i < len(keyframes) and gop.get(round(keyframes[i], 3)) is False:
-                    i += 1
-                if i < len(keyframes) and keyframes[i] < end:
-                    start = keyframes[i]
-                    if round(start, 3) not in gop:
-                        pending.add(start)
-                else:
-                    start = None  # nothing in the part can be copied: no piece can start anywhere in it
-        lost = sum(1 for t, k in shown if k == "lost")
-        if start is None:
-            idle(self._cuts_ready, gen, fast, cuts, shown, [], sorted(pending), lost, True)
-            return
-        bounds = [start] + sorted({t for t, k in shown if k in ("auto", "manual") and start < t < end}) + [end]
+        bounds = [lo] + sorted({t for t, k in cuts if k in ("auto", "manual") and lo < t < end}) + [end]
         pieces = [(a, b) for a, b in zip(bounds, bounds[1:]) if b > a]
-        idle(self._cuts_ready, gen, fast, cuts, shown, pieces, sorted(pending), lost, False)
+        idle(self._cuts_ready, gen, cuts, pieces)
 
-    def _cuts_ready(self, gen, fast, cuts, shown, pieces, pending, lost, start_lost):
+    def _cuts_ready(self, gen, cuts, pieces):
         if gen != self.compute_gen or self.closing:
             return  # settings changed since; a newer answer is coming
-        self.pieces_fast = fast
-        self.cuts, self.shown, self.pieces = cuts, shown, pieces
-        self.lost, self.gop_pending, self.start_lost = lost, pending, start_lost
-        if pending and self.fast_now():
-            self.analysis.check_keyframes(pending)
+        self.cuts, self.shown, self.pieces = cuts, cuts, pieces
         self.tell("cuts_changed")
 
     # ----- moving the split points
@@ -8369,187 +8671,158 @@ class SplitState:
             self.skipped.discard(self.key(piece))
         self.tell("update_make")
 
-    def can_make(self):
-        """ (whether the pieces can be made now, why not) """
+    def can_make(self, files=False):
+        """ (whether the pieces can be made into clips now, or with files exported; why not) """
         kept = self.kept()
         if self.save_job is not None:
-            return False, "Saving the pieces…"
+            return False, "Exporting the pieces…"
         if not kept:
             return False, "Tick a piece to keep"
         if len(self.pieces) < 2 and len(kept) == len(self.pieces):
             return False, "There is nothing to split: find the scene cuts, or place a split point"
-        if self.output == 0:
-            if self.main.render_job is not None:
-                return False, "Not while the video is being made"
-            return True, None
-        if self.pieces_fast != self.fast_now():  # (just switched: they are being worked out again)
-            return False, "Working out the pieces…"
-        if self.fast:
-            if not self.searched():
-                return False, "Saving without re-encoding needs the keyframes: find the scene cuts first"
-            if self.gop_pending:
-                return False, "Still checking keyframes…"
-            if self.start_lost:
-                return False, "The kept part has no keyframe to start a piece on without re-encoding: choose Exact"
+        if self.main.render_job is not None:
+            return False, "Not while the video is being made"
+        if files and not (self.caps.checked and self.caps.ok):
+            return False, "Waiting for ffmpeg…"
         return True, None
 
     def make_clips(self):
         """ each piece kept becomes a clip in the list, in this clip's place """
         ok, why = self.can_make()
-        kept = self.kept()
-        if ok and self.output == 0:
-            self.main.break_clip(self.clip, kept)
+        if ok:
+            self.main.break_clip(self.clip, self.kept())
 
-    def piece_names(self):
+    def piece_targets(self, out):
+        """ [(piece, path)] of the pieces kept: the video's file name `out` with -part-0001… before its type """
         kept = self.kept()
-        digits = max(2, len(str(len(kept))))
-        return {p: "{}{:0{}d}{}".format(self.prefix.strip(), n, digits, self.ext) for n, p in enumerate(kept, 1)}
+        digits = max(4, len(str(len(kept))))
+        stem, ext = os.path.splitext(out)
+        return [(p, "{}-part-{:0{}d}{}".format(stem, n, digits, ext)) for n, p in enumerate(kept, 1)]
 
-    def start_save(self):
-        ok, why = self.can_make()
-        if not ok or self.output != 1:
+    def piece_clip(self, piece):
+        """ a copy of the clip (not in the list) with just this piece of it kept """
+        c, (a, b) = self.clip, piece
+        n = c.snapshot()
+        full = c.trim_out if c.trim_out is not None else c.duration
+        n.trim_in, n.trim_out = a, c.trim_out if b >= full - 1e-6 else b
+        return n
+
+    def start_export(self, ram_ok=False):
+        """ save each piece kept as a video of its own, made as Export Video would make it: with the clip's
+        crop, turn, stabilization… and the window's settings (size, frame rate, quality, file type, sound,
+        HDR), named after the video's file name """
+        ok, why = self.can_make(files=True)
+        if not ok:
             return
-        main, prefix = self.main, self.prefix.strip()
-        if not prefix or "/" in prefix:
-            message_dialog(main, "Invalid name", "Type a name for the pieces (without “/”).")
+        main = self.main
+        got = main.collect_settings()
+        if not got:
             return
-        if not os.path.isdir(self.out_dir) or not os.access(self.out_dir, os.W_OK):
-            message_dialog(main, "Can't save there", "The folder {} doesn't exist or isn't writable. Choose "
-                           "another folder.".format(self.out_dir))
+        s, out = got
+        targets = self.piece_targets(out)
+        sources = {c.path for c in main.clips}
+        if any(os.path.abspath(t) in sources for p, t in targets):
+            message_dialog(main, "That would replace a video", "A piece would be saved over one of the videos in "
+                           "the list. Choose another name for the video.")
             return
-        names = self.piece_names()
-        targets = [(p, os.path.join(self.out_dir, names[p])) for p in self.pieces if p in names]
-        if any(os.path.abspath(t) == os.path.abspath(self.clip.path) for p, t in targets):
-            message_dialog(main, "That would replace the video", "A piece would be saved over the video being "
-                           "split. Choose another name.")
+        s.hdr, note = hdr_plan(self.caps, [self.clip.color], main.hdr_switch.get_active(), s.ext)
+        if note:
+            log(note)
+        try:
+            parts_dir = session_dir("parts")
+            clips = [self.piece_clip(p) for p, t in targets]
+            parts = [part_spec(self.caps, c, s, parts_dir) for c in clips]
+        except (UserError, OSError) as e:
+            message_dialog(main, "Can't start", str(e), getattr(e, "details", None))
             return
+        if not ram_ok:
+            # one piece at a time is in RAM: its part, and its motion data
+            need = max([estimate_part_bytes(self.caps, c, s) +
+                        (3000 * float(c.fps or 30) * c.effective_duration if p['analysis'] else 0)
+                        for c, p in zip(clips, parts) if not os.path.exists(p['out'])] or [0])
+            warning = ram_warning(need, 0, os.path.dirname(session_dir()))
+            if warning:
+                message_dialog(main, "This may not fit in RAM", warning, kind="warning",
+                               buttons=[("Cancel", None, None), ("Start anyway", "go", "suggested")],
+                               on_response=lambda r: r == "go" and self.start_export(ram_ok=True))
+                return
         exist = [t for p, t in targets if os.path.exists(t)]
         if exist:
             message_dialog(main, "Replace existing files?", "{} of the pieces already exist{} ({}). Replace {}?"
                            .format(len(exist), "s" if len(exist) == 1 else "", os.path.basename(exist[0]) +
                                    (", …" if len(exist) > 1 else ""), "it" if len(exist) == 1 else "them"),
                            kind="question", buttons=[("Cancel", False, None), ("Replace", True, "destructive")],
-                           on_response=lambda r: r and self._save(targets))
+                           on_response=lambda r: r and self._export(targets, parts, s))
             return
-        self._save(targets)
+        self._export(targets, parts, s)
 
-    def _save(self, targets):
-        if self.save_job is not None:
+    def _export(self, targets, parts, s):
+        if self.save_job is not None or self.main.render_job is not None:
             return
-        remove_stale_partials(self.out_dir)
-        src = self.analysis.src if self.analysis is not None else clip_source(self.clip)
-        fps = float(self.clip.fps or 30)
-        s = RenderSettings(round_up_even(src['width']), round_up_even(src['height']),
-                           Fraction(fps).limit_denominator(1001), crf=int(self.crf), ext=self.ext)
-        # pieces of one video are all the same kind of HDR: kept as HDR when this ffmpeg can
-        s.hdr = hdr_plan(self.caps, [src['color']], True, self.ext)[0]
+        remove_stale_partials(os.path.dirname(targets[0][1]))
         self.save_job = Job(name="split")
         self.result_paths = []
         self.save_fraction = 0.0
-        wanted = dict(targets)
-        self.status = {p: "waiting…" for p in self.pieces if p in wanted}
-        self.save_note = "Saving {} piece{}…".format(len(targets), "" if len(targets) == 1 else "s")
-        fast = self.fast_now()
-        times = self.analysis.data.snapshot()[0] if fast else []
-        to_end = self.clip.trim_out is None  # the last piece goes to the video's real end, whatever its length
+        self.status = {p: "waiting…" for p, t in targets}
+        self.save_note = "Exporting {} piece{}…".format(len(targets), "" if len(targets) == 1 else "s")
         self.tell("save_changed")
-        # the thread gets its own copies: nothing it reads changes under it
-        threading.Thread(target=self._save_thread, args=(self.save_job, targets, list(self.pieces), fast, s, src,
-                                                         fps, times, to_end, self.out_dir),
+        self.main.on_clips_changed()  # (Export Video waits till this is done)
+        threading.Thread(target=self._export_thread, args=(self.save_job, targets, parts, s),
                          daemon=True, name="split").start()
 
-    def _save_thread(self, job, targets, pieces, fast, s, src, fps, times, to_end, out_dir):
+    def _export_thread(self, job, targets, parts, s):
+        """ each piece in turn: encoded as Export Video encodes a clip (its motion analyzed first, if it is
+        stabilized), then made into the finished file as Export Video joins the clips """
         err = None
+        total = sum(p['duration'] for p in parts) or 1.0
+        done = 0.0
+        pid = os.getpid()
         try:
-            if fast:
-                self._copy_split(job, targets, pieces, src, fps, times, to_end)
-            else:
-                self._exact_split(job, targets, pieces, s, src, fps, to_end, out_dir)
+            for (piece, target), part in zip(targets, parts):
+                job.check()
+                length = part['duration']
+                spec = part['analysis']
+                if spec and not os.path.exists(spec['trf']):
+                    run_stab_analysis(self.caps, spec, job, lambda f, piece=piece: idle(
+                        self._piece_status, piece, "analyzing motion {} %".format(int(f * 100))))
+                if part['moves'] and not os.path.exists(part['out']):
+                    write_stab_moves(self.caps, part['moves'], job)
+                encoded = part['out']
+                if not os.path.exists(encoded):  # (unless Export Video made this very part already)
+                    encoded = "{}.tmp-{}.mkv".format(part['out'][:-4], pid)
+                    self.partials.add(encoded)
+                    if shutil.disk_usage(os.path.dirname(encoded)).free < 32 * 2**20:
+                        raise UserError(ram_full_message())
+                    job.run_progress(part['cmd'][:-1] + [encoded], length,
+                                     lambda f, piece=piece, length=length, done=done:
+                                     idle(self._export_progress, piece, f, (done + f * length) / total),
+                                     background=True)
+                idle(self._piece_status, piece, "finishing…")
+                folder, name = os.path.split(target)
+                stem, ext = os.path.splitext(name)
+                partial = os.path.join(folder, ".{}.partial-{}{}".format(stem, pid, ext))
+                listing = os.path.join(session_dir(), "split-{}.txt".format(self.clip.id))
+                self.partials.update((partial, listing))
+                write_concat_list(listing, [encoded])
+                job.run_progress(join_command(self.caps, s, listing, partial), length, lambda f: None,
+                                 background=True)
+                os.replace(partial, target)
+                self.partials.discard(partial)
+                self.remove_partials()  # the encoded piece and the list: RAM is precious
+                done += length
+                idle(self._piece_saved, piece, target)
         except Cancelled:
             err = "cancelled"
         except UserError as e:
             err = e
         except OSError as e:
-            err = UserError("Couldn't save the pieces: {}".format(e.strerror or e))
+            err = UserError("Couldn't export the pieces: {}".format(e.strerror or e))
         except Exception as e:
             report_exception(*sys.exc_info(), context="split")
             err = UserError(str(e))
         finally:
             self.remove_partials()
         idle(self._save_done, err, len(targets))
-
-    def _exact_split(self, job, targets, pieces, s, src, fps, to_end, out_dir):
-        """ re-encode the kept pieces: one ffmpeg run for each stretch of consecutive kept pieces, so the
-        video is read through once, without seeking to every cut """
-        wanted = dict(targets)
-        runs, run = [], []
-        for piece in pieces:
-            if piece in wanted:
-                run.append(piece)
-            elif run:
-                runs.append(run)
-                run = []
-        if run:
-            runs.append(run)
-        total = sum(b - a for a, b in wanted) or 1.0
-        done = 0.0
-        eps = 0.25 / fps
-        missing = []
-        for k, run in enumerate(runs):
-            start, end = run[0][0], run[-1][1]
-            tag = ".split-{}-{}-{}".format(os.getpid(), int(time.time()), k)
-            name = tag + "-%04d.partial-{}{}".format(os.getpid(), s.ext)
-            pattern = os.path.join(out_dir.replace("%", "%%"), name)
-            made = lambda i, name=name: os.path.join(out_dir, name.replace("%04d", "{:04d}".format(i)))
-            for i in range(1, len(run) + 1):
-                self.partials.add(made(i))
-            cmd = split_command(self.caps, src, (start, end), end >= pieces[-1][1] and to_end,
-                                [p[0] for p in run[1:]], s, pattern, eps)
-            ends = [p[1] - start for p in run]
-
-            def progress(f, run=run, ends=ends, length=end - start, done=done):
-                at = f * length
-                current = min(bisect.bisect_right(ends, at), len(run) - 1)
-                idle(self._run_progress, run, current, at, (done + at) / total)
-            job.run_progress(cmd, end - start, progress, background=True)
-            for i, piece in enumerate(run, 1):
-                if os.path.exists(made(i)):
-                    os.replace(made(i), wanted[piece])
-                    self.partials.discard(made(i))
-                    idle(self._piece_saved, piece, wanted[piece])
-                else:
-                    missing.append(os.path.basename(wanted[piece]))
-                    idle(self._piece_status, piece, "✗ not made")
-            done += end - start
-        if missing:
-            raise UserError("{} of the pieces weren't made: {}.".format(len(missing), ", ".join(missing[:5]) +
-                                                                       (", …" if len(missing) > 5 else "")),
-                            "ffmpeg finished without an error but didn't write these files. The others "
-                            "were saved.")
-
-    def _copy_split(self, job, targets, pieces, src, fps, times, to_end):
-        """ copy each kept piece without re-encoding; the pieces start on clean keyframes already """
-        total = sum(b - a for (a, b), t in targets) or 1.0
-        done = 0.0
-        eps = 0.25 / fps
-        for piece, target in targets:
-            folder, name = os.path.split(target)
-            stem, ext = os.path.splitext(name)
-            partial = os.path.join(folder, ".{}.partial-{}{}".format(stem, os.getpid(), ext))
-            self.partials.add(partial)
-            length = piece[1] - piece[0]
-            frames = bisect.bisect_left(times, piece[1] - eps) - bisect.bisect_left(times, piece[0] - eps)
-            last = piece[1] >= pieces[-1][1] and to_end
-            cmd = copy_split_command(self.caps, src, piece, last, partial, eps, frames)
-            job.run_progress(cmd, length, lambda f, piece=piece, length=length, done=done:
-                             idle(self._copy_progress, piece, f, (done + f * length) / total), background=True)
-            if not os.path.exists(partial):
-                raise UserError("{} wasn't made.".format(os.path.basename(target)),
-                                "ffmpeg finished without an error but didn't write the file.")
-            os.replace(partial, target)
-            self.partials.discard(partial)
-            done += length
-            idle(self._piece_saved, piece, target)
 
     def remove_partials(self):
         for p in list(self.partials):
@@ -8563,18 +8836,7 @@ class SplitState:
         self.status[piece] = text
         self.tell("piece_status", piece, text)
 
-    def _run_progress(self, run, current, at, overall):
-        """ in a stretch being encoded: the pieces before `current` are done, that one is under way """
-        for i, piece in enumerate(run):
-            if i < current:
-                self._piece_status(piece, "✓ encoded")
-            elif i == current:
-                length = piece[1] - piece[0]
-                f = (at - (piece[0] - run[0][0])) / length if length > 0 else 1
-                self._piece_status(piece, "{} %".format(int(min(1, max(0, f)) * 100)))
-        self._set_fraction(overall)
-
-    def _copy_progress(self, piece, f, overall):
+    def _export_progress(self, piece, f, overall):
         self._piece_status(piece, "{} %".format(int(f * 100)))
         self._set_fraction(overall)
 
@@ -8590,20 +8852,21 @@ class SplitState:
         self.save_job = None
         if self.closing:
             return
-        for piece, text in list(self.status.items()):  # pieces of an unfinished stretch were removed with it
-            if text not in ("✓ saved", "✗ not made"):
+        for piece, text in list(self.status.items()):  # an unfinished piece was removed
+            if text != "✓ saved":
                 self.status.pop(piece)
         saved = len(self.result_paths)
         if err == "cancelled":
-            self.save_note = "Stopped. {} of {} pieces were saved.".format(saved, count)
+            self.save_note = "Stopped. {} of {} pieces were exported.".format(saved, count)
         elif err is not None:
             self.save_note = "Failed: {}".format(str(err).splitlines()[0] if str(err) else "error")
-            message_dialog(self.main, "The video couldn't be split", str(err), getattr(err, "details", None))
+            message_dialog(self.main, "The pieces couldn't be exported", str(err), getattr(err, "details", None))
         else:
-            self.save_note = "Saved {} piece{}.".format(saved, "" if saved == 1 else "s")
+            self.save_note = "Exported {} piece{}.".format(saved, "" if saved == 1 else "s")
             if not self.main.is_active() or (self.app.split_only and self.app.from_nautilus):
                 self.app.notify("Video split", "{} pieces of {}".format(saved, os.path.basename(self.clip.path)))
         self.tell("save_changed")
+        self.main.on_clips_changed()  # (Export Video can go again)
         self.schedule_recompute(0)  # (held while saving)
 
     def cancel_save(self):
@@ -8627,7 +8890,8 @@ class SplitTab:
     """ the Split tab of a clip's panel (ClipEditor): finds the scene cuts in the clip's kept part, lets the
     split points be placed and moved frame by frame, and makes the pieces between them into clips in the
     list, or saves them as video files. What it shows is the clip's SplitState, which outlives it. Its
-    widgets: `strip` and `graph` go above the timeline, `page` beside it. """
+    widgets: `strip` and `graph` go above the timeline, `page` beside it (its settings and pieces scroll
+    in `scroller`; the Make buttons stay below). """
     SMALL_KEEP = 400  # list thumbnails kept as textures
     FRAME_PX = 240    # how high the frames either side of a split point are fetched
 
@@ -8706,13 +8970,10 @@ class SplitTab:
         g.attach(self.min_spin, 1, 1, 1, 1)
         self.units_changed()
 
-        # what to make of the pieces, then the list of them, which takes the room left
-        outer, box = box, Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        make_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        outer.append(make_box)
+        # the pieces: a list view, which only makes rows for the pieces on screen (there can be thousands),
+        # taking the room left; what to make of them below it
+        outer, box = box, Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, vexpand=True)
         outer.append(box)
-        box.set_vexpand(True)
-        # the pieces: a list view, which only makes rows for the pieces on screen (there can be thousands)
         self.pieces_title = label("", css="hint")
         ed._section(box, "Pieces", end=[self.pieces_title])
         self.store = Gio.ListStore.new(PieceItem)
@@ -8729,63 +8990,42 @@ class SplitTab:
         frame.set_child(sw)
         box.append(frame)
 
-        box = make_box
+        # pinned below the part that scrolls, so the buttons are always in sight
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin_start=12, margin_end=12,
+                      margin_bottom=12)
+        box.append(Gtk.Separator())
+        ed._sections = 0  # (the separator above is its line)
         ed._section(box, "Make")
-        self.out_drop = dropdown(["Clips in this list", "Video files"], st.output, self._output_changed)
-        self.out_drop.set_tooltip_text("Clips: each piece kept becomes a clip in the list, in place of this one. "
-                                       "Files: each is saved as a video of its own.")
-        box.append(self.out_drop)
-        self.out_hint = label("", css="hint", wrap=True)
-        box.append(self.out_hint)
-        self.files_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        g = ed._grid(self.files_box)
-        self.name_entry = Gtk.Entry(hexpand=True, text=st.prefix)
-        self.name_entry.set_tooltip_text("Each piece is saved as this name followed by its number")
-        self.name_entry.connect("changed", lambda e: (setattr(st, "prefix", e.get_text()), self.update_make()))
-        self.dir_btn = folder_button(self._choose_folder)
-        where = Gtk.Box(hexpand=True, css_classes=["linked"])
-        where.append(self.dir_btn)
-        where.append(self.name_entry)
-        g.attach(label("Name"), 0, 0, 1, 1)
-        g.attach(where, 1, 0, 1, 1)
-        self.ext_drop = dropdown(list(OUTPUT_EXTS), OUTPUT_EXTS.index(st.ext), self._ext_changed)
-        g.attach(label("Type"), 0, 1, 1, 1)
-        g.attach(self.ext_drop, 1, 1, 1, 1)
-        self.mode_drop = dropdown(["Exact (re-encodes)", "Fast (no re-encoding)"], 1 if st.fast else 0,
-                                  self._mode_changed)
-        self.mode_drop.set_tooltip_text("Exact: each piece starts at its split point, re-encoded.\nFast: copied "
-                                        "without re-encoding, so each split point moves to the next keyframe "
-                                        "where a copied piece plays cleanly.")
-        g.attach(label("Cutting"), 0, 2, 1, 1)
-        g.attach(self.mode_drop, 1, 2, 1, 1)
-        self.quality_label = label("Quality")
-        self.crf_spin = spin(0, 51, 1, value=st.crf, width=4, cb=lambda: setattr(st, "crf", self.crf_spin.get_value()))
-        self.crf_spin.set_tooltip_text("x264 CRF: lower is better quality and bigger files")
-        g.attach(self.quality_label, 0, 3, 1, 1)
-        g.attach(self.crf_spin, 1, 3, 1, 1)
-        box.append(self.files_box)
-        foot = Gtk.Box(spacing=6, margin_top=6)
+        foot = Gtk.Box(spacing=6)
+        self.export_btn = Gtk.Button(label="Export Separate Clips")
+        self.export_btn.connect("clicked", lambda *_: st.start_export())
         self.save_bar = Gtk.ProgressBar(visible=False, hexpand=True, valign=Gtk.Align.CENTER)
-        foot.append(self.save_bar)
-        foot.append(Gtk.Box(hexpand=True))
-        self.folder_btn = Gtk.Button(label="Show in Folder", visible=False)
-        self.folder_btn.connect("clicked", lambda *_: st.result_paths and show_in_folder(st.result_paths[0], ed.main))
+        self.foot_gap = Gtk.Box(hexpand=True)
         self.cancel_btn = Gtk.Button(label="Cancel", visible=False)
         self.cancel_btn.connect("clicked", lambda *_: st.cancel_save())
-        self.make_btn = Gtk.Button(label="Split", css_classes=["suggested-action"])
-        self.make_btn.connect("clicked", lambda *_: self._make())
-        for w in (self.folder_btn, self.cancel_btn, self.make_btn):
+        self.make_btn = Gtk.Button(label="Make Clips", css_classes=["suggested-action"])
+        self.make_btn.connect("clicked", lambda *_: st.make_clips())
+        for w in (self.export_btn, self.save_bar, self.foot_gap, self.cancel_btn, self.make_btn):
             foot.append(w)
         box.append(foot)
-        self.make_note = label("", css="hint", wrap=True)
-        box.append(self.make_note)
-        self.busy_widgets = (self.threshold_scale, self.min_spin, self.out_drop, self.files_box, self.piece_view,
-                             self.find_btn, self.graph)
-        self._update_dir()
-        side = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, hexpand=False)
-        side.add_css_class("scroll-shade")
-        side.set_child(outer)
-        return side
+        note = Gtk.Box(spacing=6)
+        self.make_note = label("", css="hint", wrap=True, hexpand=True, max_width_chars=20)
+        # (not scrolled: asking only for a narrow width, it wraps rather than widening the side bar)
+        note.append(self.make_note)
+        self.folder_btn = Gtk.Button(label="Show in Folder", visible=False, valign=Gtk.Align.CENTER)
+        self.folder_btn.connect("clicked", lambda *_: st.result_paths and show_in_folder(st.result_paths[0], ed.main))
+        note.append(self.folder_btn)
+        box.append(note)
+        self.busy_widgets = (self.threshold_scale, self.min_spin, self.piece_view, self.find_btn, self.graph)
+        self.scroller = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, hexpand=False, vexpand=True)
+        self.scroller.add_css_class("scroll-shade")
+        self.scroller.set_child(outer)
+        # hexpand off: the bar's and the gap's would pass up to the side bar, which would then take the
+        # width the picture should have
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=False)
+        page.append(self.scroller)
+        page.append(box)
+        return page
 
     def units_changed(self):
         """ times are to be shown the other way: see Units """
@@ -9113,73 +9353,23 @@ class SplitTab:
 
     # ----- what to make of the pieces
 
-    def _output_changed(self):
-        self.st.output = self.out_drop.get_selected()
-        self.st.schedule_recompute(0)  # (fast mode moves the cuts to keyframes)
-        self.update_make()
-
-    def _ext_changed(self):
-        self.st.ext = OUTPUT_EXTS[self.ext_drop.get_selected()]
-
-    def _mode_changed(self):
-        self.st.fast = self.mode_drop.get_selected() == 1
-        self.st.schedule_recompute(0)
-        self.update_make()
-
-    def _update_dir(self):
-        show_folder(self.dir_btn, self.st.out_dir, os.path.dirname(os.path.abspath(self.st.clip.path)))
-
-    def _choose_folder(self):
-        def chosen(path):
-            self.st.out_dir = path
-            self._update_dir()
-        main = self.ed.main
-        if hasattr(Gtk, "FileDialog"):
-            dlg = Gtk.FileDialog(title="Save the pieces in", modal=True)
-            dlg.set_initial_folder(Gio.File.new_for_path(self.st.out_dir))
-
-            def done(d, res):
-                try:
-                    f = d.select_folder_finish(res)
-                except GLib.Error:
-                    return
-                if f and f.get_path():
-                    chosen(f.get_path())
-            dlg.select_folder(main, None, done)
-        else:
-            dlg = Gtk.FileChooserNative.new("Save the pieces in", main, Gtk.FileChooserAction.SELECT_FOLDER,
-                                            "Select", "Cancel")
-
-            def response(d, r):
-                if r == Gtk.ResponseType.ACCEPT and d.get_file() and d.get_file().get_path():
-                    chosen(d.get_file().get_path())
-                self._native = None
-            dlg.connect("response", response)
-            self._native = dlg
-            dlg.show()
-
     def update_make(self):
         st = self.st
-        files = st.output == 1
-        self.files_box.set_visible(files)
-        self.quality_label.set_visible(not st.fast)
-        self.crf_spin.set_visible(not st.fast)
         n = len(st.kept())
         self.pieces_title.set_text("{} · {} kept".format(len(st.pieces), n))
-        self.make_btn.set_label(("Save {} File{}" if files else "Make {} Clip{}").format(n, "" if n == 1 else "s"))
+        self.make_btn.set_label("Make {} Clip{}".format(n, "" if n == 1 else "s"))
         ok, why = st.can_make()
         self.make_btn.set_sensitive(ok)
-        self.make_btn.set_tooltip_text(why)
-        if files:
-            hint = "Saved as they are in the video: without the crop, turn, stabilization or mute."
-            if st.fast and st.lost:
-                hint += " {} cut{} can't be made without re-encoding (red).".format(st.lost, "" if st.lost == 1
-                                                                                   else "s")
-        else:
-            hint = "Each piece kept becomes a clip in the list, with this clip's crop and settings."
-        self.out_hint.set_text(hint)
-        self.make_note.set_text(st.save_note if files else "")
-        self.make_note.set_visible(files and bool(st.save_note))
+        self.make_btn.set_tooltip_text(why or "Each piece kept becomes a clip in the list, in place of this one, "
+                                       "with this clip's crop and settings")
+        ok, why = st.can_make(files=True)
+        self.export_btn.set_sensitive(ok)
+        self.export_btn.set_tooltip_text(why or "Save each piece kept as a video of its own, made as Export Video "
+                                         "would make it: with this clip's crop and settings, and the size, frame "
+                                         "rate, quality and file type set for the video. Each is named after the "
+                                         "video, with -part-0001, -part-0002… added.")
+        self.make_note.set_text(st.save_note)
+        self.make_note.set_visible(bool(st.save_note))
 
     def save_changed(self):
         st = self.st
@@ -9189,18 +9379,13 @@ class SplitTab:
         self.save_bar.set_visible(busy)
         self.save_bar.set_fraction(st.save_fraction)
         self.cancel_btn.set_visible(busy)
-        self.make_btn.set_visible(not busy)
-        self.folder_btn.set_visible(not busy and bool(st.result_paths) and st.output == 1)
+        for w in (self.export_btn, self.foot_gap, self.make_btn):
+            w.set_visible(not busy)
+        self.folder_btn.set_visible(not busy and bool(st.result_paths))
         if not busy:
             for piece, box in self.bound.items():
                 box.status.set_text(st.status.get(piece, ""))
         self.update_make()
-
-    def _make(self):
-        if self.st.output == 0:
-            self.st.make_clips()
-        else:
-            self.st.start_save()
 
 
 # ---------------------------------------------------------------- application
@@ -9343,7 +9528,7 @@ class App(BaseApp):
 
     @staticmethod
     def drop_proxy(c):
-        if c.proxy:
+        if c.proxy and c.proxy.get('path'):
             try:
                 os.remove(c.proxy['path'])
             except OSError:
@@ -9357,6 +9542,55 @@ class App(BaseApp):
         c.proxy['path'] = spec['out']
         c.proxy_state = 'ready'
 
+    def _request_live(self, c):
+        """ the stabilized view with vid.stab: nothing is rendered. Each frame of the clip is drawn moved as
+        vidstabtransform will move it (stab_path), worked out from the analysis, which saving needs anyway.
+        c.proxy is then {'live': the moves, 'start': the time of their first frame, 'key'}; it is kept while
+        the moves for changed settings are worked out, so the picture keeps its stabilization meanwhile. """
+        try:
+            analysis = stab_analysis_spec(c)
+        except (UserError, Cancelled) as e:
+            c.proxy_state = 'error'
+            log("no stabilized preview:", e)
+            return
+        if not os.path.exists(analysis['trf']):
+            self.request_stab(c, priority=1)
+            return  # the "stab" event brings us back here when the analysis is done
+        st, w, h = dict(c.stab), c.width, c.height
+        key = (analysis['key'], st['smoothing'], st['zoom_mode'], st['zoom'], w, h)
+        if c.proxy and c.proxy.get('key') == key:
+            c.proxy_state = 'ready'
+            return
+        job = c.proxy_job
+        if job is not None and not job.cancelled and getattr(job, "key", None) == key:
+            return
+        if job is not None:
+            job.cancel()
+        c.proxy_state, c.proxy_progress = 'rendering', 0.0
+        caps = self.caps
+
+        def work(job):
+            try:
+                moves = stab_path(stab_motions(caps, analysis['trf'], w, h, job), st, w, h)
+                idle(done, job, moves, None)
+            except UserError as e:
+                idle(done, job, None, e)
+
+        def done(job, moves, err):
+            if c.proxy_job is not job:
+                return
+            c.proxy_job = None
+            if err:
+                c.proxy_state = 'error'
+                log("stabilized preview failed", c.path, err, err.details or "")
+            else:
+                c.proxy = {'key': key, 'live': moves, 'start': analysis['start']}
+                c.proxy_state = 'ready'
+            c.emit(ClipEvent.PROXY)
+        c.proxy_job = self.light.submit(work, 0, name="stab path")
+        c.proxy_job.key = key
+        c.emit(ClipEvent.PROXY)
+
     def cancel_stab(self, c):
         for attr in ("stab_job", "proxy_job"):
             job = getattr(c, attr)
@@ -9369,8 +9603,12 @@ class App(BaseApp):
             c.proxy_state = 'none'
 
     def request_proxy(self, c):
-        """ make the stabilized preview of the clip (after the analysis, if needed) """
+        """ make the stabilized preview of the clip (after the analysis, if needed): with vid.stab, how to move
+        each frame (live_stab); with deshake, a small video of the kept part """
         if not c.stab_on or self.caps.stab_method is None:
+            return
+        if self.caps.stab_method == "vidstab":
+            self._request_live(c)
             return
         try:
             spec = proxy_spec(self.caps, c)

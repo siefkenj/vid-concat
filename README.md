@@ -6,7 +6,12 @@ over ffmpeg. It runs from a terminal or from the Files (Nautilus) **Scripts** me
 - **Combine:**
   - Reorder clips by dragging or with Alt+↑ / Alt+↓.
   - Trim each clip, crop it (with a magnifier at the edges), turn or mirror it, mute it, or
-    stabilize it (vid.stab, like OpenShot; its settings are in the clip's Stabilize tab).
+    stabilize it (vid.stab: **Stabilize Clip** in the clip's Stabilize tab, with its settings).
+    Once the camera's motion has been analyzed, a stabilized clip is shown stabilized in every
+    tab: its own frames moved as they will be saved, with nothing rendered, so changing the
+    smoothing or zoom shows at once. The video is saved with those very moves, and with a crisp
+    edge where the picture has moved away (vid.stab on its own blurs it). The Stabilize tab's
+    **Preview** shows it **Original**, **Stabilized**, or **Side by Side**.
   - Set a trim's start or end to the frame shown with **Use Current** (or I / O). While a
     trimmed clip plays, its time counts from the start of the trim; hover over it for the time
     in the whole video.
@@ -20,9 +25,10 @@ over ffmpeg. It runs from a terminal or from the Files (Nautilus) **Scripts** me
     points can also be placed by hand (S).
   - Drag a split point, or move it a frame at a time with ← / →, while the three frames before it
     and the three from it on are shown.
-  - Makes the pieces into clips in the list (each keeping the clip's crop and settings), or saves
-    them as video files: exactly at the split point (re-encoded), or fast without re-encoding (each
-    split point moves to the next keyframe where a copied piece plays cleanly).
+  - **Make N Clips** turns the pieces into clips in the list (each keeping the clip's crop and
+    settings). **Export Separate Clips** saves each piece as a video of its own, made as Export
+    Video would make it (the clip's crop and settings, and the window's size, frame rate, quality
+    and file type), named after the video's file name with `-part-0001`, `-part-0002`… added.
   - It reads the video once from start to end and doesn't seek to every cut, so it suits videos
     many gigabytes long.
 - **Temporary files** live in RAM (`/dev/shm` or `$XDG_RUNTIME_DIR`), so nothing is left behind,
@@ -84,9 +90,9 @@ The tests make their own media with ffmpeg the first time (`tests/make_media.sh`
   must come out exact.
 - `test_editor.py`: drives the clip editor in the real window: playing with GStreamer, with ffmpeg's
   frames (alone, with GStreamer's sound, and with GStreamer on trial), pausing, seeking, a trim
-  changed while playing, the stabilized preview, the hover preview and the Split tab; stepping frame
-  by frame (each frame shown at once, unevenly spaced ones exactly), and a trimmed clip stopping on
-  its last frame.
+  changed while playing, the stabilized view (drawn as vid.stab makes it), the hover preview and
+  the Split tab; stepping frame by frame (each frame shown at once, unevenly spaced ones exactly),
+  and a trimmed clip stopping on its last frame.
   Fails on a wrong playhead or play button, a stale picture, or an ffmpeg process left behind.
 - `test_gui_smoke.sh`: opens the windows, then quits with SIGTERM. Fails on an exception, or on a
   RAM folder or ffmpeg process left behind.

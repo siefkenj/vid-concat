@@ -3,6 +3,7 @@ frames with GStreamer's sound, and GStreamer on trial beside them. Only what can
 playhead, the play button, the picture, the ffmpeg processes left), so the code behind it can change.
 Run under a display (xvfb-run). """
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -19,7 +20,8 @@ _caps_ready = vc.MainWindow.caps_ready
 vc.MainWindow.caps_ready = lambda self: (_caps_ready(self), caps_ready.append(True))
 LONG, SHORT = vctest.media("long.mp4"), vctest.media("a.mp4")  # 20 s and 5 s, 30 fps, with sound
 VFR = vctest.media("vfr.mp4")  # 3 s, about 30 fps, its frames unevenly spaced, one missing
-app = vc.App([LONG, SHORT, VFR], [])
+SHAKY = vctest.media("shaky.mp4")  # 6 s, 640 x 480, the camera shaking hard
+app = vc.App([LONG, SHORT, VFR, SHAKY], [])
 PLAYING, PAUSED = "media-playback-pause-symbolic", "media-playback-start-symbolic"
 failures = []
 
@@ -333,24 +335,47 @@ def trimmed_end():
 
 
 def tabs_and_time():
-    """ the Stabilize tab has the Trim section and the settings, its switch in step with the Edit tab's; the
-    Split tab starts looking for cuts the first time it is shown; a trimmed clip's time counts from the start
-    of the trim, the time in the whole video on hover """
+    """ the Stabilize tab has the Trim section and the settings; its button stabilizes the clip, which is then
+    shown stabilized in every tab; its Preview section picks as recorded, stabilized or side by side there
+    (kept from clip to clip); the Split tab starts looking for cuts the first time it is shown; a trimmed
+    clip's time counts from the start of the trim, the time in the whole video on hover """
     p = panel_for(SHORT)
     fresh(p)
     p.set_tab("stabilize")
+    btns = p.preview_btns
     try:
         assert p.side_stack.get_visible_child_name() == "stabilize" and p.trim_box.get_parent() is p.stab_trim_slot
-        assert p.mode_box.get_visible() and p.view.editable
+        assert p.view.editable and p.mode == "original" and btns["original"].get_active()
+        assert not btns["stabilized"].get_sensitive() and not btns["compare"].get_sensitive()
         if p.caps.stab_method is not None:
-            p.stab_switches[0].set_active(True)  # the Edit tab's
-            assert p.clip.stab['enabled'] and p.stab_switch.get_active()
-            p.stab_switch.set_active(False)
-            assert not p.clip.stab['enabled'] and not p.stab_switches[0].get_active()
+            p.stab_btn.emit("clicked")
+            assert p.clip.stab['enabled'] and p.mode == "stabilized", (p.clip.stab, p.mode)
+            assert p.stab_btn.get_label() == "Stop Stabilizing" and btns["stabilized"].get_active()
+            btns["original"].set_active(True)  # the Preview section: in the Stabilize tab only
+            assert p.mode == "original" and app.window.stab_preview == "original"
+            for tab in ("edit", "split"):  # stabilized in the others
+                p.set_tab(tab)
+                assert p.mode == "stabilized", (tab, p.mode)
+            p.set_tab("stabilize")
+            assert p.mode == "original" and btns["original"].get_active()
+            if p.live_stab():
+                btns["compare"].set_active(True)
+                assert p.mode == "compare" and p.view.compare and p.stab_shown()
+                p.set_tab("edit")
+                assert p.mode == "stabilized" and not p.view.compare
+                p.set_tab("stabilize")
+                assert p.mode == "compare" and p.view.compare
+            else:
+                assert not btns["compare"].get_sensitive()
+            p.stab_btn.emit("clicked")
+            assert not p.clip.stab['enabled'] and p.mode == "original" and p.stab_btn.get_label() == "Stabilize Clip"
+            assert btns["original"].get_active() and not p.view.compare
+            app.window.stab_preview = "stabilized"
         p.set_tab("edit")
         assert p.trim_box.get_parent() is p.trim_home and p.side_stack.get_visible_child_name() == "edit"
+        assert p.mode == "original"
         p.set_tab("split")
-        assert p.trim_box.get_parent() is p.split_tab.trim_slot and not p.mode_box.get_visible()
+        assert p.trim_box.get_parent() is p.split_tab.trim_slot
         st = p.split_tab.st
         assert st.analysis is not None and st.analysis.running, "the search didn't start by itself"
         st.stop_finding()
@@ -401,9 +426,10 @@ def stabilized():
     if p.caps.stab_method is None:
         print("     (no stabilization in this ffmpeg: skipped)")
         return
-    p.stab_switch.set_active(True)
-    p.mode_stab.set_active(True)
+    p.set_tab("stabilize")
+    p.stab_btn.emit("clicked")  # (and it is shown stabilized)
     try:
+        assert p.mode == "stabilized"
         yield from wait(lambda: p.clip.proxy_state == 'ready', 90, "the stabilized preview")
         yield from stopped_still(p)
         p.toggle_play()
@@ -418,8 +444,99 @@ def stabilized():
         yield from sleep(0.5)  # (longer than a stale still takes to be blanked)
         yield from stopped_still(p)
     finally:
-        p.mode_orig.set_active(True)
-        p.stab_switch.set_active(False)
+        p.stab_btn.emit("clicked")
+        p.set_tab("edit")
+
+
+def gray(png):
+    """ a PNG picture as 160 x 120 gray values """
+    out = subprocess.run([vc.shutil.which("ffmpeg"), "-v", "error", "-f", "png_pipe", "-i", "-", "-vf",
+                          "scale=160:120,format=gray", "-f", "rawvideo", "-"],
+                         input=png, capture_output=True, check=True).stdout
+    assert len(out) == 160 * 120, len(out)
+    return out
+
+
+def drawn(p, left=False):
+    """ the picture as the view draws it (stabilized or not), as gray() has it; side by side, the one at the
+    right, or the one at the left """
+    view = p.view
+    snap = vc.Gtk.Snapshot()
+    view.do_snapshot(snap)
+    ox, oy, k = view._layout()
+    iw = view.src_w * view.sar * k
+    rect = vc.Graphene.Rect().init(ox - 12 - iw if left else ox, oy, iw, view.src_h * k)
+    tex = view.get_native().get_renderer().render_texture(snap.to_node(), rect)
+    return gray(tex.save_to_png_bytes().get_data())
+
+
+def differ(a, b):
+    """ how unlike two gray() pictures are, inside: clear of the labels drawn over the picture, and of the
+    edges (vid.stab smears the frame's edge pixels into the empty edge; the view leaves it black) """
+    inner = [y * 160 + x for y in range(12, 108) for x in range(16, 144)]
+    return sum(abs(a[i] - b[i]) for i in inner) / len(inner)
+
+
+def stabilized_view():
+    """ with vid.stab, the stabilized view is the clip's frames moved as they are drawn: a frame looks as
+    vidstabtransform makes it, also turned and mirrored, and no stabilized video is made """
+    if app.caps.stab_method != "vidstab":
+        print("     (no vid.stab in this ffmpeg: skipped)")
+        return
+    p = panel_for(SHAKY)
+    fresh(p)
+    c = p.clip
+    c.stab.update(enabled=True, smoothing=10, zoom_mode="none", zoom=0, edges="black")
+    p._sync_from_clip()
+    p.set_tab("stabilize")  # (shown stabilized there)
+    assert p.mode == "stabilized"
+    try:
+        for orient in ((0, False), (90, True)):
+            if c.orient != orient:
+                p.set_orientation(orient[0], orient[1], False)
+                yield from wait(lambda: app.window.panel is not p, 5, "the panel for the turned clip")
+                p = app.window.panel
+                assert p.tab == "stabilize" and p.mode == "stabilized", (p.tab, p.mode)
+            yield from wait(lambda: p._stab_moves() is not None, 60, "the stabilization")
+            assert c.proxy.get('path') is None and p.player.media_path in (None, c.path), (c.proxy.keys(), p.player.media_path)
+            yield from wait(lambda: p.stills.table() is not None, 10, "the times of the frames")
+            k = 90
+            p.seek(p.stills.table().times[k])
+            yield from stopped_still(p)
+            yield from sleep(0.2)
+            assert p._stab_move() is not None
+            trf = vc.stab_analysis_spec(c)['trf']
+            # vid.stab's own smoothing, as the reference (the app saves with the view's moves: stab_filter)
+            own = "vidstabtransform=input={}:smoothing={}:optzoom=0:zoom=0:crop=black:interpol=bicubic".format(
+                vc.ff_quote(trf), c.stab['smoothing'])
+            vf = ",".join(filter(None, [own, vc.orient_filter(c.orient),
+                                        "select=eq(n\\,{})".format(k)]))
+            want = subprocess.run([vc.shutil.which("ffmpeg"), "-v", "error", "-i", SHAKY, "-vf",
+                                   vf + ",scale=160:120,format=gray", "-frames:v", "1", "-f", "rawvideo", "-"],
+                                  capture_output=True, check=True).stdout
+            got = drawn(p)
+            p.preview_btns["original"].set_active(True)
+            yield from sleep(0.2)
+            plain = drawn(p)
+            # side by side: as recorded at the left, stabilized at the right (as each is shown alone)
+            p.preview_btns["compare"].set_active(True)
+            yield from sleep(0.2)
+            assert p.view.compare
+            right, left = drawn(p), drawn(p, left=True)
+            assert differ(right, got) < differ(right, plain) / 3, ("side by side, the right", orient,
+                                                                   differ(right, got), differ(right, plain))
+            assert differ(left, plain) < differ(left, got) / 3, ("side by side, the left", orient,
+                                                                 differ(left, plain), differ(left, got))
+            assert differ(got, want) < differ(plain, want) / 3, (orient, differ(got, want), differ(plain, want))
+            p.preview_btns["stabilized"].set_active(True)
+            yield from sleep(0.2)
+    finally:
+        p.set_tab("edit")
+        p.set_orientation(0, False, False)
+        yield from sleep(0.3)
+        c.stab['enabled'] = False
+        if app.window.panel is not None:
+            app.window.panel._sync_from_clip()
 
 
 def latest_only():
@@ -496,7 +613,33 @@ def split_tab():
     pieces = list(st.kept())
     count = len(win.clips)
     p.clip.crop = (10, 10, 400, 300)
-    tab._make()
+
+    # exported as files: named after the video, each made as Export Video would make it
+    out_dir = os.path.join(vctest.WORK, "editor-split")
+    shutil.rmtree(out_dir, ignore_errors=True)
+    os.makedirs(out_dir)
+    win.out_dir, win.dir_auto = out_dir, False
+    win.name_entry.set_text("pieces.mp4")
+    win.name_auto = False
+    yield from sleep(0.2)  # (the crop: the pieces are worked out again)
+    assert tab.export_btn.get_sensitive(), tab.export_btn.get_tooltip_text()
+    tab.export_btn.emit("clicked")
+    assert st.save_job is not None and not win.combine_btn.get_sensitive(), "Export Video while exporting"
+    yield from wait(lambda: st.save_job is None, 120, "the pieces to be exported")
+    names = ["pieces-part-{:04d}.mp4".format(n) for n in range(1, len(pieces) + 1)]
+    assert sorted(os.listdir(out_dir)) == names, (os.listdir(out_dir), st.save_note)
+    assert win.combine_btn.get_sensitive()
+    w, h = (vc.round_up_even(x) for x in win.output_size())
+    for name, (a, b) in zip(names, pieces):
+        out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,width,height:"
+                              "format=duration", "-of", "default=nw=1", os.path.join(out_dir, name)],
+                             capture_output=True, text=True).stdout
+        info = dict(line.split("=", 1) for line in out.split())
+        assert (int(info["width"]), int(info["height"])) == (w, h), (name, info, (w, h))
+        assert "codec_type=audio" in out.split(), (name, out)
+        assert abs(float(info["duration"]) - (b - a)) < 0.1, (name, info["duration"], b - a)
+
+    tab.make_btn.emit("clicked")
     yield from wait(lambda: len(win.clips) == count + len(pieces) - 1, 5, "the pieces in the list")
     made = [c for c in win.clips if c.path == cuts]
     got = [(c.trim_in, c.trim_out if c.trim_out is not None else c.duration) for c in made]
@@ -548,13 +691,13 @@ def trim_zoom():
 
 SCENARIOS = [latest_only, hover_preview, trim_zoom, split_tab, gstreamer_alone, frames_alone, frames_end_moved, frames_paused_for_saving, frames_with_sound,
              on_trial, another_clip_while_playing, scrubbing, stepping, stepping_uneven, trimmed_end, tabs_and_time, start_cancelled,
-             stabilized]
+             stabilized, stabilized_view]
 
 
 def driver():
     win = app.window
     # the window rebuilds the panel once it knows what ffmpeg can do: wait for that, not just for the check
-    yield from wait(lambda: caps_ready and len(win.clips) == 3 and all(c.state == 'ok' for c in win.clips),
+    yield from wait(lambda: caps_ready and len(win.clips) == 4 and all(c.state == 'ok' for c in win.clips),
                     30, "the clips to be read")
     for scenario in SCENARIOS:
         try:
