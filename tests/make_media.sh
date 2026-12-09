@@ -85,8 +85,10 @@ make hdr_hlg.mkv -f lavfi -i "testsrc2=size=640x360:rate=30:duration=2" \
     -c:v libx265 -preset ultrafast -x265-params log-level=error:pools=none -pix_fmt yuv420p10le \
     -color_primaries bt2020 -color_trc arib-std-b67 -colorspace bt2020nc -color_range tv
 # a variable frame rate (as phones record): about 30 fps, the frames unevenly spaced, one missing at 1.5 s
+# (every frame kept as timed: -fps_mode is ffmpeg 5.1's, -vsync before it)
+if ffmpeg -hide_banner -h long 2>/dev/null | grep -q -- '^-fps_mode'; then sync="-fps_mode"; else sync="-vsync"; fi
 make vfr.mp4 -f lavfi -i "testsrc2=size=320x240:rate=30:duration=3" \
-    -vf "settb=1/1000,setpts='(N/30+0.01*mod(N,3)+gte(N,45)/30)/TB'" -fps_mode passthrough -enc_time_base 1/1000 \
+    -vf "settb=1/1000,setpts='(N/30+0.01*mod(N,3)+gte(N,45)/30)/TB'" "$sync" passthrough -enc_time_base 1/1000 \
     -c:v libx264 -preset veryfast -pix_fmt yuv420p
 # not a video: the start of an mp4 whose index (moov) is at the end
 [ -e corrupt.mp4 ] || { echo "  corrupt.mp4"; head -c 200000 a.mp4 > corrupt.mp4; }
