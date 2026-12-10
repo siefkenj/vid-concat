@@ -74,7 +74,7 @@ from fractions import Fraction
 
 APP_NAME = "Vid Combine"
 APP_ID = "io.github.vidcombine.CombineVideos"
-VERSION = "2.49"  # a minor bump for every change
+VERSION = "2.50"  # a minor bump for every change
 TITLE = "{} ({})".format(APP_NAME, VERSION)  # the main window's title
 # the output sizes offered after the clips' own (in the Auto menu): a few landscape, a few portrait
 COMMON_SIZES = [(3840, 2160, "4K"), (1920, 1080, "1080p"), (1280, 720, "720p"),
@@ -5738,6 +5738,9 @@ class ClipEditor(Gtk.Box):
         self.marking = False  # a box drawn on the picture marks the object to follow (set_marking)
         self.lost_spans = []  # where the object followed was lost: [(start, end)] (times of the clip)
         self.zoom_timer = None  # until the filmstrip of a changed trim is asked for
+        # what the Stabilize tab's list of marks shows, and the idle that fills it (_show_marks); here, not
+        # with the tab: a picture has no Stabilize tab, but dispose() still looks at it
+        self.marks_key, self.marks_idle = None, None
         # (before the widgets: setting them up can move the playhead)
         self.stills = StillFrames(self)  # the sharp frame at the playhead while it doesn't play
         self.player = Player(self)
@@ -6172,7 +6175,6 @@ class ClipEditor(Gtk.Box):
         row.append(self.clear_marks_btn)
         self.follow_box.append(row)
         self.marks_list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-        self.marks_key, self.marks_idle = None, None  # (what the list shows, _show_marks)
         self.follow_box.append(self.marks_list)
         self.follow_hint = label("", css="hint", wrap=True, selectable=True, max_width_chars=20, visible=False)
         self.follow_box.append(self.follow_hint)

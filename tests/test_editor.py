@@ -705,6 +705,26 @@ def latest_only():
         assert ran[1][1] < 1.0, ("stop() didn't cancel it", ran)
 
 
+def picture_panel():
+    """ a picture's panel (it has no Stabilize tab) goes, as when another clip is shown or the panel is made
+    again once ffmpeg's abilities are known, without an error """
+    pic = vctest.media("pic.jpg")
+    win = app.window
+    win.add_paths([pic])
+    yield from wait(lambda: any(c.path == pic and c.state == 'ok' for c in win.clips), 10, "pic.jpg read")
+    c = next(c for c in win.clips if c.path == pic)
+    try:
+        p = panel_for(pic)
+        assert p.clip.is_image
+        win.show_panel(c)  # (made again: the one before is disposed)
+        assert win.panel is not p and win.panel.clip is c
+        yield from sleep(0.2)
+        panel_for(LONG)
+    finally:
+        win.remove_clip(c)
+    yield from sleep(0.2)
+
+
 def split_tab():
     """ the Split tab: the search starts by itself; stopped part way, it carries on; a split point shows the three frames before it
     and the three from it on, sharp once they come, the playhead's side shaded; the arrow keys move it a frame; the pieces become clips
@@ -1019,7 +1039,7 @@ def trim_zoom():
     assert abs(2 * tl.box_half() - tl.GRAB) < 1e-6, tl.box_half()
 
 
-SCENARIOS = [latest_only, tab_buttons_no_preview, hover_preview, trim_zoom, split_tab, split_list_keys, gstreamer_alone, frames_alone, frames_end_moved, frames_paused_for_saving, frames_with_sound,
+SCENARIOS = [latest_only, picture_panel, tab_buttons_no_preview, hover_preview, trim_zoom, split_tab, split_list_keys, gstreamer_alone, frames_alone, frames_end_moved, frames_paused_for_saving, frames_with_sound,
              on_trial, another_clip_while_playing, scrubbing, stepping, stepping_uneven, trimmed_end, tabs_and_time, start_cancelled,
              stabilized, stabilized_view, follow_object]
 

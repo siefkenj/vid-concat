@@ -120,13 +120,13 @@ The tests make their own media with ffmpeg the first time (`tests/make_media.sh`
 
 CI (`.github/workflows/ci.yml`) runs:
 
-- the tests on Ubuntu 24.04;
-- the tests on Ubuntu 22.04 (older GTK and ffmpeg), as a check that doesn't block;
+- the tests in the development container (below), built from `.devcontainer/` as VS Code builds it;
+- the tests on Ubuntu 22.04 (older GTK and ffmpeg), outside the container, as a check that doesn't block;
 - a compile and launcher check on Python 3.8 and 3.13.
 
 ## Development container
 
-`.devcontainer/` has the same Ubuntu 24.04 setup as CI, plus vim as the editor for git. In
+`.devcontainer/` is the setup CI runs the tests in (Ubuntu 24.04), plus vim as the editor for git. In
 VS Code, choose **Reopen in Container**. Nothing runs when it starts; `tests/run.sh` makes the
 test media the first time. To try the window by hand, open the desktop on forwarded port 6080
 (password `vscode`), then run `./vid-combine.py tests/media` in a terminal.

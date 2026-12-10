@@ -1,7 +1,7 @@
 {
     "name": "Vid Combine (GTK 4 + ffmpeg)",
-    // The same Ubuntu as the CI runner (.github/workflows/ci.yml), so the dev container and CI test
-    // against the same GTK, libadwaita, PyGObject and ffmpeg.
+    // CI (.github/workflows/ci.yml) builds this container and runs the tests in it, so they run against
+    // the same GTK, libadwaita, PyGObject and ffmpeg here and there. A change here changes CI too.
     "image": "mcr.microsoft.com/devcontainers/base:ubuntu-24.04",
     "features": {
         // What the script needs to run, and what the tests need:

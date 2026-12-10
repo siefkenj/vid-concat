@@ -10,19 +10,38 @@ permissions:
 
 jobs:
   test:
-    name: Tests (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    # In the dev container (.devcontainer/devcontainer.json), built here as VS Code builds it: the tests
+    # run against the same GTK, libadwaita, PyGObject, GStreamer and ffmpeg as on your machine.
+    name: Tests (dev container)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache the test media
+        uses: actions/cache@v4
+        with:
+          path: tests/media
+          key: media-devcontainer-${{ hashFiles('tests/make_media.sh', '.devcontainer/*') }}
+
+      - name: Run the tests in the dev container
+        uses: devcontainers/ci@v0.3
+        env:
+          # the runners have no GPU: draw in software from the start rather than relying on GTK's fallback
+          GSK_RENDERER: cairo
+        with:
+          push: never
+          env: GSK_RENDERER
+          runCmd: |
+            echo "GTK $(dpkg-query -W -f '${Version}' libgtk-4-1), libadwaita $(dpkg-query -W -f '${Version}' libadwaita-1-0)"
+            ffmpeg -version | head -1
+            tests/run.sh
+
+  compat:
     # Ubuntu 22.04 has older GTK (4.6), libadwaita (1.1) and ffmpeg (4.4): a check that the script still
-    # works there, but not one that blocks a merge.
-    continue-on-error: ${{ matrix.experimental }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-24.04
-            experimental: false
-          - os: ubuntu-22.04
-            experimental: true
+    # works there, but not one that blocks a merge. (Outside the dev container, which is Ubuntu 24.04.)
+    name: Tests (Ubuntu 22.04, older GTK and ffmpeg)
+    runs-on: ubuntu-22.04
+    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
 
@@ -40,11 +59,10 @@ jobs:
         uses: actions/cache@v4
         with:
           path: tests/media
-          key: media-${{ matrix.os }}-${{ hashFiles('tests/make_media.sh') }}
+          key: media-ubuntu-22.04-${{ hashFiles('tests/make_media.sh') }}
 
       - name: Run the tests
         env:
-          # the runners have no GPU: draw in software from the start rather than relying on GTK's fallback
           GSK_RENDERER: cairo
         run: tests/run.sh
 
