@@ -74,7 +74,7 @@ from fractions import Fraction
 
 APP_NAME = "Vid Combine"
 APP_ID = "io.github.vidcombine.CombineVideos"
-VERSION = "2.50"  # a minor bump for every change
+VERSION = "2.52"  # a minor bump for every change
 TITLE = "{} ({})".format(APP_NAME, VERSION)  # the main window's title
 # the output sizes offered after the clips' own (in the Auto menu): a few landscape, a few portrait
 COMMON_SIZES = [(3840, 2160, "4K"), (1920, 1080, "1080p"), (1280, 720, "720p"),
@@ -7478,7 +7478,6 @@ class ClipRow(Gtk.ListBoxRow):
 
         texts = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, hexpand=True, valign=Gtk.Align.CENTER)
         self.title = label(clip.name, ellipsize=Pango.EllipsizeMode.MIDDLE)
-        self.title.set_tooltip_text(clip.path)
         self.subtitle = label("Reading…", css="subtitle", ellipsize=Pango.EllipsizeMode.END, wrap=True, lines=2)
         self.badges = label("", css="badges", ellipsize=Pango.EllipsizeMode.END, visible=False)
         self.render_label = label("", css="subtitle", ellipsize=Pango.EllipsizeMode.END, visible=False)
@@ -7486,6 +7485,11 @@ class ClipRow(Gtk.ListBoxRow):
         for w in (self.title, self.subtitle, self.badges, self.render_label):
             texts.append(w)
         box.append(texts)
+        # the thumbnail and the texts: everything about the clip, in full (the row cuts its texts short).
+        # Made when the pointer rests there, so it is never stale and the file isn't looked at till then
+        for w in (self.thumb_stack, texts):
+            w.set_has_tooltip(True)
+            w.connect("query-tooltip", lambda w, x, y, kb, tip: (tip.set_markup(self.tooltip_markup()), True)[1])
 
         self.stab_spinner = Gtk.Spinner(visible=False, tooltip_text="Analyzing camera motion")
         box.append(self.stab_spinner)
@@ -7561,7 +7565,6 @@ class ClipRow(Gtk.ListBoxRow):
             self.thumb_stack.set_visible_child_name("error")
             self.subtitle.set_text(c.error or "Can't be used")
             self.subtitle.add_css_class("error-text")
-            self.subtitle.set_tooltip_text((c.error or "") + "\nThis file will be skipped.")
         else:
             thumb = c.list_thumb or c.thumb
             if thumb is not None:
@@ -7577,7 +7580,24 @@ class ClipRow(Gtk.ListBoxRow):
                           c.vcodec, "sound" if c.has_audio else "no sound"]
             self.subtitle.set_text(" · ".join(parts))
             self.subtitle.remove_css_class("error-text")
-        badges = []
+        badges = self.badge_list()
+        self.badges.set_text("\n".join(badges))  # one a line
+        self.badges.set_visible(bool(badges))
+        self.stab_spinner.set_visible(c.stab_on and c.stab_state == 'analyzing')
+        self.stab_spinner.set_spinning(c.stab_on and c.stab_state == 'analyzing')
+        ok = c.state == 'ok'
+        mute_all = self.main.mute_all
+        self.mute_btn.set_sensitive(ok and c.has_audio and not mute_all)
+        self.mute_btn.set_active(c.muted)
+        self.mute_btn.set_icon_name("audio-volume-muted-symbolic" if c.muted or not c.has_audio or mute_all
+                                    else "audio-volume-high-symbolic")
+        self.mute_btn.set_tooltip_text("The whole output is muted" if mute_all else
+                                       "No sound in this clip" if not c.has_audio else
+                                       "Unmute this clip" if c.muted else "Mute this clip")
+
+    def badge_list(self):
+        """ what was done to the clip, as the row lists it """
+        c, badges = self.clip, []
         if c.effective_crop:
             badges.append("cropped to {}×{}".format(c.crop[2], c.crop[3]))
         if not c.is_image and (c.trim_in > 0 or c.trim_out is not None):
@@ -7593,19 +7613,47 @@ class ClipRow(Gtk.ListBoxRow):
             badges.append("stabilized" + state)
         if c.muted and c.has_audio:
             badges.append("muted")
-        self.badges.set_text("\n".join(badges))  # one a line
-        self.badges.set_visible(bool(badges))
-        self.stab_spinner.set_visible(c.stab_on and c.stab_state == 'analyzing')
-        self.stab_spinner.set_spinning(c.stab_on and c.stab_state == 'analyzing')
-        ok = c.state == 'ok'
-        mute_all = self.main.mute_all
-        self.mute_btn.set_sensitive(ok and c.has_audio and not mute_all)
-        self.mute_btn.set_active(c.muted)
-        self.mute_btn.set_icon_name("audio-volume-muted-symbolic" if c.muted or not c.has_audio or mute_all
-                                    else "audio-volume-high-symbolic")
-        self.mute_btn.set_tooltip_text("The whole output is muted" if mute_all else
-                                       "No sound in this clip" if not c.has_audio else
-                                       "Unmute this clip" if c.muted else "Mute this clip")
+        return badges
+
+    def tooltip_markup(self):
+        """ everything about the clip, in full: its name and folder, what the file is, what was done to it """
+        c, esc = self.clip, GLib.markup_escape_text
+        lines = ["<b>{}</b>".format(esc(c.name)), esc(os.path.dirname(c.path))]
+        try:
+            lines.append(fmt_bytes(os.path.getsize(c.path)))
+        except OSError:
+            lines.append("The file can't be found")
+        if c.state == 'probing':
+            return "\n".join(lines + ["", "Reading…"])
+        if c.state == 'error':
+            return "\n".join(lines + ["", esc(c.error or "Can't be used"), "This file will be skipped."])
+        # the file's own picture, upright (as the clip is before it is cropped or turned: those are changes)
+        size = "{}×{}".format(max(2, int(round(c.width * c.sar))), c.height)
+        if c.sar != 1:
+            size += " (from {}×{} pixels that aren't square)".format(c.width, c.height)
+        if c.is_image:
+            about = ["Still image, {}, shown for {:g} s".format(size, c.image_duration)]
+        else:
+            about = ["{}, {}".format(size, "{} fps".format(fps_label(c.fps)) if c.fps else "frame rate unknown"),
+                     "{} long, {} video, {}".format(fmt_time(c.duration), (c.vcodec or "unknown").upper(),
+                                                    "with sound" if c.has_audio else "no sound")]
+        if c.rotation:
+            about.append("Turned {:g}° to stand upright, as the file asks".format(c.rotation))
+        if c.hdr:
+            about.append("HDR ({})".format(c.hdr))
+        done = []
+        if c.rotate or c.hflip:
+            done.append(" and ".join(filter(None, ["turned {:g}°".format(c.rotate) if c.rotate else "",
+                                                   "mirrored" if c.hflip else ""])))
+        done += self.badge_list()
+        if c.stab_on and c.stab_state == 'error' and c.stab_error:
+            done.append(c.stab_error)
+        if self.render_status:
+            done.append(self.render_status)
+        lines += [""] + [esc(t) for t in about]
+        if done:
+            lines += ["", "<b>Changes</b>"] + [esc(t[:1].upper() + t[1:]) for t in done]
+        return "\n".join(lines)
 
 
 class MainWindow(Gtk.ApplicationWindow):
@@ -10083,7 +10131,7 @@ class SplitTab:
         self.find_note = label("", css="hint", wrap=True)
         box.append(self.find_note)
         g = ed._grid(box)
-        self.threshold_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 5, 90, 1)
+        self.threshold_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 5, 100, 1)
         self.threshold_scale.set_value(round(st.threshold * 100))
         self.threshold_scale.set_hexpand(True)
         self.threshold_scale.set_draw_value(True)

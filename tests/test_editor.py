@@ -714,6 +714,14 @@ def picture_panel():
     yield from wait(lambda: any(c.path == pic and c.state == 'ok' for c in win.clips), 10, "pic.jpg read")
     c = next(c for c in win.clips if c.path == pic)
     try:
+        # its row's tooltip, and a video's: everything in full, the name first, as Pango markup
+        for clip, want in ((c, ["Still image", "4032×3024"]), (next(x for x in win.clips if x.path == LONG),
+                                                                ["30 fps", "with sound", "H264"])):
+            markup = win.rows[clip.id].tooltip_markup()
+            ok, attrs, text, accel = vc.Pango.parse_markup(markup, -1, "\0")
+            lines = text.split("\n")
+            assert lines[:2] == [clip.name, os.path.dirname(clip.path)], lines
+            assert all(w in text for w in want), (want, text)
         p = panel_for(pic)
         assert p.clip.is_image
         win.show_panel(c)  # (made again: the one before is disposed)
