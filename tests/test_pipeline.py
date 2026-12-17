@@ -144,22 +144,25 @@ def render(s, out, preview=False):
 
 
 w, h, fps = vc.default_settings(order)
-render(vc.RenderSettings(w, h, fps, ext=".mkv"), os.path.join(out_dir, "parts.mkv"))
-# A/V sync: audio and video stream lengths in an mp4 (mkv streams don't carry durations)
-info, _ = render(vc.RenderSettings(w, h, fps, ext=".mp4"), os.path.join(out_dir, "parts.mp4"))
-v = [float(x["duration"]) for x in info["streams"] if x["codec_type"] == "video"][0]
-au = [float(x["duration"]) for x in info["streams"] if x["codec_type"] == "audio"][0]
-print("  mp4 video {:.3f} s, audio {:.3f} s (difference {:.0f} ms)".format(v, au, abs(v - au) * 1000))
+def stream_end(path, kind):
+    """ where a stream's last packet ends (Matroska records no length for each stream) """
+    out = subprocess.check_output(["ffprobe", "-v", "error", "-select_streams", kind, "-show_entries",
+                                   "packet=pts_time,duration_time", "-of", "csv=p=0", path]).decode()
+    return max(float(a) + float(b or 0) for a, b in (line.split(",")[:2] for line in out.split() if line))
+
+
+render(vc.RenderSettings(w, h, fps), os.path.join(out_dir, "parts.mkv"))
+# A/V sync: the audio and video streams end together
+v, au = stream_end(os.path.join(out_dir, "parts.mkv"), "v"), stream_end(os.path.join(out_dir, "parts.mkv"), "a")
+print("  video {:.3f} s, audio {:.3f} s (difference {:.0f} ms)".format(v, au, abs(v - au) * 1000))
 assert abs(v - au) < 0.1
 # change one clip: only its part is encoded again
 lb.muted = False
-_, n = render(vc.RenderSettings(w, h, fps, ext=".mp4"), os.path.join(out_dir, "parts2.mp4"))
+_, n = render(vc.RenderSettings(w, h, fps), os.path.join(out_dir, "parts2.mkv"))
 assert n == 1, n
-info, _ = render(vc.RenderSettings(w, h, fps, mute_all=True, ext=".mkv"), os.path.join(out_dir, "muted.mkv"))
+info, _ = render(vc.RenderSettings(w, h, fps, mute_all=True), os.path.join(out_dir, "muted.mkv"))
 assert all(x["codec_type"] == "video" for x in info["streams"]), "muting the output left a sound track"
-render(vc.RenderSettings(w, h, fps, ext=".mp4"), os.path.join(out_dir, "preview.mp4"), preview=True)
-if "libvpx-vp9" in caps.encoders and "libopus" in caps.encoders:
-    render(vc.RenderSettings(640, 360, fps, crf=30, ext=".webm"), os.path.join(out_dir, "small.webm"))
+render(vc.RenderSettings(w, h, fps), os.path.join(out_dir, "preview.mp4"), preview=True)
 
 
 # vid.stab: the saved video is made with the moves the stabilized view draws (stab_path), and those are the
@@ -207,7 +210,7 @@ if caps.stab_method == "vidstab":
     # and the whole's moves from the piece's first frame on (not smoothed and zoomed on its own)
     piece = sh.snapshot()
     piece.trim_in = 2.0
-    s30 = vc.RenderSettings(640, 360, Fraction(30), ext=".mkv")
+    s30 = vc.RenderSettings(640, 360, Fraction(30))
     whole_p, piece_p = vc.part_spec(caps, sh, s30, parts_dir), vc.part_spec(caps, piece, s30, parts_dir, whole=sh)
     assert piece_p["analysis"]["key"] == whole_p["analysis"]["key"] and piece_p["moves"]["first"] == 30, \
         (piece_p["analysis"]["key"], piece_p["moves"]["first"])
@@ -252,8 +255,8 @@ pq2.trim_in = 0.5
 assert (pq.hdr, hlg.hdr, a.hdr, pic.hdr) == ("PQ", "HLG", None, None), (pq.hdr, hlg.hdr, a.hdr, pic.hdr)
 assert caps.can_tonemap, "this ffmpeg has no lut3d: HDR can't be tested"
 assert vc.Caps().can_tonemap  # pictures wanted before ffmpeg has been asked are converted too
-enc = caps.hdr_encoder(".mkv")
-plan = lambda clips, keep=True, ext=".mkv": vc.hdr_plan(caps, [c.color for c in clips], keep, ext)
+enc = caps.hdr_encoder()
+plan = lambda clips, keep=True: vc.hdr_plan(caps, [c.color for c in clips], keep)
 assert plan([a, b]) == (None, ""), plan([a, b])
 for clips, keep in (([pq, a], True), ([pq, hlg], True), ([pq, pq2], False), ([pq, pic], True)):
     out, note = plan(clips, keep)
@@ -284,18 +287,18 @@ if {"zscale", "tonemap"} <= caps.filters:
 
 order = [pq, pq2]
 expected = sum(c.effective_duration for c in order)
-s = vc.RenderSettings(640, 360, Fraction(30), ext=".mp4")
+s = vc.RenderSettings(640, 360, Fraction(30))
 if enc:
-    s.hdr = plan(order, ext=".mp4")[0]
-    render(s, os.path.join(out_dir, "hdr.mp4"))
-    assert video_color(os.path.join(out_dir, "hdr.mp4")) == ("yuv420p10le", "smpte2084", "bt2020"), \
-        video_color(os.path.join(out_dir, "hdr.mp4"))
+    s.hdr = plan(order)[0]
+    render(s, os.path.join(out_dir, "hdr.mkv"))
+    assert video_color(os.path.join(out_dir, "hdr.mkv")) == ("yuv420p10le", "smpte2084", "bt2020"), \
+        video_color(os.path.join(out_dir, "hdr.mkv"))
 # the preview of HDR clips is SDR
 render(s, os.path.join(out_dir, "hdr-preview.mp4"), preview=True)
 assert video_color(os.path.join(out_dir, "hdr-preview.mp4")) == ("yuv420p", "bt709", "bt709"), \
     video_color(os.path.join(out_dir, "hdr-preview.mp4"))
 # keeping HDR turned off: SDR, though every clip is HDR
-s = vc.RenderSettings(640, 360, Fraction(30), ext=".mkv")
+s = vc.RenderSettings(640, 360, Fraction(30))
 s.hdr = plan(order, keep=False)[0]
 assert s.hdr is None
 render(s, os.path.join(out_dir, "hdr-off.mkv"))
@@ -304,7 +307,7 @@ assert video_color(os.path.join(out_dir, "hdr-off.mkv")) == ("yuv420p", "bt709",
 # mixed HDR and SDR: all SDR (the HDR clip first, so the file's colour tags are its part's)
 order = [hlg, a, pq]
 expected = sum(c.effective_duration for c in order)
-s = vc.RenderSettings(640, 360, Fraction(30), ext=".mkv")
+s = vc.RenderSettings(640, 360, Fraction(30))
 s.hdr = plan(order)[0]
 assert s.hdr is None
 render(s, os.path.join(out_dir, "mixed.mkv"))
@@ -321,7 +324,7 @@ assert cuts.split_point(1.02) is None and cuts.split_point(7.99) is None  # noth
 # the cut is at the frame shown there: the first starting at or after the playhead
 fps = float(cuts.fps)
 assert abs(cuts.split_point(3.0) - 3.0) < 1e-9 and abs(cuts.split_point(3.0 + 0.6 / fps) - (3.0 + 1 / fps)) < 1e-9
-s = vc.RenderSettings(640, 360, Fraction(30), crf=0, preset="ultrafast", ext=".mkv")
+s = vc.RenderSettings(640, 360, Fraction(30), crf=0, preset="ultrafast")
 
 
 def frame_sums(c, name):

@@ -249,7 +249,7 @@ for name, edits, zoom_mode in (("cropped", dict(crop=(160, 90, 320, 180)), "adap
     # (not smoothed: smoothing makes it lag a little behind the object as it speeds up and slows down)
     c.stab.update(track=(mark(1.0), mark(2.5)), follow_zoom=zoom_mode, follow_smoothing=0)
     dw, dh = c.display_size
-    s = vc.RenderSettings(dw, dh, Fraction(30), ext=".mkv")
+    s = vc.RenderSettings(dw, dh, Fraction(30))
     p = vc.part_spec(caps, c, s, parts_dir)
     assert p['analysis']['kind'] == 'track' and p['moves']['kind'] == 'track'
     vc.run_analysis(caps, p['analysis'], vc.Job(), lambda f: None)
@@ -276,7 +276,7 @@ c = clip(crop=(160, 90, 320, 180))
 c.stab['track'] = (mark(1.0), mark(2.5))
 piece = c.snapshot()
 piece.trim_in = 2.0
-s = vc.RenderSettings(320, 180, Fraction(30), ext=".mkv")
+s = vc.RenderSettings(320, 180, Fraction(30))
 whole_p, piece_p = vc.part_spec(caps, c, s, parts_dir), vc.part_spec(caps, piece, s, parts_dir, whole=c)
 assert piece_p['analysis']['key'] == whole_p['analysis']['key'] and piece_p['moves']['first'] == 60, \
     piece_p['moves']['first']

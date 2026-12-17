@@ -54,6 +54,7 @@ import sys
 import enum
 import json
 import math
+import glob
 import time
 import heapq
 import bisect
@@ -74,7 +75,7 @@ from fractions import Fraction
 
 APP_NAME = "Vid Combine"
 APP_ID = "io.github.vidcombine.CombineVideos"
-VERSION = "2.52"  # a minor bump for every change
+VERSION = "2.56"  # a minor bump for every change
 TITLE = "{} ({})".format(APP_NAME, VERSION)  # the main window's title
 # the output sizes offered after the clips' own (in the Auto menu): a few landscape, a few portrait
 COMMON_SIZES = [(3840, 2160, "4K"), (1920, 1080, "1080p"), (1280, 720, "720p"),
@@ -82,7 +83,7 @@ COMMON_SIZES = [(3840, 2160, "4K"), (1920, 1080, "1080p"), (1280, 720, "720p"),
 # nothing is kept here any more (everything temporary is in RAM, see session_dir, and messages go to the
 # console); earlier versions left a log and temporary files, which are removed at start-up
 OLD_CACHE_DIR = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "vid-combine")
-OUTPUT_EXTS = (".mkv", ".mp4", ".mov", ".m4v", ".webm")
+OUTPUT_EXTS = (".mkv",)  # (Matroska holds any codec, sound and subtitles)
 MEDIA_EXTS = {
     ".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi", ".wmv", ".flv", ".mpg", ".mpeg", ".mts",
     ".m2ts", ".ts", ".3gp", ".ogv", ".vob", ".mxf", ".dv",
@@ -732,6 +733,8 @@ class Caps:
         self.tracker = None  # the OpenCV tracker following an object uses, e.g. "CSRT (OpenCV 4.6.0)", or None
         self.tracker_problem = "not checked yet"  # why there is none
         self.tracker_checked = False  # (asked after the rest, check_tracker: only following an object needs it)
+        self.mkv_default_mode = True  # whether the Matroska muxer has -default_mode (ffmpeg 4.4 and later)
+        self.hw = {}  # hardware encoder -> True when a test encode worked, or why not (test_encoder); untested: absent
 
     @property
     def can_tonemap(self):
@@ -739,9 +742,9 @@ class Caps:
         built without them, so this is assumed until ffmpeg has been asked (pictures can be wanted sooner). """
         return not self.checked or {"lut3d", "setparams"} <= self.filters
 
-    def hdr_encoder(self, ext):
-        """ the encoder that can keep HDR (10 bits a sample) in a file of this type, or None """
-        for enc in HDR_ENCODERS[".webm" if ext == ".webm" else ""]:
+    def hdr_encoder(self):
+        """ the encoder that can keep HDR (10 bits a sample), or None """
+        for enc in HDR_ENCODERS:
             if HDR_PIX_FMT in self.pix_fmts.get(enc, ()):
                 return enc
         return None
@@ -788,6 +791,28 @@ class Caps:
             problem = str(e)
         self.tracker, self.tracker_problem, self.tracker_checked = tracker, problem, True
 
+    def hw_encoders(self):
+        """ the hardware encoders this ffmpeg was built with (whether the computer has the hardware is
+        another matter: test_encoder) """
+        return [e for e, (name, family, vendor) in VIDEO_CODECS.items() if vendor and e in self.encoders]
+
+    def test_encoder(self, enc, job):
+        """ encode a few frames with a hardware encoder, as an output would be (encoder_args): None when
+        it works, else why not. ffmpeg lists every encoder it was built with, whether or not the computer
+        has the graphics card (and driver) it needs, so only trying tells. """
+        if enc.endswith("_vaapi") and not vaapi_device():
+            return "no VA-API device (/dev/dri/renderD*)"
+        s = RenderSettings(320, 240, Fraction(30))
+        vf = ",".join(filter(None, ["format=yuv420p", hw_upload_filter(enc)]))
+        cmd = ([self.ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error"] + encoder_device_args(enc)
+               + ["-f", "lavfi", "-i", "testsrc2=size=320x240:rate=30", "-frames:v", "15", "-vf", vf]
+               + encoder_args(enc, s) + ["-f", "null", "-"])
+        try:
+            job.run(cmd, timeout=30, background=True)
+        except UserError as e:
+            return hw_failure(e.details or str(e))
+        return None
+
     @property
     def h264_encoder(self):
         for enc in ("libx264", "libopenh264", "mpeg4"):
@@ -817,7 +842,9 @@ class Caps:
                 self.encoders = set(re.findall(r"^\s*[VAS][\w.]{5}\s+(\S+)", out.decode("utf-8", "replace"), re.M))
                 out, _ = job.run([self.ffmpeg, "-hide_banner", "-filters"], timeout=20)
                 self.filters = set(re.findall(r"^\s*[\w.|]{2,3}\s+(\w+)\s+\S+->\S+", out.decode("utf-8", "replace"), re.M))
-                for enc in {e for encs in HDR_ENCODERS.values() for e in encs} & self.encoders:
+                out, _ = job.run([self.ffmpeg, "-hide_banner", "-h", "muxer=matroska"], timeout=20)
+                self.mkv_default_mode = b"default_mode" in out
+                for enc in set(HDR_ENCODERS) & self.encoders:
                     out, _ = job.run([self.ffmpeg, "-hide_banner", "-h", "encoder=" + enc], timeout=20)
                     m = re.search(r"Supported pixel formats:(.*)", out.decode("utf-8", "replace"))
                     self.pix_fmts[enc] = set(m.group(1).split()) if m else set()
@@ -841,12 +868,16 @@ class Caps:
                  "ffprobe: " + (self.ffprobe or "not found"),
                  "version: " + (self.version or "unknown"),
                  "video encoder: " + (self.h264_encoder or "none"),
-                 "webm encoder: " + ("libvpx-vp9" if "libvpx-vp9" in self.encoders else "none"),
+                 "H.265 encoder: " + ("libx265" if "libx265" in self.encoders else "none"),
+                 "hardware encoders: " + (", ".join("{} ({})".format(e, "works" if self.hw.get(e) is True else
+                                                                    "untested" if e not in self.hw else
+                                                                    "not available: " + self.hw[e])
+                                                    for e in self.hw_encoders()) or "none in this ffmpeg"),
                  "stabilization: " + stab.get(self.stab_method, "not available"),
                  "following an object: " + (self.tracker or "not available ({})".format(self.tracker_problem)),
                  "HDR to SDR: " + ("lut3d" if self.can_tonemap else "not available (no lut3d filter)"),
-                 "keeping HDR: " + (", ".join("{} ({})".format(ENCODER_NAMES[e], e) for e in filter(
-                     None, (self.hdr_encoder(".mkv"), self.hdr_encoder(".webm")))) or "not available (no 10-bit encoder)")]
+                 "keeping HDR: " + ("{} ({})".format(ENCODER_NAMES[self.hdr_encoder()], self.hdr_encoder())
+                                    if self.hdr_encoder() else "not available (no 10-bit encoder)")]
         return "\n".join(lines)
 
 
@@ -898,8 +929,8 @@ HDR_TRANSFERS = {"smpte2084": "PQ", "arib-std-b67": "HLG"}  # ffprobe's color_tr
 HDR_PIX_FMT = "yuv420p10le"
 # the encoders that can keep HDR, best first: HEVC is what HDR players and TVs expect; 10-bit H.264 plays
 # in mpv and VLC but rarely on TVs or in browsers
-HDR_ENCODERS = {"": ("libx265", "libx264"), ".webm": ("libvpx-vp9",)}
-ENCODER_NAMES = {"libx265": "HEVC", "libx264": "H.264", "libvpx-vp9": "VP9"}
+HDR_ENCODERS = ("libx265", "libx264")
+ENCODER_NAMES = {"libx265": "HEVC", "libx264": "H.264"}
 # the order x265's master-display wants: G(x,y)B(x,y)R(x,y)WP(x,y)L(max,min)
 MASTERING_KEYS = ("green_x", "green_y", "blue_x", "blue_y", "red_x", "red_y", "white_point_x", "white_point_y",
                   "max_luminance", "min_luminance")
@@ -936,7 +967,7 @@ def hdr_kind(color):
     return color.get('hdr'), color.get('primaries') or "bt2020"
 
 
-def hdr_plan(caps, colors, keep, ext):
+def hdr_plan(caps, colors, keep):
     """ (out, note): what happens to HDR in an output made from clips with these colours (color_info).
     HDR is kept only when every clip is HDR of the same kind, so all of them look right side by side;
     then `out` is the output's colour, with the encoder to keep it. Otherwise `out` is None: the output is
@@ -946,7 +977,7 @@ def hdr_plan(caps, colors, keep, ext):
         return None, ""
     kinds = {hdr_kind(c) for c in hdr}
     names = " and ".join(sorted({c['hdr'] for c in hdr}))
-    enc = caps.hdr_encoder(ext)
+    enc = caps.hdr_encoder()
     if len(hdr) == len(colors) and len(kinds) == 1 and keep and enc:
         first = hdr[0]
         mastering = {c['mastering'] for c in hdr}
@@ -966,7 +997,7 @@ def hdr_plan(caps, colors, keep, ext):
     elif not keep:
         why = "HDR ({}) is made SDR, because keeping it is off".format(names)
     else:
-        why = "HDR ({}) is made SDR: this ffmpeg has no 10-bit encoder for {} files".format(names, ext)
+        why = "HDR ({}) is made SDR: this ffmpeg has no 10-bit encoder".format(names)
     if not caps.can_tonemap:
         return None, why[0].upper() + why[1:] + "; but this ffmpeg can't convert HDR (no lut3d filter), " \
             "so the HDR clips will look washed out."
@@ -1075,10 +1106,7 @@ def hdr_video_args(s):
     and light level, which HDR players use to fit the picture to the screen """
     h = s.hdr
     enc = h['encoder']
-    if enc == "libvpx-vp9":
-        v = ["-c:v", "libvpx-vp9", "-crf", str(min(63, s.crf + 12)), "-b:v", "0", "-row-mt", "1",
-             "-deadline", "good", "-cpu-used", "3", "-profile:v", "2"]
-    elif enc == "libx265":
+    if enc == "libx265":
         # x265's CRF gives about the same quality as x264's a few steps lower
         params = ["log-level=error"]
         if h['mastering']:
@@ -1131,6 +1159,7 @@ def parse_probe(info):
         'fps': fps, 'duration': duration, 'is_image': is_image,
         'video_index': video['index'], 'audio_index': audio.get('index'),
         'vcodec': video.get('codec_name', '?'),
+        'acodec': audio.get('codec_name', '') if audio else '',
         'color': color_info(video),
     }
 
@@ -1356,6 +1385,7 @@ class FileInfo:
     video_index: int = None
     audio_index: int = None
     vcodec: str = ""
+    acodec: str = ""  # (the sound's codec, "" when there is none)
     color: dict = dataclasses.field(default_factory=dict)  # color_info: whether it is HDR, its colour space
 
 
@@ -1371,6 +1401,11 @@ class Edits:
     hflip: bool = False  # then mirrored left-right (any other mix of turns and mirrors comes to this)
     mirror_v: bool = False  # only for showing it: the mirror is shown as top-bottom (see view_turn)
     stab: dict = dataclasses.field(default_factory=lambda: dict(DEFAULT_STAB))
+    # subtitle files for the video, timed from its start: ((path of a .srt file, language: an ISO 639-2 code
+    # from LANGUAGES or "und", the track's name or "" for the language's, whether its track is shown by default),
+    # …); each language is a subtitle track of the output (subtitle_tracks). At most one is the default. Tuples,
+    # so a copy can share them.
+    subtitles: tuple = ()
 
     def copy(self):
         return dataclasses.replace(self, stab=dict(self.stab))  # (the crop is a tuple: it is never changed)
@@ -2799,10 +2834,33 @@ def detect_crop(caps, clip, job):
 
 # ---------------------------------------------------------------- the ffmpeg command
 
+# the video codecs an output can be made with (Codec in the window): encoder -> (name, codec family, the
+# hardware's maker or "" for a software encoder). A hardware encoder is offered once a test encode with it
+# has worked (Caps.test_encoder). COPY_CODEC keeps the video as it is.
+VIDEO_CODECS = {
+    "libx264": ("H.264 (x264)", "h264", ""),
+    "libx265": ("H.265 / HEVC (x265)", "hevc", ""),
+    "h264_nvenc": ("H.264 (NVIDIA NVENC)", "h264", "NVIDIA"),
+    "hevc_nvenc": ("H.265 (NVIDIA NVENC)", "hevc", "NVIDIA"),
+    "h264_qsv": ("H.264 (Intel Quick Sync)", "h264", "Intel"),
+    "hevc_qsv": ("H.265 (Intel Quick Sync)", "hevc", "Intel"),
+    "h264_vaapi": ("H.264 (VA-API)", "h264", "VA-API"),
+    "hevc_vaapi": ("H.265 (VA-API)", "hevc", "VA-API"),
+    "h264_amf": ("H.264 (AMD AMF)", "h264", "AMD"),
+    "hevc_amf": ("H.265 (AMD AMF)", "hevc", "AMD"),
+    "h264_videotoolbox": ("H.264 (Apple VideoToolbox)", "h264", "Apple"),
+    "hevc_videotoolbox": ("H.265 (Apple VideoToolbox)", "hevc", "Apple"),
+}
+DEFAULT_CODEC = "libx264"
+COPY_CODEC = "copy"
+
+
 class RenderSettings:
-    def __init__(self, width, height, fps, mute_all=False, crf=20, preset="medium", ext=".mkv"):
+    """ how a video is made (always as .mkv: OUTPUT_EXTS) """
+    def __init__(self, width, height, fps, mute_all=False, crf=20, preset="medium", codec=DEFAULT_CODEC):
         self.width, self.height, self.fps = width, height, fps
-        self.mute_all, self.crf, self.preset, self.ext = mute_all, crf, preset, ext
+        self.mute_all, self.crf, self.preset = mute_all, crf, preset
+        self.codec = codec  # a VIDEO_CODECS encoder, or COPY_CODEC
         self.hdr = None  # the output's colour when HDR is kept (hdr_plan), None for SDR
 
 
@@ -2829,27 +2887,149 @@ def preview_codec_args(caps):
     return ["-c:v", "mpeg4", "-q:v", "5", "-g", "12"]
 
 
-def codec_args(caps, s):
-    if s.ext == ".webm":
-        if "libvpx-vp9" not in caps.encoders or "libopus" not in caps.encoders:
-            raise UserError("This ffmpeg can't write .webm files (libvpx-vp9 or libopus is missing). "
-                            "Use .mkv or .mp4 instead.")
-        if s.hdr:
-            return hdr_video_args(s), ["-c:a", "libopus", "-b:a", "128k"]
-        return (["-c:v", "libvpx-vp9", "-crf", str(min(63, s.crf + 12)), "-b:v", "0", "-row-mt", "1",
-                 "-deadline", "good", "-cpu-used", "3"], ["-c:a", "libopus", "-b:a", "128k"])
+def audio_args():
+    """ how the sound of a finished video is encoded """
+    return ["-c:a", "aac", "-b:a", "160k"]
+
+
+def video_encoder(caps, s):
+    """ the encoder an output's video is made with: the HDR encoder when HDR is kept, else the codec chosen;
+    H.264 is x264's, or what this ffmpeg has instead (h264_encoder) """
     if s.hdr:
-        return hdr_video_args(s), ["-c:a", "aac", "-b:a", "160k"]
-    enc = caps.h264_encoder
+        return s.hdr['encoder']
+    if s.codec in VIDEO_CODECS and s.codec != "libx264":
+        return s.codec
+    return caps.h264_encoder
+
+
+def encoder_args(enc, s):
+    """ options for encoding with enc (one of VIDEO_CODECS) at about the quality x264 gives at CRF s.crf.
+    Each has a scale of its own (CRF, CQ, QP); x265 and the hardware encoders take a few steps more for the
+    same look. Apple's has no quality scale everywhere, so it gets a bit rate. """
+    hevc = VIDEO_CODECS[enc][1] == "hevc"
+
+    def q(h264, h265):
+        return str(min(51, max(0, s.crf + (h265 if hevc else h264))))
     if enc == "libx264":
-        v = ["-c:v", "libx264", "-preset", s.preset, "-crf", str(s.crf)]
-    elif enc == "libopenh264":
+        return ["-c:v", enc, "-preset", s.preset, "-crf", str(s.crf)]
+    if enc == "libx265":
+        return ["-c:v", enc, "-preset", s.preset, "-crf", q(0, 4), "-x265-params", "log-level=error"]
+    if enc.endswith("_nvenc"):
+        return ["-c:v", enc, "-preset", "p5", "-rc", "vbr", "-cq", q(3, 5), "-b:v", "0"]
+    if enc.endswith("_qsv"):
+        return ["-c:v", enc, "-preset", "medium", "-global_quality", q(3, 5)]
+    if enc.endswith("_vaapi"):
+        return ["-c:v", enc, "-rc_mode", "CQP", "-qp", q(3, 5)]
+    if enc.endswith("_amf"):
+        return (["-c:v", enc, "-quality", "quality", "-rc", "cqp", "-qp_i", q(3, 5), "-qp_p", q(3, 5)]
+                + ([] if hevc else ["-qp_b", q(3, 5)]))
+    if enc.endswith("_videotoolbox"):
+        bits_per_pixel = 0.15 * 2 ** ((20 - s.crf) / 6) * (0.6 if hevc else 1.0)
+        return ["-c:v", enc, "-b:v", str(int(s.width * s.height * float(s.fps) * bits_per_pixel))]
+    raise UserError("Unknown video encoder {}.".format(enc))
+
+
+# what a hardware encoder's failure usually means, by a piece of ffmpeg's message
+HW_FAILURES = (("libcuda", "no NVIDIA driver"), ("libnvidia-encode", "no NVIDIA encoding driver"),
+               ("No capable devices", "no NVIDIA card that can encode this"),
+               ("No NVENC capable", "no NVIDIA card that can encode this"),
+               ("Driver does not support", "the NVIDIA driver is too old for this ffmpeg"),
+               ("MFX session", "no Quick Sync graphics"),
+               ("No VA display", "the VA-API driver didn't start"), ("vaapi_device", "the VA-API device didn't open"),
+               ("No usable encoding profile", "the graphics card can't encode this"),
+               ("amfrt", "no AMD AMF driver"), ("DLL", "no AMD AMF driver"),
+               ("cannot create compression session", "no hardware encoder"))
+
+
+def hw_failure(stderr):
+    """ why a hardware encoder's test failed, in a few words, from ffmpeg's error output """
+    lines = [re.sub(r"^\[[^]]*\]\s*", "", l.strip()) for l in stderr.splitlines() if l.strip()]
+    lines = [l for l in lines if not l.startswith("$ ") and not re.match(
+        r"(Error while (opening encoder|filtering)|Nothing was written|Error parsing|Conversion failed|"
+        r"Error initializing output|Device creation failed)", l)]
+    for l in lines:
+        for key, why in HW_FAILURES:
+            if key.lower() in l.lower():
+                return "{} ({})".format(why, l.rstrip("."))
+    return lines[0].rstrip(".") if lines else "the test encode failed"
+
+
+def vaapi_device():
+    """ the VA-API device (a graphics card's render node) to encode with, or None """
+    dev = os.environ.get("VIDCOMBINE_VAAPI_DEVICE")
+    if dev:
+        return dev
+    nodes = sorted(glob.glob("/dev/dri/renderD*"))
+    return nodes[0] if nodes else None
+
+
+def encoder_device_args(enc):
+    """ ffmpeg options (before its input) that open the device a hardware encoder needs """
+    if enc and enc.endswith("_vaapi"):
+        return ["-vaapi_device", vaapi_device() or "/dev/dri/renderD128"]
+    return []
+
+
+def hw_upload_filter(enc):
+    """ the filter that hands the frames to the graphics card, for an encoder that only takes them there """
+    return "format=nv12,hwupload" if enc and enc.endswith("_vaapi") else None
+
+
+def codec_args(caps, s):
+    if s.hdr:
+        return hdr_video_args(s), audio_args()
+    enc = video_encoder(caps, s)
+    if enc == "libopenh264":
         v = ["-c:v", "libopenh264", "-b:v", str(int(s.width * s.height * float(s.fps) * 0.12))]
     elif enc == "mpeg4":
         v = ["-c:v", "mpeg4", "-q:v", "3"]
-    else:
+    elif enc not in VIDEO_CODECS:
         raise UserError("This ffmpeg has no usable video encoder.", install_hint("ffmpeg"))
-    return v, ["-c:a", "aac", "-b:a", "160k"]
+    elif enc not in caps.encoders:
+        raise UserError("This ffmpeg has no {} encoder ({}). Choose another codec.".format(VIDEO_CODECS[enc][0], enc),
+                        install_hint("ffmpeg"))
+    else:
+        v = encoder_args(enc, s)
+    return v, audio_args()
+
+
+def copy_problem(clips, keep_hdr=True):
+    """ why the output can't be its video as it is, copied without re-encoding (None when it can). That
+    takes a single video with nothing done to its picture (its sound can be muted, subtitles added). """
+    ok = [c for c in clips if c.state == 'ok']
+    if not ok:
+        return "there is no video yet"
+    if len(ok) > 1:
+        return "joining {} clips needs re-encoding: only a single video can be kept as it is".format(len(ok))
+    c = ok[0]
+    if c.is_image:
+        return "a picture is made into a video by encoding it"
+    if c.trim_in > 1e-6 or c.trim_out is not None:
+        return "the clip is trimmed, and cutting it on the exact frame needs re-encoding"
+    if c.stab_on:
+        return "the clip {}".format("follows an object" if c.following else "is steadied")
+    if c.effective_crop:
+        return "the clip is cropped"
+    if orient_filter(c.orient):
+        return "the clip is turned or mirrored"
+    if c.hdr and not keep_hdr:
+        return "the clip's HDR is made SDR (Keep HDR is off)"
+    return None
+
+
+def copy_command(caps, s, c, out, subs=()):
+    """ save clip c's video and sound as they are (copy_problem says when it can be), with the subtitle
+    tracks `subs` as join_command adds them """
+    cmd = [caps.ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "warning", "-y", "-progress", "pipe:1", "-nostats",
+           "-i", c.path]
+    for sub in subs:
+        cmd += ["-f", "srt", "-i", sub[0]]
+    cmd += ["-map", "0:{}".format(c.video_index), "-c:v", "copy"]
+    if s.mute_all or c.muted or not c.has_audio:
+        cmd.append("-an")
+    else:
+        cmd += ["-map", "0:{}".format(c.audio_index), "-c:a", "copy"]
+    return cmd + subtitle_args(caps, subs) + [out]
 
 
 PREVIEW_HEIGHT = 360
@@ -2881,7 +3061,9 @@ def part_spec(caps, c, s, parts_dir, preview=False, whole=None):
         table, fps = frame_table(caps, c.path, c.video_index), float(c.fps or 30)
         first = max(0, frame_at(c.trim_in, fps, table) - frame_at(whole.trim_in, fps, table))
     moves = stab_moves_spec(c, analysis, first) if analysis else None
+    enc = None if preview else video_encoder(caps, s)
     cmd = [caps.ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "warning", "-y", "-progress", "pipe:1", "-nostats"]
+    cmd += encoder_device_args(enc)
     if not c.is_image:
         cmd += seek_args(*clip_range(c))
     cmd += ["-i", c.path]
@@ -2908,6 +3090,8 @@ def part_spec(caps, c, s, parts_dir, preview=False, whole=None):
         v.append(sdr)  # at the output size: converting fewer pixels is quicker
     v.append("pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps},format={pix},setpts=PTS-STARTPTS"
              .format(w=W, h=H, fps=fps, pix=HDR_PIX_FMT if hdr_out else "yuv420p"))
+    if hw_upload_filter(enc):
+        v.append(hw_upload_filter(enc))
     graph = ["[0:{}]{}[v]".format(c.video_index, ",".join(v))]
     maps = ["-map", "[v]"]
     if s.mute_all:
@@ -2939,33 +3123,295 @@ def estimate_part_bytes(caps, c, s, preview=False):
     # x264 at CRF 20 typically gives 0.1-0.15 bits per pixel on camera footage (more if it is dim and grainy);
     # 0.25 leaves room for that. The size about doubles for every 6 steps lower.
     bits_per_pixel = 0.25 * 2 ** ((20 - crf) / 6)
-    if not preview and s.ext != ".webm" and caps.h264_encoder == "mpeg4":
+    enc = None if preview else video_encoder(caps, s)
+    if enc == "mpeg4":
         bits_per_pixel *= 2
+    elif enc in VIDEO_CODECS:
+        name, family, vendor = VIDEO_CODECS[enc]
+        bits_per_pixel *= (1.6 if vendor else 1.0) * (0.6 if family == "hevc" else 1.0)
     video = W * H * float(s.fps) * c.effective_duration * bits_per_pixel / 8
     audio = 0 if s.mute_all else 48000 * 2 * 2 * c.effective_duration  # 16-bit stereo PCM until the join
     return video + audio
 
 
-def join_command(caps, s, list_file, out, preview=False):
-    """ join the parts: the video is copied, only the sound is encoded (once, for the whole video) """
+def join_command(caps, s, list_file, out, preview=False, subs=()):
+    """ join the parts: the video is copied, only the sound is encoded (once, for the whole video). `subs`:
+    the subtitle tracks, [(.srt file, language, name, whether it is the default)] (write_subtitle_track), each a
+    track of its own """
     cmd = [caps.ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "warning", "-y", "-progress", "pipe:1", "-nostats",
-           "-f", "concat", "-safe", "0", "-i", list_file, "-map", "0:v", "-c:v", "copy"]
+           "-f", "concat", "-safe", "0", "-i", list_file]
+    for sub in subs:
+        cmd += ["-f", "srt", "-i", sub[0]]
+    cmd += ["-map", "0:v", "-c:v", "copy"]
     if s.mute_all:
         cmd.append("-an")
     else:
-        aargs = ["-c:a", "aac", "-b:a", "128k"] if preview else codec_args(caps, s)[1]
+        aargs = ["-c:a", "aac", "-b:a", "128k"] if preview else audio_args()
         cmd += ["-map", "0:a"] + aargs + ["-af", "aresample=async=1"]
-    if (".mp4" if preview else s.ext) in (".mp4", ".mov", ".m4v"):
+    cmd += subtitle_args(caps, subs)
+    if preview:  # (an .mp4 in the session folder, which the preview window plays as it loads)
         cmd += ["-movflags", "+faststart"]
-        if not preview and s.hdr and s.hdr['encoder'] == "libx265":
-            cmd += ["-tag:v", "hvc1"]  # how Apple's players want HEVC marked
     return cmd + ["-map_metadata", "-1", "-map_chapters", "-1", out]
+
+
+def subtitle_args(caps, subs):
+    """ the options that make each of `subs` (the inputs after the first) a subtitle track of its own """
+    if not subs:
+        return []
+    cmd = ["-c:s", subtitle_codec(caps)]
+    for k, (path, lang, title, default) in enumerate(subs):
+        cmd += ["-map", "{}:s".format(k + 1), "-metadata:s:s:{}".format(k), "language=" + language_tag(lang),
+                "-metadata:s:s:{}".format(k), "title=" + title]
+    # only the default track is shown until the viewer picks one: unmarked, ffmpeg would make the first of
+    # several the default, and Matroska's muxer (before ffmpeg 5) the first of any. Its -default_mode is only
+    # in ffmpeg 4.4 and later.
+    for k, sub in enumerate(subs):
+        cmd += ["-disposition:s:{}".format(k), "default" if sub[3] else "0"]
+    if caps.mkv_default_mode:
+        cmd += ["-default_mode", "infer_no_subs"]
+    return cmd
+
+
+def mkv_name(name):
+    """ a file name for a saved video: videos are saved as .mkv, so another video type's ending is changed to
+    .mkv, and .mkv is added to a name with none (or some other ending: "Trip.2024" is "Trip.2024.mkv") """
+    stem, ext = os.path.splitext(name)
+    if ext.lower() == ".mkv":
+        return name
+    return (stem if ext.lower() in MEDIA_EXTS else name) + ".mkv"
 
 
 def write_concat_list(path, files):
     with open(path, "w", encoding="utf-8") as f:
         for name in files:
             f.write("file '{}'\n".format(name.replace("'", "'\\''")))
+
+
+# ---------------------------------------------------------------- subtitles
+
+# the languages a subtitle track can be marked with: (name, ISO 639-2/T code, its /B code where that differs,
+# ISO 639-1 code). Matroska takes the /B code (language_tag).
+LANGUAGES = (
+    ("Arabic", "ara", "", "ar"), ("Bengali", "ben", "", "bn"), ("Bulgarian", "bul", "", "bg"),
+    ("Catalan", "cat", "", "ca"), ("Chinese", "zho", "chi", "zh"), ("Croatian", "hrv", "", "hr"),
+    ("Czech", "ces", "cze", "cs"), ("Danish", "dan", "", "da"), ("Dutch", "nld", "dut", "nl"),
+    ("English", "eng", "", "en"), ("Estonian", "est", "", "et"), ("Filipino", "fil", "", ""),
+    ("Finnish", "fin", "", "fi"), ("French", "fra", "fre", "fr"), ("German", "deu", "ger", "de"),
+    ("Greek", "ell", "gre", "el"), ("Hebrew", "heb", "", "he"), ("Hindi", "hin", "", "hi"),
+    ("Hungarian", "hun", "", "hu"), ("Icelandic", "isl", "ice", "is"), ("Indonesian", "ind", "", "id"),
+    ("Irish", "gle", "", "ga"), ("Italian", "ita", "", "it"), ("Japanese", "jpn", "", "ja"),
+    ("Korean", "kor", "", "ko"), ("Latvian", "lav", "", "lv"), ("Lithuanian", "lit", "", "lt"),
+    ("Malay", "msa", "may", "ms"), ("Norwegian", "nor", "", "no"), ("Persian", "fas", "per", "fa"),
+    ("Polish", "pol", "", "pl"), ("Portuguese", "por", "", "pt"), ("Romanian", "ron", "rum", "ro"),
+    ("Russian", "rus", "", "ru"), ("Serbian", "srp", "", "sr"), ("Slovak", "slk", "slo", "sk"),
+    ("Slovenian", "slv", "", "sl"), ("Spanish", "spa", "", "es"), ("Swahili", "swa", "", "sw"),
+    ("Swedish", "swe", "", "sv"), ("Tamil", "tam", "", "ta"), ("Thai", "tha", "", "th"),
+    ("Turkish", "tur", "", "tr"), ("Ukrainian", "ukr", "", "uk"), ("Urdu", "urd", "", "ur"),
+    ("Vietnamese", "vie", "", "vi"), ("Welsh", "cym", "wel", "cy"),
+)
+UNKNOWN_LANGUAGE = "und"  # ISO 639-2's "undetermined"
+# what a file name may call a language: any of its codes or its name; and Norwegian's two written forms
+_LANGUAGE_NAMES = dict([(k, t) for name, t, b, two in LANGUAGES for k in (name.lower(), t, b, two) if k]
+                       + [("nb", "nor"), ("nn", "nor"), ("nob", "nor"), ("nno", "nor")])
+# words beside the language in a subtitle file's name that tell what kind of subtitles they are
+_SUBTITLE_KIND_WORDS = {"sdh", "cc", "forced", "full", "default", "subs", "sub", "subtitles", "srt"}
+SRT_MAX_BYTES = 20 * 2**20  # a subtitle file is small: a bigger one is surely some other file
+
+
+def language_name(code):
+    """ the English name of a language code (LANGUAGES), or the code itself """
+    for name, t, b, two in LANGUAGES:
+        if code in (t, b):
+            return name
+    return "Unknown language" if code == UNKNOWN_LANGUAGE else code
+
+
+def language_tag(code):
+    """ the code Matroska marks the language with: the ISO 639-2/B one """
+    for name, t, b, two in LANGUAGES:
+        if code == t:
+            return b or t
+    return code
+
+
+def guess_language(path):
+    """ the language a subtitle file's name says it is in, as video makers name them ("Film.en.srt",
+    "Film_French.srt", "Film.pt-BR.sdh.srt", "Film - English.srt", "Film (French).srt", "Film [EN].srt"), or
+    UNKNOWN_LANGUAGE. Only the last word (a code, or the language's English name) counts, after words like
+    "SDH" or "forced", so a word in the video's own name isn't taken for one. """
+    stem = os.path.splitext(os.path.basename(path))[0]
+    words = [w.strip("-") for w in re.split(r"[._\s()\[\]{},]+", stem.lower())]
+    words = [w for w in words if w][1:]  # (not the first: that is the video's name)
+    for word in reversed(words[-3:]):
+        if word in _SUBTITLE_KIND_WORDS:
+            continue
+        # (pt-br, zh-hans…; and Film-English)
+        code = _LANGUAGE_NAMES.get(word) or _LANGUAGE_NAMES.get(word.split("-")[0]) \
+            or _LANGUAGE_NAMES.get(word.split("-")[-1])
+        return code or UNKNOWN_LANGUAGE
+    if not words:  # a file named just "en.srt" or "English.srt", or "Film-English.srt"
+        stem = stem.lower()
+        return _LANGUAGE_NAMES.get(stem) or ("-" in stem and _LANGUAGE_NAMES.get(stem.rsplit("-", 1)[1])) \
+            or UNKNOWN_LANGUAGE
+    return UNKNOWN_LANGUAGE
+
+
+def decode_text(data):
+    """ a text file's bytes as text: UTF-8 or UTF-16 with a byte order mark, UTF-16 without one (told by
+    its zero bytes: every other byte of plain text), UTF-8, or else Windows-1252, which most older subtitle
+    files in Western languages are in """
+    for bom, encoding in ((b"\xef\xbb\xbf", "utf-8-sig"), (b"\xff\xfe", "utf-16"), (b"\xfe\xff", "utf-16")):
+        if data.startswith(bom):
+            return data.decode(encoding, "replace")
+    head = data[:4096]
+    if len(head) >= 4 and head.count(0) * 3 > len(head):
+        odd, even = head[1::2].count(0), head[0::2].count(0)
+        return data.decode("utf-16-le" if odd > even else "utf-16-be", "replace")
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return data.decode("cp1252", "replace")
+
+
+_SRT_STAMP = r"(\d+):(\d{1,2}):(\d{1,2})[,.](\d{1,3})"
+_SRT_TIMING = re.compile(r"\s*{0}\s*-+>\s*{0}".format(_SRT_STAMP))
+
+
+def _srt_secs(h, m, s, frac):
+    return int(h) * 3600 + int(m) * 60 + int(s) + int(frac.ljust(3, "0")) / 1000
+
+
+def parse_srt(text):
+    """ the cues of a SubRip (.srt) file's text: [(start, end, text)] in seconds, by start. Forgiving, as
+    players are: "." for ",", a missing blank line or cue number, extra spaces, a position after the times """
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    cues, i = [], 0
+    while i < len(lines):
+        m = _SRT_TIMING.match(lines[i])
+        i += 1
+        if not m:
+            continue
+        g = m.groups()
+        start, end = _srt_secs(*g[:4]), _srt_secs(*g[4:])
+        body = []
+        while i < len(lines) and lines[i].strip() and not _SRT_TIMING.match(lines[i]):
+            body.append(lines[i].rstrip())
+            i += 1
+        if body and i < len(lines) and _SRT_TIMING.match(lines[i]) and body[-1].strip().isdigit():
+            body.pop()  # the next cue's number, with no blank line before it
+        if end > start and body:
+            cues.append((start, end, "\n".join(body)))
+    cues.sort(key=lambda c: c[0])
+    return cues
+
+
+_srt_cache = {}  # path -> ((mtime, size), cues): read again only once the file changes
+
+
+def read_srt(path):
+    """ a subtitle file's cues (parse_srt); UserError when it can't be read or has none """
+    name = os.path.basename(path)
+    try:
+        st = os.stat(path)
+        have = _srt_cache.get(path)
+        if have is not None and have[0] == (st.st_mtime_ns, st.st_size):
+            return have[1]
+        if st.st_size > SRT_MAX_BYTES:
+            raise UserError("{} is too big to be a subtitle file.".format(name))
+        with open(path, "rb") as f:
+            data = f.read(SRT_MAX_BYTES + 1)
+    except OSError as e:
+        raise UserError("Can't read the subtitles {}: {}.".format(name, e.strerror or e))
+    cues = parse_srt(decode_text(data))
+    if not cues:
+        raise UserError("{} has no subtitles in it: is it a SubRip (.srt) file?".format(name))
+    _srt_cache[path] = ((st.st_mtime_ns, st.st_size), cues)
+    return cues
+
+
+def clip_cues(clip, cues):
+    """ the cues (timed from the start of the video file) shown in the clip's kept part, timed from its start:
+    those the trim cuts into are cut short with it """
+    if clip.is_image:
+        return []
+    lo = clip.trim_in or 0.0
+    hi = clip.trim_out if clip.trim_out is not None else clip.duration
+    out = []
+    for start, end, text in cues:
+        s, e = max(start, lo) - lo, min(end, hi) - lo
+        if e - s >= 0.01:
+            out.append((s, e, text))
+    return out
+
+
+def subtitle_tracks(clips):
+    """ the subtitle tracks of a video made of these clips, one for each language (and name) any of them has
+    subtitles in, in the order they first come: [{'lang', 'title', 'default', 'cues': [(clip's index, start,
+    end, text)]}], times from the start of the clip's kept part. A clip without a track's language has none in
+    it there. The default track (shown until the viewer picks another) is the first with a file marked so.
+    Reads the files (on the main thread, so a file that can't be read stops the export before it starts:
+    UserError); a track with nothing in the kept parts is left out. """
+    tracks = {}
+    for i, c in enumerate(clips):
+        for path, lang, title, default in c.subtitles:
+            title = title.strip() or language_name(lang)
+            track = tracks.setdefault((lang, title), {'lang': lang, 'title': title, 'default': False, 'cues': []})
+            track['default'] |= default
+            track['cues'] += [(i,) + cue for cue in clip_cues(c, read_srt(path))]
+    kept = [t for t in tracks.values() if t['cues']]
+    first = next((t for t in kept if t['default']), None)
+    for t in kept:
+        t['default'] = t is first
+    return kept
+
+
+def subtitle_names(clip):
+    """ the names of the clip's subtitle tracks (their languages, unless named), each once """
+    names = []
+    for path, lang, title, default in clip.subtitles:
+        n = title.strip() or language_name(lang)
+        if n not in names:
+            names.append(n)
+    return names
+
+
+def srt_time(t):
+    ms = max(0, int(round(t * 1000)))
+    return "{:02d}:{:02d}:{:02d},{:03d}".format(ms // 3600000, ms // 60000 % 60, ms // 1000 % 60, ms % 1000)
+
+
+def write_subtitle_track(path, track, offsets):
+    """ a track (subtitle_tracks) as a .srt file (UTF-8) timed in the output: offsets[i] is where clip i
+    starts in it """
+    cues = sorted((offsets[i] + s, offsets[i] + e, text) for i, s, e, text in track['cues'])
+    with open(path, "w", encoding="utf-8") as f:
+        for n, (s, e, text) in enumerate(cues, 1):
+            f.write("{}\n{} --> {}\n{}\n\n".format(n, srt_time(s), srt_time(e), text))
+
+
+def part_offsets(caps, parts, job):
+    """ where each part starts in the joined video: the concat demuxer starts each one where the one before
+    ends, its length as the file says (a frame or so off the clip's: its sound is the clip's length exactly,
+    its picture is whole frames), so subtitles stay in step however many clips there are """
+    offsets = [0.0]
+    for p in parts[:-1]:
+        length = p['duration']
+        try:
+            out, _ = job.run([caps.ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0",
+                              p['out']], timeout=60, background=True)
+            length = float(out.decode().strip())
+        except (UserError, ValueError) as e:
+            log("subtitles: the length of {} wasn't read ({}); the clip's is used".format(p['out'], e))
+        offsets.append(offsets[-1] + length)
+    return offsets
+
+
+def subtitle_codec(caps):
+    """ the subtitle format of the saved video: SubRip, in Matroska """
+    if "srt" not in caps.encoders:
+        raise UserError("This ffmpeg can't write subtitles (the srt encoder is missing). Remove the subtitles, "
+                        "or install a fuller ffmpeg.", install_hint("ffmpeg"))
+    return "srt"
 
 
 # ---------------------------------------------------------------- command line
@@ -3069,6 +3515,8 @@ def early_cli(argv):
             caps = Caps()
             caps.check(Job())
             caps.check_tracker(Job())
+            for enc in caps.hw_encoders():
+                caps.hw[enc] = caps.test_encoder(enc, Job()) or True
             print(caps.describe())
             for kind, msg, details in caps.problems:
                 print("{}: {}\n{}".format(kind.upper(), msg, details or ""))
@@ -3522,6 +3970,33 @@ def dropdown(items, selected=0, cb=None):
     return d
 
 
+def line_after_first_factory():
+    """ a drop-down list's rows (DropDown.set_list_factory), with a line under the first: a quick pick above
+    the full list """
+    f = Gtk.SignalListItemFactory()
+
+    def setup(_f, item):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        row = Gtk.Box(spacing=8)
+        row.append(label("", hexpand=True))
+        check = Gtk.Image.new_from_icon_name("object-select-symbolic")  # (the chosen one, as GTK's own list)
+        row.append(check)
+        box.append(row)
+        box.append(Gtk.Separator(visible=False, margin_bottom=2))
+        item.set_child(box)
+        item.connect("notify::selected", lambda it, _p: check.set_opacity(1.0 if it.get_selected() else 0.0))
+
+    def bind(_f, item):
+        box = item.get_child()
+        row = box.get_first_child()
+        row.get_first_child().set_text(item.get_item().get_string())
+        row.get_last_child().set_opacity(1.0 if item.get_selected() else 0.0)
+        box.get_last_child().set_visible(item.get_position() == 0)
+    f.connect("setup", setup)
+    f.connect("bind", bind)
+    return f
+
+
 def set_picture_fit(pic, cover=True):
     if hasattr(pic, "set_content_fit"):
         pic.set_content_fit(Gtk.ContentFit.COVER if cover else Gtk.ContentFit.CONTAIN)
@@ -3586,6 +4061,49 @@ def pick_video(parent, title, cb, start=None):
 
 
 pick_video.keep = set()
+
+
+def pick_files(parent, title, kind, patterns, cb, start=None):
+    """ ask for files of one kind (several at once); cb([paths]), cb([]) when cancelled """
+    f = Gtk.FileFilter()
+    f.set_name(kind)
+    for p in patterns:
+        f.add_pattern(p)
+
+    def paths(files):
+        got = (files.get_item(i) for i in range(files.get_n_items())) if files is not None else ()
+        return [p for p in (g.get_path() for g in got) if p]  # (not a file on this computer: skipped)
+    if hasattr(Gtk, "FileDialog"):
+        dlg = Gtk.FileDialog(title=title, modal=True)
+        filters = Gio.ListStore.new(Gtk.FileFilter)
+        filters.append(f)
+        dlg.set_filters(filters)
+        if start:
+            dlg.set_initial_folder(Gio.File.new_for_path(start))
+
+        def done(d, res):
+            try:
+                files = d.open_multiple_finish(res)
+            except GLib.Error:
+                files = None
+            cb(paths(files))
+        dlg.open_multiple(parent, None, done)
+    else:
+        dlg = Gtk.FileChooserNative.new(title, parent, Gtk.FileChooserAction.OPEN, "Open", "Cancel")
+        dlg.set_select_multiple(True)
+        dlg.add_filter(f)
+        if start:
+            try:
+                dlg.set_current_folder(Gio.File.new_for_path(start))
+            except GLib.Error:
+                pass
+
+        def response(d, r):
+            pick_video.keep.discard(d)
+            cb(paths(d.get_files()) if r == Gtk.ResponseType.ACCEPT else [])
+        dlg.connect("response", response)
+        pick_video.keep.add(dlg)  # a native dialog must be kept alive while it is open
+        dlg.show()
 
 
 def message_dialog(parent, title, text, details=None, kind="error", buttons=None, on_response=None):
@@ -5717,8 +6235,8 @@ class Player:
 
 class ClipEditor(Gtk.Box):
     """ crop, trim, stabilize and mute one clip: the panel beside the list in the main window. Its Stabilize
-    tab has the stabilization settings; its Split tab (SplitTab) splits the clip into pieces instead. The
-    Trim section is in every tab. """
+    tab has the stabilization settings; its Split tab (SplitTab) splits the clip into pieces instead; its
+    Subtitles tab has the clip's subtitle files. The Trim section is in every tab. """
     STRIP_COUNT = STRIP_COUNT
 
     def __init__(self, main, clip):
@@ -5731,7 +6249,7 @@ class ClipEditor(Gtk.Box):
         end = min(clip.trim_out if clip.trim_out is not None else clip.duration, clip.duration)
         self.position = min(max(clip.trim_in, self.position), max(clip.trim_in, end - 0.001))  # in the kept part
         self.mode = "original"
-        self.tab = "edit"  # or "stabilize" or "split"
+        self.tab = "edit"  # or "stabilize", "split" or "subtitles"
         self.split_tab = None  # made when first shown
         self.stab_timer = None
         self.stab_message = None  # what the view says about the stabilized view, while it says it
@@ -5741,6 +6259,8 @@ class ClipEditor(Gtk.Box):
         # what the Stabilize tab's list of marks shows, and the idle that fills it (_show_marks); here, not
         # with the tab: a picture has no Stabilize tab, but dispose() still looks at it
         self.marks_key, self.marks_idle = None, None
+        # the Subtitles tab's rows, and the Edit tab's line about them (_refresh_subtitles): none yet
+        self.sub_rows, self.subs_summary = [], None
         # (before the widgets: setting them up can move the playhead)
         self.stills = StillFrames(self)  # the sharp frame at the playhead while it doesn't play
         self.player = Player(self)
@@ -5780,7 +6300,9 @@ class ClipEditor(Gtk.Box):
                                 ("split", "Split", "Split the clip into pieces: at its scene cuts, or where "
                                                    "you choose (S)"),
                                 ("stabilize", "Stabilize", "Steady a shaky camera, or follow an object "
-                                                           "(keep it in the middle of the picture)")):
+                                                           "(keep it in the middle of the picture)"),
+                                ("subtitles", "Subtitles", "Add subtitle files (.srt): as many languages as you "
+                                                           "like, each a subtitle track of the video")):
             b = Gtk.ToggleButton(label=text, active=name == "edit", group=self.tab_buttons.get("edit"),
                                  tooltip_text=tip)
             b.connect("toggled", lambda b, n=name: b.get_active() and not self.updating and self.set_tab(n))
@@ -5799,6 +6321,7 @@ class ClipEditor(Gtk.Box):
         self.side_stack.add_named(self._side_page(self._build_sidebar()), "edit")
         if not clip.is_image:
             self.side_stack.add_named(self._build_stab_page(), "stabilize")
+            self.side_stack.add_named(self._build_subs_page(), "subtitles")
         body.append(self.side_stack)
         # the scrub preview lies over the whole panel, the side bar too, so its frames can be large
         content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
@@ -5864,7 +6387,8 @@ class ClipEditor(Gtk.Box):
             box.add_controller(wheel)
 
     def set_tab(self, name):
-        """ show the Edit, Stabilize or Split tab. The picture, the timeline and the Trim section are in each.
+        """ show the Edit, Split, Stabilize or Subtitles tab. The picture, the timeline and the Trim section are
+        in each.
         A stabilized clip is shown stabilized in each (with vid.stab; deshake's only in the Stabilize tab: see
         _apply_mode); in the Stabilize tab, as its Preview section says.
         The Split tab shows the whole frame (no crop). """
@@ -5892,7 +6416,7 @@ class ClipEditor(Gtk.Box):
             self._wheel_scrolls(self.split_tab.scroller)
         self.trim_box.get_parent().remove(self.trim_box)
         slot = (self.split_tab.trim_slot if split else self.stab_trim_slot if name == "stabilize"
-                else self.trim_home)
+                else self.subs_trim_slot if name == "subtitles" else self.trim_home)
         slot.append(self.trim_box)
         if self.trim_sep is not None:
             self.trim_sep.set_visible(name == "edit")  # (the first section in the others)
@@ -6106,6 +6630,14 @@ class ClipEditor(Gtk.Box):
             self.stab_summary = label("", css="hint", wrap=True)
             box.append(self.stab_summary)
 
+            # subtitles: in the Subtitles tab
+            open_subs = Gtk.Button(label="Subtitles", tooltip_text="Add subtitle files (.srt), in as many "
+                                   "languages as you like")
+            open_subs.connect("clicked", lambda *_: self.set_tab("subtitles"))
+            self._section(box, "Subtitles", end=[open_subs])
+            self.subs_summary = label("", css="hint", wrap=True)
+            box.append(self.subs_summary)
+
         # audio
         self.mute_switch = Gtk.Switch(sensitive=c.has_audio)
         self.mute_switch.connect("notify::active", lambda *_: self._mute_changed())
@@ -6242,6 +6774,180 @@ class ClipEditor(Gtk.Box):
         box.append(row)
         return self._side_page(box)
 
+    # ----- subtitles
+
+    # the Language list's codes, in order: English first, a quick pick above a line, then every language (English
+    # again among them)
+    SUB_LANGS = ["eng", UNKNOWN_LANGUAGE] + [t for name, t, b, two in LANGUAGES]
+
+    def _build_subs_page(self):
+        """ the Subtitles tab's side bar: the Trim section (moved here while it is shown), then the clip's
+        subtitle files, each with its language, its track's name, and the line it shows at the playhead """
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin_start=12, margin_end=12,
+                      margin_bottom=12, margin_top=6)
+        self.subs_trim_slot = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        box.append(self.subs_trim_slot)
+        self._sections = 1  # (each section below gets a line above it)
+        self._section(box, "Subtitles", help=(
+            "SubRip (.srt) files, timed from the start of this video: trimming it trims them too.\n\n"
+            "Each language (and name) is a subtitle track of the exported video, which viewers turn on in "
+            "their player. Only the default track (Make default subtitles: the first file added is) is shown "
+            "until they pick another. Where a clip has no subtitles in a language, its track shows nothing.\n\n"
+            "The language is guessed from the file's name (Film.en.srt, Film_French.srt). Give two files "
+            "of one language different names to keep them apart (\"English\" and \"English SDH\"); files with "
+            "the same language and name, in different clips or the same one, are one track."))
+        self.subs_list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        box.append(self.subs_list)
+        add = Gtk.Button(label="Add Subtitles…", halign=Gtk.Align.START, margin_top=6,
+                         tooltip_text="Add subtitle files (.srt) for this video")
+        add.connect("clicked", lambda *_: self._pick_subtitles())
+        box.append(add)
+        self.sub_rows = []  # for each of clip.subtitles: (its info label, the label with its line at the playhead)
+        self._show_subtitles()
+        return self._side_page(box)
+
+    def _show_subtitles(self):
+        """ (re)make the list of the clip's subtitle files """
+        c = self.clip
+        child = self.subs_list.get_first_child()
+        while child is not None:
+            nxt = child.get_next_sibling()
+            self.subs_list.remove(child)
+            child = nxt
+        self.sub_rows = []
+        if not c.subtitles:
+            self.subs_list.append(label("No subtitles. Add .srt files, in one language or several.", css="hint",
+                                        wrap=True, max_width_chars=20))
+        for i, (path, lang, title, default) in enumerate(c.subtitles):
+            if i:
+                self.subs_list.append(Gtk.Separator(margin_top=4, margin_bottom=4))
+            head = Gtk.Box(spacing=6)
+            name = label(ellipsize=Pango.EllipsizeMode.MIDDLE, hexpand=True, tooltip_text=path)
+            name.set_markup("<b>{}</b>".format(GLib.markup_escape_text(os.path.basename(path))))
+            head.append(name)
+            head.append(icon_button("list-remove-symbolic", "Remove these subtitles",
+                                    lambda i=i: self._remove_subtitles(i)))
+            self.subs_list.append(head)
+            g = self._grid(self.subs_list)
+            codes = self.SUB_LANGS if lang in self.SUB_LANGS else self.SUB_LANGS + [lang]
+            lang_dd = dropdown([language_name(k) for k in codes], codes.index(lang))
+            lang_dd.set_list_factory(line_after_first_factory())
+            entry = Gtk.Entry(text=title, placeholder_text=language_name(lang), hexpand=True,
+                              tooltip_text="The track's name in players' subtitle menus. Empty: the language's.")
+            lang_dd.connect("notify::selected", lambda d, _p, i=i, e=entry, codes=codes:
+                            self._subtitle_language(i, codes[d.get_selected()], e))
+            entry.connect("changed", lambda e, i=i: self._subtitle_name(i, e.get_text()))
+            g.attach(label("Language"), 0, 0, 1, 1)
+            g.attach(lang_dd, 1, 0, 1, 1)
+            g.attach(label("Name"), 0, 1, 1, 1)
+            g.attach(entry, 1, 1, 1, 1)
+            check = Gtk.CheckButton(label="Make default subtitles", active=default,
+                                    tooltip_text="Shown when the video plays, until the viewer picks other subtitles "
+                                    "or turns them off. Only one track can be the default.")
+            check.connect("toggled", lambda b, i=i: self._subtitle_default(i, b.get_active()))
+            g.attach(check, 1, 2, 1, 1)
+            info = label("", css="hint", wrap=True, max_width_chars=20)
+            now = label("", wrap=True, max_width_chars=20)
+            self.subs_list.append(info)
+            self.subs_list.append(now)
+            self.sub_rows.append((info, now))
+        self._refresh_subtitles()
+
+    def _refresh_subtitles(self):
+        """ how many lines each subtitle file has (in the kept part), and the line it shows at the playhead;
+        the summary in the Edit tab """
+        c = self.clip
+        if c.is_image or self.subs_summary is None:
+            return
+        self.subs_summary.set_text(", ".join(subtitle_names(c)) or "None")
+        t = self.position - (c.trim_in or 0.0)
+        for (path, lang, title, default), (info, now) in zip(c.subtitles, self.sub_rows):
+            try:
+                cues = read_srt(path)
+            except UserError as e:
+                info.set_text(str(e))
+                info.add_css_class("error-text")
+                now.set_visible(False)
+                continue
+            info.remove_css_class("error-text")
+            kept = clip_cues(c, cues)
+            info.set_text("{} line{}{}".format(len(cues), "" if len(cues) == 1 else "s", "" if len(kept) == len(cues)
+                                               else ", {} in the kept part".format(len(kept))))
+            line = next((text for s, e, text in kept if s <= t < e), None)
+            now.set_visible(True)
+            if line is None:
+                now.set_markup("<i>{}</i>".format("Nothing at the playhead"))
+                now.add_css_class("hint")
+            else:
+                now.set_text(re.sub(r"<[^>]*>|\{\\[^}]*\}", "", line))  # (without its styling tags)
+                now.remove_css_class("hint")
+
+    def _pick_subtitles(self):
+        pick_files(self.get_root(), "Add Subtitles", "Subtitles (.srt)", ["*.srt", "*.SRT", "*.Srt"],
+                   self.add_subtitles, start=os.path.dirname(self.clip.path))
+
+    def add_subtitles(self, paths):
+        """ add subtitle files to the clip (their language guessed from their names); a file that can't be
+        read is told about, one already there left as it is. The first file a clip gets is its default. """
+        c = self.clip
+        if c.removed or c.is_image:
+            return
+        have = {sub[0] for sub in c.subtitles}
+        added, problems = [], []
+        for path in paths:
+            path = os.path.abspath(path)
+            if path in have:
+                continue
+            try:
+                read_srt(path)
+            except UserError as e:
+                problems.append(str(e))
+                continue
+            added.append((path, guess_language(path), "", not c.subtitles and not added))
+            have.add(path)
+        if added:
+            c.subtitles = c.subtitles + tuple(added)
+            self._show_subtitles()
+            self.clip.emit(ClipEvent.EDIT)  # (not _changed: only the join uses subtitles, nothing to redo)
+        if problems:
+            message_dialog(self.get_root(), "Some files weren't added" if added else "Couldn't add the subtitles",
+                           "\n\n".join(problems))
+
+
+    def _remove_subtitles(self, i):
+        c = self.clip
+        c.subtitles = c.subtitles[:i] + c.subtitles[i + 1:]
+        self._show_subtitles()
+        self.clip.emit(ClipEvent.EDIT)
+
+    def _subtitle_default(self, i, on):
+        """ Make default subtitles: on for this file turns it off for the others (one default) """
+        c = self.clip
+        if c.subtitles[i][3] == on:
+            return
+        c.subtitles = tuple((path, lang, title, on if k == i else default and not on)
+                            for k, (path, lang, title, default) in enumerate(c.subtitles))
+        if on:
+            self._show_subtitles()  # (the others' boxes unchecked)
+        self.clip.emit(ClipEvent.EDIT)
+
+    def _subtitle_language(self, i, code, entry):
+        c = self.clip
+        path, lang, title, default = c.subtitles[i]
+        if code != lang:
+            c.subtitles = c.subtitles[:i] + ((path, code, title, default),) + c.subtitles[i + 1:]
+            entry.set_placeholder_text(language_name(code))
+            self._refresh_subtitles()
+            self.clip.emit(ClipEvent.EDIT)
+
+    def _subtitle_name(self, i, text):
+        c = self.clip
+        path, lang, title, default = c.subtitles[i]
+        if text != title:
+            c.subtitles = c.subtitles[:i] + ((path, lang, text, default),) + c.subtitles[i + 1:]
+            self._refresh_subtitles()
+            self.clip.emit(ClipEvent.EDIT)
+
     # ----- keeping the widgets in step with the clip
 
     def _sync_from_clip(self):
@@ -6263,6 +6969,7 @@ class ClipEditor(Gtk.Box):
                 self.trim_out_spin.set_value(self._out())
                 self.trim_reset.set_sensitive(c.trim_in > 0 or c.trim_out is not None)
                 self._show_trim_length()
+                self._refresh_subtitles()  # (a trim changes the lines kept)
                 st = c.stab
                 on, follow = st['enabled'], st['mode'] == 'follow'
                 self.purpose_btns[st['mode']].set_active(True)
@@ -6838,6 +7545,8 @@ class ClipEditor(Gtk.Box):
         self.time_label.set_text(shown)
         if self.split_tab is not None and self.tab == "split":
             self.split_tab.playhead_moved()  # (its frames view shades the side the playhead is on)
+        if self.tab == "subtitles":
+            self._refresh_subtitles()  # (the line at the playhead)
         trimmed = not c.is_image and (c.trim_in > 0 or c.trim_out is not None)
         self.time_label.set_tooltip_text("In the whole video: " + whole if trimmed else None)
 
@@ -7613,6 +8322,8 @@ class ClipRow(Gtk.ListBoxRow):
             badges.append("stabilized" + state)
         if c.muted and c.has_audio:
             badges.append("muted")
+        if c.subtitles and not c.is_image:
+            badges.append("subtitles: " + ", ".join(subtitle_names(c)))
         return badges
 
     def tooltip_markup(self):
@@ -7681,6 +8392,9 @@ class MainWindow(Gtk.ApplicationWindow):
         self.updating = Quiet()
         self.render_job = None
         self.render_count = 0
+        self.codec = DEFAULT_CODEC  # the codec chosen: a VIDEO_CODECS encoder or COPY_CODEC
+        self.hw_job = None  # testing the hardware encoders (_test_hardware)
+        self.hw_testing = set()  # the ones whose test hasn't finished
         self.partial_path = None
         self.result_path = None
         self.banner_keys = {}
@@ -7878,44 +8592,212 @@ class MainWindow(Gtk.ApplicationWindow):
         self.fps_entry.connect("changed", lambda *_: self._user_edit("fps"))
         g.attach(self.fps_entry, 5, 1, 1, 1)
 
-        g.attach(label("Quality"), 0, 2, 1, 1)
+        g.attach(label("Codec"), 0, 2, 1, 1)
+        codec = Gtk.Box(spacing=8)
+        self.codec_btn = Gtk.MenuButton(label=VIDEO_CODECS[DEFAULT_CODEC][0],
+                                        tooltip_text="How the video is compressed. Opening this menu tests which "
+                                        "hardware encoders (graphics cards) work on this computer.")
+        self.codec_pop = Gtk.Popover()
+        self.codec_pop.connect("show", lambda *_: self._codec_menu_opened())
+        self.codec_btn.set_popover(self.codec_pop)
+        codec.append(self.codec_btn)
+        self.codec_note = label("", css="hint", hexpand=True, ellipsize=Pango.EllipsizeMode.END)
+        codec.append(self.codec_note)
+        g.attach(codec, 1, 2, 6, 1)
+
+        g.attach(label("Quality"), 0, 3, 1, 1)
         self.crf_spin = spin(0, 51, 1, value=20, width=4)
-        self.crf_spin.set_tooltip_text("x264 CRF: lower is better quality and bigger files (18–23 is typical)")
+        self.crf_spin.set_tooltip_text("Lower is better quality and bigger files (18–23 is typical). It is x264's "
+                                       "CRF; the other codecs use their closest setting.")
         q = Gtk.Box(spacing=6)
         q.append(self.crf_spin)
         q.append(label("lower = better, bigger", css="hint"))
-        g.attach(q, 1, 2, 2, 1)
-        g.attach(label("Mute output", xalign=1.0), 4, 2, 1, 1)
+        g.attach(q, 1, 3, 2, 1)
+        g.attach(label("Mute output", xalign=1.0), 4, 3, 1, 1)
         self.mute_switch = Gtk.Switch(halign=Gtk.Align.START, valign=Gtk.Align.CENTER,
                                       tooltip_text="Make a video with no sound track")
         self.mute_switch.connect("notify::active", lambda *_: self._mute_all_changed())
-        g.attach(self.mute_switch, 5, 2, 1, 1)
+        g.attach(self.mute_switch, 5, 3, 1, 1)
 
         # only shown when there are HDR clips
         self.hdr_label = label("HDR")
-        g.attach(self.hdr_label, 0, 3, 1, 1)
+        g.attach(self.hdr_label, 0, 4, 1, 1)
         self.hdr_box = Gtk.Box(spacing=6)
         self.hdr_switch = Gtk.Switch(active=True, valign=Gtk.Align.CENTER,
                                      tooltip_text="On: when every clip is HDR of the same kind, the video is "
                                      "saved as HDR (10-bit). Otherwise HDR clips are converted to SDR, so "
                                      "all clips match.\nOff: always convert HDR to SDR.\n"
                                      "The preview and the pictures in this window are always SDR.")
-        self.hdr_switch.connect("notify::active", lambda *_: self._update_hdr_note())
+        self.hdr_switch.connect("notify::active", lambda *_: (self._update_hdr_note(), self._update_codec_ui()))
         self.hdr_box.append(self.hdr_switch)
         self.hdr_box.append(label("Keep HDR when all clips are HDR"))
         self.hdr_note = label("", css="hint", hexpand=True, ellipsize=Pango.EllipsizeMode.END)
         self.hdr_box.append(self.hdr_note)
-        g.attach(self.hdr_box, 1, 3, 6, 1)
+        g.attach(self.hdr_box, 1, 4, 6, 1)
         self.hdr_label.set_visible(False)
         self.hdr_box.set_visible(False)
         return g
 
-    def _hdr_plan(self, ext=None):
-        """ hdr_plan for the clips as they are now and the chosen file type """
-        if ext is None:
-            ext = os.path.splitext(self.name_entry.get_text().strip())[1].lower() or ".mkv"
+    # ----- the codec
+
+    def codec_label(self, key):
+        """ what the Codec button says for this choice """
+        if key == COPY_CODEC:
+            return "Don't re-encode"
+        if key == "libx264" and self.caps.checked and self.caps.h264_encoder not in (None, "libx264"):
+            return "H.264 ({})".format(self.caps.h264_encoder)
+        return VIDEO_CODECS[key][0]
+
+    def codec_status(self, key):
+        """ (whether it can be chosen now, why not in a few words or "", more for its tooltip) """
+        caps = self.caps
+        if key == COPY_CODEC:
+            why = copy_problem(self.clips, self.hdr_switch.get_active())
+            if why:
+                return False, "not now", "Can't keep the video as it is: {}.".format(why)
+            return True, "", ("The video is saved as it is, as quick as copying it, with no quality lost. It "
+                              "keeps its own size and frame rate.")
+        name, family, vendor = VIDEO_CODECS[key]
+        if key == "libx264":
+            return True, "", "The most widely played codec."
+        if not caps.checked:
+            return False, "", "Checking ffmpeg…"
+        if key not in caps.encoders:
+            return False, "not in this ffmpeg", "This ffmpeg wasn't built with {}.".format(key)
+        if not vendor:
+            return True, "", ("About half the size of H.264 at the same quality, but slower to encode, and some "
+                              "older devices can't play it.")
+        if key in self.hw_testing:
+            return False, "testing…", "Trying a short test encode with it…"
+        result = caps.hw.get(key)
+        if result is True:
+            return True, "", ("Encoded by the graphics card ({}): much quicker, but the files are bigger at the "
+                              "same quality.".format(vendor))
+        if result is None:
+            return False, "not tested", "Open this menu to test it."
+        return False, result.split(" (")[0], "Not available: {}.".format(result)
+
+    def codec_problem(self, key):
+        """ why the chosen codec can't make this video (None when it can). Not for COPY_CODEC: see copy_problem """
+        if key == COPY_CODEC:
+            return None
+        ok, short, more = self.codec_status(key)
+        return None if ok else "{} can't be used. {}".format(VIDEO_CODECS[key][0], more)
+
+    def _codec_menu_opened(self):
+        """ the first time the menu opens, the hardware encoders are tested (once a session) """
+        if self.caps.checked and self.hw_job is None and any(e not in self.caps.hw for e in self.caps.hw_encoders()):
+            self._test_hardware()
+        self._fill_codec_menu()
+
+    def _fill_codec_menu(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, margin_top=4, margin_bottom=4)
+
+        def heading(text):
+            box.append(label(text, css="hint", margin_start=8, margin_top=6))
+
+        def row(key):
+            ok, short, more = self.codec_status(key)
+            line = Gtk.Box(spacing=6, tooltip_text=more or None)
+            b = Gtk.Button(sensitive=ok, hexpand=True)
+            b.add_css_class("flat")
+            inner = Gtk.Box(spacing=8)
+            check = Gtk.Image.new_from_icon_name("object-select-symbolic")
+            check.set_opacity(1.0 if key == self.codec else 0.0)
+            inner.append(check)
+            inner.append(label(self.codec_label(key) if key == COPY_CODEC else VIDEO_CODECS[key][0]))
+            b.set_child(inner)
+            b.connect("clicked", lambda *_: self._pick_codec(key))
+            line.append(b)
+            if key in self.hw_testing:
+                line.append(Gtk.Spinner(spinning=True))
+            if short:  # (only why it can't be chosen)
+                line.append(label(short, css="hint", xalign=1.0, margin_end=8, max_width_chars=24,
+                                  ellipsize=Pango.EllipsizeMode.END))
+            box.append(line)
+
+        heading("Software")
+        for key in ("libx264", "libx265"):
+            row(key)
+        heading("Hardware (graphics card)")
+        hw = self.caps.hw_encoders()
+        for key in hw:
+            row(key)
+        if not self.caps.checked:
+            box.append(label("Checking ffmpeg…", css="hint", margin_start=8))
+        elif not hw:
+            box.append(label("This ffmpeg has no hardware encoders.", css="hint", margin_start=8))
+        box.append(Gtk.Separator(margin_top=4, margin_bottom=4))
+        row(COPY_CODEC)
+        self.codec_pop.set_child(box)
+
+    def _pick_codec(self, key):
+        self.codec = key
+        self.codec_pop.popdown()
+        self._update_codec_ui()
+
+    def _test_hardware(self):
+        """ try each hardware encoder this ffmpeg has (Caps.test_encoder), all at once; the menu shows each
+        result as it comes """
+        encs = self.caps.hw_encoders()
+        if not encs or self.hw_job is not None:
+            return
+        self.hw_job = job = Job(name="hardware")
+        self.hw_testing = set(encs)
+
+        def test(enc):
+            try:
+                why = self.caps.test_encoder(enc, job)
+            except Cancelled:
+                why = "the test was stopped"
+            except Exception as e:
+                report_exception(*sys.exc_info(), context="hardware test")
+                why = str(e) or "the test failed"
+            idle(self._hw_result, job, enc, why)
+        for enc in encs:
+            threading.Thread(target=test, args=(enc,), daemon=True, name="hw-test").start()
+        self._update_codec_ui()
+
+    def _hw_result(self, job, enc, why):
+        if job is not self.hw_job:
+            return
+        self.caps.hw[enc] = why or True
+        log("hardware encoder", enc, "works" if not why else "is not available: " + why)
+        self.hw_testing.discard(enc)
+        if not self.hw_testing:
+            self.hw_job = None
+        self._update_codec_ui()
+
+    def _update_codec_ui(self):
+        """ the Codec button and its note, for the clips and the choice as they are now """
+        key = self.codec
+        self.codec_btn.set_label(self.codec_label(key))
+        ok, short, more = self.codec_status(key)
+        if key == COPY_CODEC or (not ok and self.caps.checked):
+            note = more
+        else:
+            note = more if key != "libx264" else ""
+            plan = self._hdr_plan()[0] if self.caps.checked else None
+            if plan and plan['encoder'] != key:
+                note = "HDR is kept, so the video is encoded with {} ({}).".format(ENCODER_NAMES[plan['encoder']],
+                                                                                 plan['encoder'])
+        self.codec_note.set_text(note)
+        self.codec_note.set_tooltip_text(note or None)
+        if self.render_job is None:
+            self.crf_spin.set_sensitive(not (key == COPY_CODEC and ok))
+        if self.codec_pop.get_visible():
+            self._fill_codec_menu()
+
+    def ask_reencode(self, why, go):
+        """ Don't re-encode was chosen, but can't be done (why): offer to encode with H.264 instead, then go() """
+        message_dialog(self, "Can't save without re-encoding", "The video can't be kept as it is: {}.".format(why),
+                       kind="question", buttons=[("Cancel", None, None), ("Encode with H.264", "go", "suggested")],
+                       on_response=lambda r: r == "go" and (self._pick_codec(DEFAULT_CODEC), go()))
+
+    def _hdr_plan(self):
+        """ hdr_plan for the clips as they are now """
         colors = [c.color for c in self.clips if c.state == 'ok']
-        return hdr_plan(self.caps, colors, self.hdr_switch.get_active(), ext)
+        return hdr_plan(self.caps, colors, self.hdr_switch.get_active())
 
     def _update_hdr_note(self):
         any_hdr = any(c.hdr for c in self.clips if c.state == 'ok')
@@ -8563,6 +9445,7 @@ class MainWindow(Gtk.ApplicationWindow):
         show_folder(self.dir_btn, self.out_dir, dirs.pop() if len(dirs) == 1 else None)
         self._fill_sizes(ok)
         self._update_hdr_note()
+        self._update_codec_ui()
         self.listbox.set_visible(bool(self.clips))
         if self.panel is not None:
             self.panel.output_changed()
@@ -8636,25 +9519,19 @@ class MainWindow(Gtk.ApplicationWindow):
             return None
         w, h = self.output_size()
         if preview:
-            return RenderSettings(round_up_even(w), round_up_even(h), fps, self.mute_all, ext=".mp4"), None
+            return RenderSettings(round_up_even(w), round_up_even(h), fps, self.mute_all), None
         name = self.name_entry.get_text().strip() or "combined.mkv"
         if "/" in name:
             message_dialog(self, "Invalid file name", "The file name can't contain “/”. Choose the folder with "
                            "the button next to it.")
             return None
-        ext = os.path.splitext(name)[1].lower()
-        if not ext:
-            name, ext = name + ".mkv", ".mkv"
-        if ext not in OUTPUT_EXTS:
-            message_dialog(self, "Unsupported file type", "Can't make “{}” files. Use one of: {}."
-                           .format(ext, ", ".join(OUTPUT_EXTS)))
-            return None
+        name = mkv_name(name)
         if not self.out_dir or not os.path.isdir(self.out_dir) or not os.access(self.out_dir, os.W_OK):
             message_dialog(self, "Can't save there", "The folder {} doesn't exist or isn't writable. "
                            "Choose another folder.".format(self.out_dir))
             return None
         s = RenderSettings(round_up_even(w), round_up_even(h), fps, self.mute_all, int(self.crf_spin.get_value()),
-                           ext=ext)
+                           codec=self.codec)
         return s, os.path.join(self.out_dir, name)
 
     # ----- rendering
@@ -8683,13 +9560,26 @@ class MainWindow(Gtk.ApplicationWindow):
             return
         s, out = got
         clips = [c for c in self.clips if c.state == 'ok']
-        if not preview:
-            s.hdr, note = self._hdr_plan(s.ext)
+        copying = not preview and s.codec == COPY_CODEC  # (the one video saved as it is: copy_command)
+        if copying:
+            why = copy_problem(clips, self.hdr_switch.get_active())
+            if why:
+                self.ask_reencode(why, lambda: self.start_render(False))
+                return
+        elif not preview:
+            why = self.codec_problem(s.codec)
+            if why:
+                message_dialog(self, "Can't use this codec", why + " Choose another codec.")
+                return
+            s.hdr, note = self._hdr_plan()
             if note:
                 log(note)
         try:
             parts_dir = session_dir("parts")
-            parts = [part_spec(self.caps, c, s, parts_dir, preview) for c in clips]
+            parts = [] if copying else [part_spec(self.caps, c, s, parts_dir, preview) for c in clips]
+            tracks = [] if preview else subtitle_tracks(clips)
+            if tracks:
+                subtitle_codec(self.caps)  # (can it write them? Before the clips are encoded)
         except (UserError, OSError) as e:
             message_dialog(self, "Can't start", str(e), getattr(e, "details", None))
             return
@@ -8716,8 +9606,15 @@ class MainWindow(Gtk.ApplicationWindow):
             stem, ext = os.path.splitext(os.path.basename(out))
             # unique per run, so two windows saving under the same name can't collide
             partial = os.path.join(os.path.dirname(out), ".{}.partial-{}{}".format(stem, os.getpid(), ext))
-        join_cmd = join_command(self.caps, s, list_file, partial, preview)
+        # each subtitle track's file, written once the parts are made (where each starts is known then)
+        subs = [(os.path.join(session_dir(), "subtitles-{}-{}.srt".format(self.render_count, k)), t)
+                for k, t in enumerate(tracks)]
+        sub_files = [(path, t['lang'], t['title'], t['default']) for path, t in subs]
+        join_cmd = copy_command(self.caps, s, clips[0], partial, sub_files) if copying else \
+            join_command(self.caps, s, list_file, partial, preview, sub_files)
         keep, keep_dirs = self._ram_keep(parts)
+        if copying:  # (it needs no temporary files: the clips' parts are left for the next export to reuse)
+            keep_dirs = []
         for c in self.clips:
             self.rows[c.id].set_render_status("waiting…" if c.state == 'ok' else "")
         self.partial_path = partial
@@ -8727,7 +9624,7 @@ class MainWindow(Gtk.ApplicationWindow):
             self._set_compact(True, os.path.basename(target))
         threading.Thread(target=self._render_thread, daemon=True, name="render",
                          args=(self.render_job, parts, list_file, join_cmd, partial, target, preview, keep,
-                               keep_dirs)).start()
+                               keep_dirs, subs, (clips[0].id, clips[0].duration) if copying else None)).start()
 
     def _ram_keep(self, parts):
         """ the temporary files still needed: this run's parts and motion data, and each clip's
@@ -8766,11 +9663,14 @@ class MainWindow(Gtk.ApplicationWindow):
                         pass
         return ram_warning(need, freed, os.path.dirname(session_dir()))
 
-    def _render_thread(self, job, parts, list_file, join_cmd, partial, target, preview, keep, keep_dirs):
-        """ encode each clip that changed into its part, then join the parts """
+    def _render_thread(self, job, parts, list_file, join_cmd, partial, target, preview, keep, keep_dirs, subs=(),
+                       copying=None):
+        """ encode each clip that changed into its part, then join the parts (with the subtitle tracks: subs,
+        [(the file to write, the track: subtitle_tracks)]). copying: (clip id, its length) when there are no
+        parts: join_cmd copies that clip's video as it is (copy_command). """
         ok = False
         failed_clip = None  # the id of the clip whose part is being made: the one to blame if it fails
-        total = sum(p['duration'] for p in parts) or 1.0
+        total = copying[1] if copying else sum(p['duration'] for p in parts) or 1.0
         done = 0.0     # seconds of output finished, reused parts included
         encoded = 0.0  # seconds actually encoded in this run, for the time estimate
         start = time.monotonic()
@@ -8827,10 +9727,22 @@ class MainWindow(Gtk.ApplicationWindow):
                 encoded += p['duration']
                 idle(self._row_status, cid, "✓ encoded")
             failed_clip = None
-            idle(self._render_status, "Joining the clips…")
-            idle(self._render_progress, 1.0, None)
-            write_concat_list(list_file, [p['out'] for p in parts])
-            job.run_progress(join_cmd, total, lambda f: None, background=True)
+            if copying:
+                failed_clip = cid = copying[0]
+                idle(self._render_status, "Copying the video…")
+                offsets = [0.0]
+            else:
+                idle(self._render_status, "Joining the clips…")
+                idle(self._render_progress, 1.0, None)
+                write_concat_list(list_file, [p['out'] for p in parts])
+                offsets = part_offsets(self.caps, parts, job) if subs else []
+            for path, track in subs:
+                write_subtitle_track(path, track, offsets)
+            job.run_progress(join_cmd, total, (lambda f: idle(self._copy_progress, cid, f)) if copying else
+                             (lambda f: None), background=True)
+            if copying:
+                idle(self._row_status, cid, "✓ copied as it is")
+                failed_clip = None
             if not preview:
                 os.replace(partial, target)
             ok = True
@@ -8845,11 +9757,15 @@ class MainWindow(Gtk.ApplicationWindow):
             report_exception(*sys.exc_info(), context="render")
             idle(self._render_done, target, preview, UserError(str(e)), failed_clip)
         finally:
-            for f in ([] if ok else [partial]) + [list_file]:
+            for f in ([] if ok else [partial]) + [list_file] + [path for path, _ in subs]:
                 try:
                     os.remove(f)
                 except OSError:
                     pass
+
+    def _copy_progress(self, cid, f):
+        self._row_status(cid, "copying {}%".format(int(f * 100)))
+        self._render_progress(f, None)
 
     def _row_status(self, cid, text):
         row = self.rows.get(cid)
@@ -8858,7 +9774,8 @@ class MainWindow(Gtk.ApplicationWindow):
 
     def _set_busy(self, busy, text=""):
         for w in (self.listbox, self.drop_add, self.name_entry, self.dir_btn, self.w_spin, self.h_spin,
-                  self.lock_check, self.sizes_btn, self.auto_btn, self.fps_entry, self.crf_spin, self.mute_switch):
+                  self.lock_check, self.sizes_btn, self.auto_btn, self.fps_entry, self.crf_spin, self.mute_switch,
+                  self.codec_btn):
             w.set_sensitive(not busy)
         self.progress.set_visible(busy)
         self.progress.set_fraction(0)
@@ -9895,19 +10812,31 @@ class SplitState:
         if not got:
             return
         s, out = got
+        if s.codec == COPY_CODEC:
+            main.ask_reencode("the pieces are cut out of it, and cutting on the exact frame needs re-encoding",
+                              lambda: self.start_export(ram_ok))
+            return
+        why = main.codec_problem(s.codec)
+        if why:
+            message_dialog(main, "Can't use this codec", why + " Choose another codec.")
+            return
         targets = self.piece_targets(out)
         sources = {c.path for c in main.clips}
         if any(os.path.abspath(t) in sources for p, t in targets):
             message_dialog(main, "That would replace a video", "A piece would be saved over one of the videos in "
                            "the list. Choose another name for the video.")
             return
-        s.hdr, note = hdr_plan(self.caps, [self.clip.color], main.hdr_switch.get_active(), s.ext)
+        s.hdr, note = hdr_plan(self.caps, [self.clip.color], main.hdr_switch.get_active())
         if note:
             log(note)
         try:
             parts_dir = session_dir("parts")
             clips = [self.piece_clip(p) for p, t in targets]
             parts = [part_spec(self.caps, c, s, parts_dir, whole=self.clip) for c in clips]
+            for c, p in zip(clips, parts):  # each piece with the subtitles of its own part of the video
+                p['subtitles'] = subtitle_tracks([c])
+            if any(p['subtitles'] for p in parts):
+                subtitle_codec(self.caps)
         except (UserError, OSError) as e:
             message_dialog(main, "Can't start", str(e), getattr(e, "details", None))
             return
@@ -9983,7 +10912,13 @@ class SplitState:
                 listing = os.path.join(session_dir(), "split-{}.txt".format(self.clip.id))
                 self.partials.update((partial, listing))
                 write_concat_list(listing, [encoded])
-                job.run_progress(join_command(self.caps, s, listing, partial), length, lambda f: None,
+                subs = []
+                for k, track in enumerate(part.get('subtitles', ())):
+                    path = os.path.join(session_dir(), "split-{}-subtitles-{}.srt".format(self.clip.id, k))
+                    self.partials.add(path)
+                    write_subtitle_track(path, track, [0.0])
+                    subs.append((path, track['lang'], track['title'], track['default']))
+                job.run_progress(join_command(self.caps, s, listing, partial, subs=subs), length, lambda f: None,
                                  background=True)
                 os.replace(partial, target)
                 self.partials.discard(partial)

@@ -71,6 +71,12 @@ def children(widget):
         w = w.get_next_sibling()
 
 
+def descendants(widget):
+    for w in children(widget):
+        yield w
+        yield from descendants(w)
+
+
 def find_widget(widget, pred):
     """ the first widget in `widget` (or itself) that pred is true of, or None """
     if pred(widget):
@@ -419,6 +425,78 @@ def tabs_and_time():
     finally:
         p.set_tab("edit")
         p.clear_trim()
+
+
+def subtitles_tab():
+    """ the Subtitles tab has the Trim section and the clip's subtitle files: added with their language guessed
+    from their names (a file already there isn't added twice), each showing its line at the playhead and how many
+    the trim keeps; its language and name can be changed, it can be made the default (the first file added is;
+    one at a time), and it can be removed. The Edit tab and the clip's row in the list say which there are. """
+    p = panel_for(SHORT)
+    fresh(p)
+    work = os.path.join(vctest.WORK, "editor-subtitles")
+    shutil.rmtree(work, ignore_errors=True)
+    os.makedirs(work)
+    en, fr = os.path.join(work, "a.en.srt"), os.path.join(work, "a_French.srt")
+    with open(en, "w", encoding="utf-8") as f:
+        f.write("1\n00:00:01,000 --> 00:00:02,000\n<i>Hello</i> there\n\n2\n00:00:04,000 --> 00:00:04,500\nBye\n\n")
+    with open(fr, "w", encoding="utf-8") as f:
+        f.write("1\n00:00:01,000 --> 00:00:02,000\nBonjour\n\n")
+    row = app.window.rows[p.clip.id]
+    try:
+        p.set_tab("subtitles")
+        assert p.side_stack.get_visible_child_name() == "subtitles" and p.trim_box.get_parent() is p.subs_trim_slot
+        p.add_subtitles([en, fr, en])
+        assert p.clip.subtitles == ((en, "eng", "", True), (fr, "fra", "", False)), p.clip.subtitles
+        checks = [w for w in descendants(p.subs_list) if isinstance(w, vc.Gtk.CheckButton)]
+        assert [c.get_active() for c in checks] == [True, False] and checks[0].get_label() == "Make default subtitles"
+        checks[1].set_active(True)  # (one default at a time)
+        assert [sub[3] for sub in p.clip.subtitles] == [False, True], p.clip.subtitles
+        checks = [w for w in descendants(p.subs_list) if isinstance(w, vc.Gtk.CheckButton)]
+        assert [c.get_active() for c in checks] == [False, True]
+        checks[1].set_active(False)  # (or none)
+        assert [sub[3] for sub in p.clip.subtitles] == [False, False], p.clip.subtitles
+        checks[0].set_active(True)
+        assert p.subs_summary.get_text() == "English, French", p.subs_summary.get_text()
+        yield from wait(lambda: "subtitles: English, French" in row.badge_list(), 3, "the row's badge")
+        p.seek(1.5)
+        yield from sleep(0.1)
+        (en_info, en_now), (fr_info, fr_now) = p.sub_rows
+        assert en_now.get_text() == "Hello there" and fr_now.get_text() == "Bonjour", \
+            (en_now.get_text(), fr_now.get_text())
+        assert en_info.get_text() == "2 lines", en_info.get_text()
+        p.seek(3.0)
+        yield from sleep(0.1)
+        assert en_now.get_text() == "Nothing at the playhead", en_now.get_text()
+        p._set_trim(0.5, 3.5)  # (the second line is cut off)
+        assert en_info.get_text() == "2 lines, 1 in the kept part", en_info.get_text()
+        # the language and the track's name
+        dd = find_widget(p.subs_list, lambda w: isinstance(w, vc.Gtk.DropDown))
+        # English is the list's first item (a quick pick, then a line, then every language)
+        assert dd.get_selected() == 0 and dd.get_model().get_string(0) == "English" and dd.get_list_factory()
+        assert dd.get_model().get_string(1) == "Unknown language" and p.SUB_LANGS.count("eng") == 2
+        # the Add Subtitles button is below the files
+        add = p.subs_list.get_next_sibling()
+        assert isinstance(add, vc.Gtk.Button) and add.get_label() == "Add Subtitles…", add
+        dd.set_selected(p.SUB_LANGS.index("deu"))
+        assert p.clip.subtitles[0] == (en, "deu", "", True), p.clip.subtitles
+        entry = find_widget(p.subs_list, lambda w: isinstance(w, vc.Gtk.Entry))
+        assert entry.get_placeholder_text() == "German"
+        entry.set_text("Commentary")
+        assert p.clip.subtitles[0] == (en, "deu", "Commentary", True) and p.subs_summary.get_text() == "Commentary, French"
+        # removed
+        remove = find_widget(p.subs_list, lambda w: isinstance(w, vc.Gtk.Button) and
+                             w.get_icon_name() == "list-remove-symbolic")
+        remove.emit("clicked")
+        assert p.clip.subtitles == ((fr, "fra", "", False),) and len(p.sub_rows) == 1, p.clip.subtitles
+        p.set_tab("edit")
+        assert p.trim_box.get_parent() is p.trim_home and p.subs_summary.get_text() == "French"
+    finally:
+        p.clip.subtitles = ()
+        p.clip.emit(vc.ClipEvent.EDIT)
+        p.set_tab("edit")
+        p.clear_trim()
+        shutil.rmtree(work, ignore_errors=True)
 
 
 def start_cancelled():
@@ -819,7 +897,7 @@ def split_tab():
     tab.export_btn.emit("clicked")
     assert st.save_job is not None and not win.combine_btn.get_sensitive(), "Export Video while exporting"
     yield from wait(lambda: st.save_job is None, 120, "the pieces to be exported")
-    names = ["pieces-part-{:04d}.mp4".format(n) for n in range(1, len(pieces) + 1)]
+    names = ["pieces-part-{:04d}.mkv".format(n) for n in range(1, len(pieces) + 1)]  # (saved as .mkv)
     assert sorted(os.listdir(out_dir)) == names, (os.listdir(out_dir), st.save_note)
     assert win.combine_btn.get_sensitive()
     w, h = (vc.round_up_even(x) for x in win.output_size())
@@ -1048,7 +1126,7 @@ def trim_zoom():
 
 
 SCENARIOS = [latest_only, picture_panel, tab_buttons_no_preview, hover_preview, trim_zoom, split_tab, split_list_keys, gstreamer_alone, frames_alone, frames_end_moved, frames_paused_for_saving, frames_with_sound,
-             on_trial, another_clip_while_playing, scrubbing, stepping, stepping_uneven, trimmed_end, tabs_and_time, start_cancelled,
+             on_trial, another_clip_while_playing, scrubbing, stepping, stepping_uneven, trimmed_end, tabs_and_time, subtitles_tab, start_cancelled,
              stabilized, stabilized_view, follow_object]
 
 
