@@ -11,6 +11,9 @@ MEDIA = os.environ.get("VC_TEST_MEDIA", os.path.join(TESTS, "media"))
 WORK = os.environ.get("VC_TEST_WORK", os.path.join(TESTS, ".work"))
 
 os.environ["VIDCOMBINE_NO_DIALOGS"] = "1"  # report problems on the console, never in a blocking dialog
+# the speech tools' folder (their settings, models, transcripts): a test's own, never ~/.config/vid-combine. The
+# speech test's live part uses an installed one: VC_TEST_SPEECH=folder (see test_speech.py)
+os.environ["VIDCOMBINE_AI_DIR"] = os.path.join(WORK, "speech-home")
 
 
 def load():

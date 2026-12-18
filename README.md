@@ -23,7 +23,7 @@ over ffmpeg. It runs from a terminal or from the Files (Nautilus) **Scripts** me
     object stays near the middle, and the zoom (in as far as hiding the edges needs, or stay
     inside the picture and stop following at its edges, or show the edges). It is saved with the
     same moves the window shows, as a stabilized clip is.
-  - Add subtitles (a clip's Subtitles tab): SubRip (`.srt`) files timed from the start of the
+  - Add subtitles (a clip's Subtitles tab, **Add Subtitles from File…**): SubRip (`.srt`) files timed from the start of the
     clip's video, in as many languages as you like. Each language (and name) becomes a SubRip
     subtitle track of the saved video, marked with its language, which viewers pick in their
     player. **Make default subtitles** marks the track players show until another is picked (the
@@ -32,8 +32,69 @@ over ffmpeg. It runs from a terminal or from the Files (Nautilus) **Scripts** me
     file's name (`Film.en.srt`, `Film_French.srt`, `Film - English.srt`, `Film (fr).srt`) and can
     be changed, as can the track's name (to tell "English" from "English SDH"). Trimming the clip
     trims its subtitles; a clip with none in a language shows nothing in that track. The tab
-    shows each file's line at the playhead. Export Separate Clips gives each piece its share.
-    The preview has no subtitles.
+    shows each file's line at the playhead, and the clip's picture shows the default subtitles'
+    line over it as mpv shows them (white, outlined in black, at the bottom of the kept part, in
+    step with its height). In this tab the timeline marks where each file's lines are: a thin lane
+    each along its bottom, in the colour of the swatch beside the file's name (the first four files),
+    a bar for each line; over a lane, its name and line show. The magnifying glass shows a file's text, to read and search; **View
+    Side by Side…** shows all of them at once, a column each: each of the default's lines has a
+    row, with the other files' lines that overlap it beside it (so they scroll together, even when
+    timed differently), and a double-click moves the playhead there. Export Separate Clips gives
+    each piece its share. The Preview window has no subtitles.
+  - **Subtitles from what is said** (the Subtitles tab's **Add Subtitles with AI…**), made on this
+    computer:
+    - Cohere's Transcribe 2 speech model (the full model, 4.3 GB, the default; or Nano, 0.9 GB,
+      faster and less accurate) recognizes the speech in 14 languages, with each word's time, counted
+      from the start of the video (where the sound starts later than the picture, that much later).
+    - For the other languages (Russian, Ukrainian, Turkish, Hindi… about 100 in all), OpenAI's
+      Whisper large-v3 turbo (1.6 GB) recognizes it: picking such a language picks Whisper (and
+      if Transcribe 2 is picked anyway, Whisper is used, as the window says). It also tells
+      which language is spoken among all of them. It leaves out most "uh"s and repeats on its
+      own. Its words' times are moved off the pauses it would give them (the first word after one
+      would otherwise start in it). Timing a script's words that weren't heard is done by Transcribe 2, when one is
+      downloaded and the language is one of its 14.
+      The words are laid out as subtitles: a pause, a new speaker or the end of a sentence starts
+      the next; settings for characters a line, lines at once, and the longest and shortest time on
+      screen. Keep everything said, or leave out "uh" and repeats.
+    - With an NVIDIA card, the speech model runs on it when it has enough free video memory (the
+      model, plus 2 GB to work in; Whisper, which hears 30 s at a time, 0.75 GB), else on the
+      processor, and the tab says which under how far it is ("Using GPU (reserving 2.4 GB)", or
+      "Using CPU (for GPU 2.4 GB is needed but only 2.1 GB is available)"); if the card runs out part way (another
+      program took some), it starts again on the processor. The tools run in a process of their own,
+      which ends with the app even when the app crashes or is killed, so none is left holding the
+      card's memory.
+    - **Speakers**: detected (Auto-detect speakers, each time; or say how many, or One speaker), each turn
+      starting a new subtitle, with "Speaker 1:" if you like.
+    - **Translate** (with the transcript; with **Add Translation…**, shown once the clip has subtitles,
+      from any of its files, the default ones first; or from a file's ⋯ menu), into English unless
+      they are in English (then the language picked last): Mozilla's
+      Firefox Translations models, the ones Firefox translates pages with; between two languages
+      neither of which is English, through English. Translated with the transcript, both are added
+      and the translation is the default subtitles (if the translation fails, the transcript is
+      still added). A transcript's translation is laid out as one; other subtitles keep their times.
+    - **Word fixes**: words it gets wrong, as they should be (`Jon = John`, `Speaker 1 = Anna`),
+      made in every transcript from then on, until the app closes.
+    - A file's ⋯ menu: **Edit Text…** (the file as text, with find and replace; a file of your own
+      is copied first, never changed), **Lay Out Lines…** (a transcript's or translation's lines
+      again, with other settings), **Translate…**, **Time to the Speech…** (subtitles out of step,
+      or made for another cut, moved to when their words are said; their text kept) and **Save
+      As…** (a copy of one made here) or **Show in Folder** (a file of your own).
+    - **Time a script to it**: a `.txt` of what is said (a subtitle a paragraph, or a line) timed
+      to the speech, its words kept as written.
+    - What is made is a subtitle file like any other: it follows the clip's trim and its place in
+      the video. While the tools work, the tab shows how far they are, with Cancel.
+    - What is made (transcripts, subtitles, edited copies) is kept in RAM with the other temporary
+      files, and the choices made (language, layout, word fixes…) only in memory: all of it is gone
+      once the app closes. Export the video, or use **Save As…**, to keep the subtitles.
+    - The first use downloads what it needs, after saying how much: a Python environment with
+      PyTorch and transformers (about 1.5 GB; 5 GB more with an NVIDIA card, for CUDA), the speech
+      model, the speaker models (40 MB) and each language pair's translation model (about 40 MB).
+      They are kept in `~/.config/vid-combine` (`$XDG_CONFIG_HOME/vid-combine`, or
+      `$VIDCOMBINE_AI_DIR`): `python/` (the environment) and `models/`. Nothing of your videos is
+      kept there (what earlier versions kept there, `subtitles/`, `transcripts/` and `speech.json`,
+      is removed at start-up). Delete the folder to remove it all. It needs Python 3.11 or newer. The models have their makers' licences:
+      Transcribe 2 Apache 2.0, Whisper MIT, the Firefox Translations models MPL 2.0, the speaker models (pyannote
+      segmentation 3.0, 3D-Speaker CAM++) MIT and Apache 2.0.
   - Set a trim's start or end to the frame shown with **Use Current** (or I / O). While a
     trimmed clip plays, its time counts from the start of the trim; hover over it for the time
     in the whole video.
@@ -69,8 +130,11 @@ over ffmpeg. It runs from a terminal or from the Files (Nautilus) **Scripts** me
     and codec), named after the video's file name with `-part-0001`, `-part-0002`… added.
   - It reads the video once from start to end and doesn't seek to every cut, so it suits videos
     many gigabytes long.
-- **Temporary files** live in RAM (`/dev/shm` or `$XDG_RUNTIME_DIR`), so nothing is left behind,
-  even after a crash and a restart.
+- **Nothing is left behind**: temporary files (including what the speech tools make, and their
+  libraries' own temporary files and caches) live in RAM (`/dev/shm` or `$XDG_RUNTIME_DIR`), even
+  after a crash and a restart; choices are only remembered until the app closes, and the file
+  dialogs don't add your videos to the desktop's recent files. Only what you export, and the
+  downloaded speech tools and models (which hold nothing of your videos), stay on disk.
 
 ## Requirements
 
@@ -78,7 +142,12 @@ over ffmpeg. It runs from a terminal or from the Files (Nautilus) **Scripts** me
 - GTK 4 (libadwaita is optional)
 - ffmpeg
 - to follow an object: OpenCV for Python (optional; its CSRT tracker, else KCF or MIL). It is
-  loaded only in a process of its own that tracks the object, never in the window's.
+  loaded only in a process of its own that tracks the object, never in the window's. Without
+  it, the Stabilize tab's **Download OpenCV** gets it once (about 90 MB, with pip, into the
+  environment the speech tools use in `~/.config/vid-combine`; it needs Python 3.11 or newer):
+  nothing to install yourself.
+- for subtitles from speech: Python 3.11 or newer and an internet connection the first time (it
+  installs the rest itself, apart from the system's Python: see above)
 
 On Debian or Ubuntu:
 
@@ -111,7 +180,9 @@ When started from Files, the app closes once the video is saved.
 
 ```sh
 tests/run.sh                # everything (about a minute)
-tests/run.sh cli split      # some: cli, pipeline, follow, frames, times, split, subtitles, codecs, editor, gui
+tests/run.sh cli split      # some: cli, pipeline, follow, frames, times, split, subtitles, speech, codecs,
+                            # editor, gui
+tests/run.sh speech-live    # the speech tools themselves (downloads about 2.3 GB once, kept in tests/.work)
 ```
 
 The tests make their own media with ffmpeg the first time (`tests/make_media.sh`, into
@@ -136,8 +207,18 @@ The tests make their own media with ffmpeg the first time (`tests/make_media.sh`
   must come out exact.
 - `test_subtitles.py`: reading `.srt` files (forgivingly, in UTF-8, UTF-16 with or without a byte
   order mark, or Windows-1252), guessing their language from their names, cutting them with a
-  trim, one track per language over every clip, and the saved video's subtitle tracks: their
+  trim, lining several up side by side, one track per language over every clip, and the saved video's subtitle tracks: their
   times, languages, names and which is the default (also for an ffmpeg before 4.4).
+- `test_speech.py`: subtitles from speech, without the speech tools: telling a text's language,
+  laying words out as subtitles (line length, pauses, sentences, speakers' turns, Chinese and
+  Japanese), word fixes, which model hears which language (Whisper for the ones Transcribe 2
+  doesn't), timing a translation and a script by the words heard, choosing Firefox's
+  translation model for a language pair, downloads (carried on where they stopped, checked against
+  their hash) and running a translation model (a tiny made-up one, with numpy). With
+  `VC_TEST_SPEECH` set to an installed speech folder (`tests/run.sh speech-live`): a recording of
+  two people transcribed, its speakers told apart and translated, late subtitles put right, a
+  script timed, and someone's subtitles translated; and transcribed by Whisper too, when its model
+  is in that folder (it isn't downloaded for the test: 1.6 GB more).
 - `test_codecs.py`: each codec's options, the hardware encoders' test encode (each works or
   says why not), x265 output, and Don't re-encode: a single video saved with its picture and
   sound bit for bit (muted, with subtitles, HDR), and refused for a trim, crop, turn, mirror,
@@ -148,8 +229,10 @@ The tests make their own media with ffmpeg the first time (`tests/make_media.sh`
   frames (alone, with GStreamer's sound, and with GStreamer on trial), pausing, seeking, a trim
   changed while playing, the stabilized view (drawn as vid.stab makes it), following an object
   (marking it, the picture keeping it in the middle, splitting the clip), the hover preview and
-  the Split and Subtitles tabs; stepping frame by frame (each frame shown at once, unevenly spaced ones exactly),
-  and a trimmed clip stopping on its last frame.
+  the Split and Subtitles tabs (with the speech tools' windows and progress, the tools themselves standing
+  in); stepping frame by frame (each frame shown at once, unevenly spaced ones exactly),
+  a trimmed clip stopping on its last frame, and no flash of another frame as a clip's panel opens
+  or is built again.
   Fails on a wrong playhead or play button, a stale picture, or an ffmpeg process left behind.
 - `test_gui_smoke.sh`: opens the windows, then quits with SIGTERM. Fails on an exception, or on a
   RAM folder or ffmpeg process left behind.

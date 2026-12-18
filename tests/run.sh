@@ -4,8 +4,10 @@
 # VC_TEST_DISPLAY=1 to use the current display instead (to watch them).
 #
 #   tests/run.sh              all tests
-#   tests/run.sh cli split    only these (cli, pipeline, follow, frames, times, split, subtitles, codecs, editor,
-#                             gui)
+#   tests/run.sh cli split    only these (cli, pipeline, follow, frames, times, split, subtitles, speech, codecs,
+#                             editor, gui)
+#   tests/run.sh speech-live  the speech tools themselves (not in "all"): installs them (about 2.3 GB) in
+#                             $VC_TEST_SPEECH, or else tests/.work/speech-tools, kept for the next run
 
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
@@ -20,7 +22,7 @@ if [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; then
 fi
 
 "$here/make_media.sh" || exit 1
-tests=${*:-cli pipeline follow frames times split subtitles codecs editor gui}
+tests=${*:-cli pipeline follow frames times split subtitles speech codecs editor gui}
 failed=""
 for t in $tests; do
     echo
@@ -33,6 +35,9 @@ for t in $tests; do
         times) python3 "$here/test_times.py" ;;
         split) python3 "$here/test_split.py" ;;
         subtitles) python3 "$here/test_subtitles.py" ;;
+        speech) env -u VC_TEST_SPEECH python3 "$here/test_speech.py" ;;
+        speech-live) VC_TEST_SPEECH="${VC_TEST_SPEECH:-${VC_TEST_WORK:-$here/.work}/speech-tools}" \
+                     python3 "$here/test_speech.py" ;;
         codecs) out=$(python3 "$here/test_codecs.py" 2>&1); st=$?
                 printf '%s\n' "$out" | grep -v "^ALSA lib\|pw.conf\|ALSOFT"; [ $st -eq 0 ] ;;
         # (without the sound system's complaints: a virtual display has no sound card)

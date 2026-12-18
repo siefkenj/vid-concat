@@ -31,7 +31,8 @@ assert vc.fmt_time(65.4, False) == "1:05"
 assert vc.safe_stem("it's [a]:b,c;d") == "it_s a_b_c_d", vc.safe_stem("it's [a]:b,c;d")
 assert vc.safe_stem("-rf .hidden") .startswith(tuple("abcdefghijklmnopqrstuvwxyz")), vc.safe_stem("-rf .hidden")
 assert vc.safe_stem("Café über") == "Cafe uber", vc.safe_stem("Café über")
-assert vc.safe_stem("  My  holiday\tvideo (2024) ") == "My holiday video 2024", vc.safe_stem("  My  holiday\tvideo (2024) ")
+assert vc.safe_stem("  My  holiday\tvideo (2024) ") == "My holiday video (2024)", vc.safe_stem("  My  holiday\tvideo (2024) ")
+assert vc.safe_stem("(Final) cut") == "(Final) cut" and vc.safe_stem("Trip [2]") == "Trip 2"
 
 # hidden files in folders are skipped (e.g. a .partial left by an interrupted save)
 d = os.path.join(WORK, "dirtest")

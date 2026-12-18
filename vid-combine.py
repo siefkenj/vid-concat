@@ -60,6 +60,7 @@ import heapq
 import bisect
 import shlex
 import shutil
+import difflib
 import signal
 import hashlib
 import unicodedata
@@ -75,7 +76,7 @@ from fractions import Fraction
 
 APP_NAME = "Vid Combine"
 APP_ID = "io.github.vidcombine.CombineVideos"
-VERSION = "2.56"  # a minor bump for every change
+VERSION = "2.74"  # a minor bump for every change
 TITLE = "{} ({})".format(APP_NAME, VERSION)  # the main window's title
 # the output sizes offered after the clips' own (in the Auto menu): a few landscape, a few portrait
 COMMON_SIZES = [(3840, 2160, "4K"), (1920, 1080, "1080p"), (1280, 720, "720p"),
@@ -660,10 +661,10 @@ def get_optimal_size(sizes):
 
 
 def safe_stem(text, fallback="combined"):
-    """ a plain file name part: only ASCII letters, digits, single spaces, '.', '_' and '-', never starting
-    with '-' (an option) or '.' (a hidden file), nor starting or ending with a space """
+    """ a plain file name part: only ASCII letters, digits, single spaces, '.', '_', '-', '(' and ')', never
+    starting with '-' (an option) or '.' (a hidden file), nor starting or ending with a space """
     text = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode("ascii")
-    text = re.sub(r"[^A-Za-z0-9._\s-]+", "_", text)
+    text = re.sub(r"[^A-Za-z0-9._()\s-]+", "_", text)
     text = re.sub(r"\s*_+\s+|\s+_+\s*", " ", text)    # "a [b]" -> "a b", not "a _b_"
     text = re.sub(r"\s+", " ", text)
     text = re.sub(r"([._-])[._-]+", r"\1", text).strip(" ._-")
@@ -773,23 +774,39 @@ class Caps:
 
     def check_tracker(self, job):
         """ ask a tracking process (track_worker_cmd) which tracker OpenCV has: it is loaded only there. This
-        is apart from check, after it: loading OpenCV can be slow, and nothing else waits for it. """
-        tracker, problem = None, None
-        try:
-            if os.environ.get("VIDCOMBINE_NO_OPENCV"):
-                problem = "turned off by VIDCOMBINE_NO_OPENCV"
-            else:
-                out, _ = job.run(track_worker_cmd("--tracker-info"), timeout=60)
-                text = out.decode("utf-8", "replace").strip()
-                if text.startswith("ok "):
-                    tracker = text[3:]
+        is apart from check, after it: loading OpenCV can be slow, and nothing else waits for it. OpenCV of
+        this Python, or else the one downloaded into the tools' environment (Download OpenCV). """
+        tracker, problem, python = None, None, None
+        if os.environ.get("VIDCOMBINE_NO_OPENCV"):
+            problem = "turned off by VIDCOMBINE_NO_OPENCV"
+        else:
+            tracker, problem = self._ask_tracker(job, sys.executable or "python3")
+            if tracker is None and "opencv" in speech_installed():
+                tracker, why = self._ask_tracker(job, speech_python())
+                if tracker is not None:
+                    python = speech_python()
                 else:
-                    problem = text[3:] if text.startswith("no ") else text or "it didn't say"
+                    problem = "the downloaded one doesn't work: {}".format(why)
+        _tracker_python[:] = [python] if python else []
+        self.tracker, self.tracker_problem, self.tracker_checked = tracker, problem, True
+
+    @staticmethod
+    def _ask_tracker(job, python):
+        """ (tracker, None) or (None, why not) of OpenCV in that Python """
+        try:
+            out, _ = job.run([python, SCRIPT_PATH, "--tracker-info"], timeout=60)
+            text = out.decode("utf-8", "replace").strip()
+            if text.startswith("ok "):
+                return text[3:], None
+            return None, text[3:] if text.startswith("no ") else text or "it didn't say"
         except Cancelled:
             raise
         except Exception as e:  # (UserError, or anything else: it is only needed to follow an object)
-            problem = str(e)
-        self.tracker, self.tracker_problem, self.tracker_checked = tracker, problem, True
+            return None, str(e)
+
+    def can_download_opencv(self):
+        """ is OpenCV missing, so that downloading it (into the tools' environment) would help? """
+        return self.tracker_checked and self.tracker is None and not os.environ.get("VIDCOMBINE_NO_OPENCV")
 
     def hw_encoders(self):
         """ the hardware encoders this ffmpeg was built with (whether the computer has the hardware is
@@ -1304,6 +1321,13 @@ def remove_stale_temporary_files():
                 pass
     # earlier versions kept a log and temporary files in the cache folder on disk
     shutil.rmtree(OLD_CACHE_DIR, ignore_errors=True)
+    # and the speech tools' transcripts, subtitles and choices beside their models (only those stay now)
+    for name in ("subtitles", "transcripts"):
+        shutil.rmtree(speech_dir(name), ignore_errors=True)
+    try:
+        os.remove(speech_dir("speech.json"))
+    except OSError:
+        pass
 
 
 def remove_stale_partials(folder):
@@ -1365,6 +1389,7 @@ class ClipEvent(enum.Enum):
     PROXY = "proxy"  # the stabilized preview: the same
     STRIP = "strip"  # a filmstrip frame came
     THUMB = "thumb"  # a thumbnail came (or couldn't be made)
+    SPEECH = "speech"  # the speech tools' work for it: started, progressed, done or failed
 
 
 SPLIT_MIN = 0.05  # the shortest part a split leaves (as short as a trim may make a clip)
@@ -1421,7 +1446,8 @@ class Clip:
                  "proxy", "proxy_state", "proxy_progress", "proxy_job",
                  "play_fallback", "play_failures", "play_ok",
                  "thumb", "thumb_orient", "thumb_span", "list_thumb", "list_thumb_for", "thumb_failed",
-                 "edit_position", "strip", "strip_requested", "strip_jobs")
+                 "edit_position", "strip", "strip_requested", "strip_jobs",
+                 "speech_job", "speech_state", "speech_progress", "speech_text", "speech_error")
     _ids = itertools.count(1)
 
     def __init__(self, path):
@@ -1463,6 +1489,12 @@ class Clip:
                          # time, not the keyframe near it)
         self.strip_requested = set()  # the keys asked for (made, or on their way)
         self.strip_jobs = {}  # key -> the Job making it, while it is on its way
+        # the speech tools making subtitles for it (App.start_speech)
+        self.speech_job = None
+        self.speech_state = 'off'  # off | working | error
+        self.speech_progress = 0.0
+        self.speech_text = ""  # what they are doing
+        self.speech_error = None  # (a UserError)
 
     def apply_probe(self, info):
         self.info = FileInfo(**info)
@@ -1995,11 +2027,14 @@ FOLLOW_SETTINGS = ('follow_smoothing', 'follow_hold', 'follow_zoom', 'zoom')  # 
 FOLLOW_ZOOM_SPEED = 0.25  # %: the most the adaptive zoom changes from one frame to the next
 
 
+_tracker_python = []  # [the Python with OpenCV] when it isn't this one: the tools' environment (Caps.check_tracker)
+
+
 def track_worker_cmd(option):
     """ this script, run as a process of its own to track an object (track_worker). OpenCV is loaded only
     there: it brings GUI libraries of its own (Qt, or GTK 3), which mustn't meet GTK 4 in the window's
     process; and the window stays responsive while it tracks. """
-    return [sys.executable or "python3", SCRIPT_PATH, option]
+    return [(_tracker_python[0] if _tracker_python else sys.executable) or "python3", SCRIPT_PATH, option]
 
 
 def frame_to_view(x, y, rotate, hflip):
@@ -2460,10 +2495,25 @@ def _track_job(np, make, spec, job, progress):
     return {'first': job['mark'] - len(boxes) + 1, 'boxes': boxes}
 
 
+def die_with_parent():
+    """ (in a worker process) be killed when the app's process ends, even when it crashes or is killed, so no
+    worker is left running on its own (holding the graphics card's memory, say). Linux only; elsewhere a worker
+    stops when it next finds the app gone (its progress can't be told). """
+    parent = os.getppid()
+    try:
+        import ctypes
+        ctypes.CDLL(None).prctl(1, signal.SIGKILL)  # PR_SET_PDEATHSIG
+    except Exception:
+        return
+    if os.getppid() != parent or parent == 1:  # (the app had already gone)
+        os._exit(1)
+
+
 def track_worker():
     """ --track-worker: the tracking process (run_track). Reads what to track as JSON on stdin, writes each
     piece's track to its file, and prints "p <frames tracked so far>" as it goes; failing, "e <why>", with
     the details on stderr """
+    die_with_parent()
 
     def failed(why, details):
         try:
@@ -3192,26 +3242,47 @@ def write_concat_list(path, files):
 # the languages a subtitle track can be marked with: (name, ISO 639-2/T code, its /B code where that differs,
 # ISO 639-1 code). Matroska takes the /B code (language_tag).
 LANGUAGES = (
-    ("Arabic", "ara", "", "ar"), ("Bengali", "ben", "", "bn"), ("Bulgarian", "bul", "", "bg"),
+    ("Afrikaans", "afr", "", "af"), ("Albanian", "sqi", "alb", "sq"), ("Amharic", "amh", "", "am"),
+    ("Arabic", "ara", "", "ar"), ("Armenian", "hye", "arm", "hy"), ("Assamese", "asm", "", "as"),
+    ("Azerbaijani", "aze", "", "az"), ("Bashkir", "bak", "", "ba"), ("Basque", "eus", "baq", "eu"),
+    ("Belarusian", "bel", "", "be"), ("Bengali", "ben", "", "bn"), ("Bosnian", "bos", "", "bs"),
+    ("Breton", "bre", "", "br"), ("Bulgarian", "bul", "", "bg"), ("Burmese", "mya", "bur", "my"),
     ("Catalan", "cat", "", "ca"), ("Chinese", "zho", "chi", "zh"), ("Croatian", "hrv", "", "hr"),
     ("Czech", "ces", "cze", "cs"), ("Danish", "dan", "", "da"), ("Dutch", "nld", "dut", "nl"),
-    ("English", "eng", "", "en"), ("Estonian", "est", "", "et"), ("Filipino", "fil", "", ""),
-    ("Finnish", "fin", "", "fi"), ("French", "fra", "fre", "fr"), ("German", "deu", "ger", "de"),
-    ("Greek", "ell", "gre", "el"), ("Hebrew", "heb", "", "he"), ("Hindi", "hin", "", "hi"),
+    ("English", "eng", "", "en"), ("Estonian", "est", "", "et"), ("Faroese", "fao", "", "fo"),
+    ("Filipino", "fil", "", ""), ("Finnish", "fin", "", "fi"), ("French", "fra", "fre", "fr"),
+    ("Galician", "glg", "", "gl"), ("Georgian", "kat", "geo", "ka"), ("German", "deu", "ger", "de"),
+    ("Greek", "ell", "gre", "el"), ("Gujarati", "guj", "", "gu"), ("Haitian Creole", "hat", "", "ht"),
+    ("Hausa", "hau", "", "ha"), ("Hebrew", "heb", "", "he"), ("Hindi", "hin", "", "hi"),
     ("Hungarian", "hun", "", "hu"), ("Icelandic", "isl", "ice", "is"), ("Indonesian", "ind", "", "id"),
     ("Irish", "gle", "", "ga"), ("Italian", "ita", "", "it"), ("Japanese", "jpn", "", "ja"),
-    ("Korean", "kor", "", "ko"), ("Latvian", "lav", "", "lv"), ("Lithuanian", "lit", "", "lt"),
-    ("Malay", "msa", "may", "ms"), ("Norwegian", "nor", "", "no"), ("Persian", "fas", "per", "fa"),
-    ("Polish", "pol", "", "pl"), ("Portuguese", "por", "", "pt"), ("Romanian", "ron", "rum", "ro"),
-    ("Russian", "rus", "", "ru"), ("Serbian", "srp", "", "sr"), ("Slovak", "slk", "slo", "sk"),
-    ("Slovenian", "slv", "", "sl"), ("Spanish", "spa", "", "es"), ("Swahili", "swa", "", "sw"),
-    ("Swedish", "swe", "", "sv"), ("Tamil", "tam", "", "ta"), ("Thai", "tha", "", "th"),
-    ("Turkish", "tur", "", "tr"), ("Ukrainian", "ukr", "", "uk"), ("Urdu", "urd", "", "ur"),
-    ("Vietnamese", "vie", "", "vi"), ("Welsh", "cym", "wel", "cy"),
+    ("Kannada", "kan", "", "kn"), ("Kazakh", "kaz", "", "kk"), ("Khmer", "khm", "", "km"),
+    ("Korean", "kor", "", "ko"), ("Lao", "lao", "", "lo"), ("Latin", "lat", "", "la"), ("Latvian", "lav", "", "lv"),
+    ("Lingala", "lin", "", "ln"), ("Lithuanian", "lit", "", "lt"), ("Luxembourgish", "ltz", "", "lb"),
+    ("Macedonian", "mkd", "mac", "mk"), ("Malagasy", "mlg", "", "mg"), ("Malay", "msa", "may", "ms"),
+    ("Malayalam", "mal", "", "ml"), ("Maltese", "mlt", "", "mt"), ("Maori", "mri", "mao", "mi"),
+    ("Marathi", "mar", "", "mr"), ("Mongolian", "mon", "", "mn"), ("Nepali", "nep", "", "ne"),
+    ("Norwegian", "nor", "", "no"), ("Occitan", "oci", "", "oc"), ("Pashto", "pus", "", "ps"),
+    ("Persian", "fas", "per", "fa"), ("Polish", "pol", "", "pl"), ("Portuguese", "por", "", "pt"),
+    ("Punjabi", "pan", "", "pa"), ("Romanian", "ron", "rum", "ro"), ("Russian", "rus", "", "ru"),
+    ("Sanskrit", "san", "", "sa"), ("Serbian", "srp", "", "sr"), ("Shona", "sna", "", "sn"),
+    ("Sindhi", "snd", "", "sd"), ("Sinhala", "sin", "", "si"), ("Slovak", "slk", "slo", "sk"),
+    ("Slovenian", "slv", "", "sl"), ("Somali", "som", "", "so"), ("Spanish", "spa", "", "es"),
+    ("Sundanese", "sun", "", "su"), ("Swahili", "swa", "", "sw"), ("Swedish", "swe", "", "sv"),
+    ("Tajik", "tgk", "", "tg"), ("Tamil", "tam", "", "ta"), ("Tatar", "tat", "", "tt"), ("Telugu", "tel", "", "te"),
+    ("Thai", "tha", "", "th"), ("Tibetan", "bod", "tib", "bo"), ("Turkish", "tur", "", "tr"),
+    ("Turkmen", "tuk", "", "tk"), ("Ukrainian", "ukr", "", "uk"), ("Urdu", "urd", "", "ur"),
+    ("Uzbek", "uzb", "", "uz"), ("Vietnamese", "vie", "", "vi"), ("Welsh", "cym", "wel", "cy"),
+    ("Yiddish", "yid", "", "yi"), ("Yoruba", "yor", "", "yo"),
 )
 UNKNOWN_LANGUAGE = "und"  # ISO 639-2's "undetermined"
 # what a file name may call a language: any of its codes or its name; and Norwegian's two written forms
-_LANGUAGE_NAMES = dict([(k, t) for name, t, b, two in LANGUAGES for k in (name.lower(), t, b, two) if k]
+# (but not the codes that are English words too, likely to end a video's name: "Trip to the sun.srt")
+_NOT_LANGUAGE_NAMES = {"am", "as", "ba", "be", "bo", "ha", "la", "lo", "mi", "my", "ne", "so", "su", "arm", "bak",
+                       "bur", "geo", "hat", "kan", "lat", "lin", "mac", "mal", "mar", "mon", "pan", "san", "sin",
+                       "som", "sun", "tat"}
+_LANGUAGE_NAMES = dict([(k, t) for name, t, b, two in LANGUAGES for k in (name.lower(), t, b, two)
+                        if k and k not in _NOT_LANGUAGE_NAMES]
                        + [("nb", "nor"), ("nn", "nor"), ("nob", "nor"), ("nno", "nor")])
 # words beside the language in a subtitle file's name that tell what kind of subtitles they are
 _SUBTITLE_KIND_WORDS = {"sdh", "cc", "forced", "full", "default", "subs", "sub", "subtitles", "srt"}
@@ -3243,7 +3314,7 @@ def guess_language(path):
     words = [w.strip("-") for w in re.split(r"[._\s()\[\]{},]+", stem.lower())]
     words = [w for w in words if w][1:]  # (not the first: that is the video's name)
     for word in reversed(words[-3:]):
-        if word in _SUBTITLE_KIND_WORDS:
+        if word in _SUBTITLE_KIND_WORDS or word.isdigit():  # (and a copy's number: "Film.en.2.srt")
             continue
         # (pt-br, zh-hans…; and Film-English)
         code = _LANGUAGE_NAMES.get(word) or _LANGUAGE_NAMES.get(word.split("-")[0]) \
@@ -3329,6 +3400,29 @@ def read_srt(path):
     return cues
 
 
+# the colours of a clip's subtitle files on the timeline (Timeline.subs), in the order of the Subtitles tab
+SUBTITLE_COLOURS = ("#5cb8ff", "#c79bff", "#5fd39a", "#ffad5c")
+
+
+def plain_subtitle(text):
+    """ a subtitle's text without its styling tags """
+    return re.sub(r"<[^>]*>|\{\\[^}]*\}", "", text)
+
+
+def subtitle_markup(text):
+    """ a subtitle's SubRip text as Pango markup: its italic, bold and underlined parts kept, other tags (font
+    colours, ASS overrides) left out """
+    text = re.sub(r"\{\\[^}]*\}", "", text)
+    out, pos = [], 0
+    for m in re.finditer(r"<\s*(/?)\s*([a-zA-Z]+)[^>]*>", text):
+        out.append(GLib.markup_escape_text(text[pos:m.start()]))
+        if m.group(2).lower() in ("i", "b", "u"):
+            out.append("<{}{}>".format(m.group(1), m.group(2).lower()))
+        pos = m.end()
+    out.append(GLib.markup_escape_text(text[pos:]))
+    return "".join(out)
+
+
 def clip_cues(clip, cues):
     """ the cues (timed from the start of the video file) shown in the clip's kept part, timed from its start:
     those the trim cuts into are cut short with it """
@@ -3342,6 +3436,39 @@ def clip_cues(clip, cues):
         if e - s >= 0.01:
             out.append((s, e, text))
     return out
+
+
+def align_cues(lists, anchor=0):
+    """ several subtitle files' cues side by side, to read them together: rows [(start, [the text in each
+    file there, or None])], in time order. Each of the anchor file's cues has a row; another file's cue goes
+    in the row of the anchor cue it overlaps most (with any others of its file there, a line apart), so
+    files timed differently (made on separate runs, say) still line up; one that overlaps none has its own """
+    rows = []
+    for s, e, text in sorted(lists[anchor]):
+        texts = [[] for _ in lists]
+        texts[anchor].append(text)
+        rows.append([s, e, texts])
+    starts = [r[0] for r in rows]
+    alone = []
+    for j, cues in enumerate(lists):
+        if j == anchor:
+            continue
+        for s, e, text in sorted(cues):
+            best, most = None, 0.0
+            k = bisect.bisect_left(starts, e) - 1
+            while k >= 0 and starts[k] > s - 60:  # (anchor cues that start before this one ends)
+                over = min(e, rows[k][1]) - max(s, rows[k][0])
+                if over > most:
+                    best, most = k, over
+                k -= 1
+            if best is not None:
+                rows[best][2][j].append(text)
+            else:
+                texts = [[] for _ in lists]
+                texts[j].append(text)
+                alone.append([s, e, texts])
+    out = sorted(rows + alone, key=lambda r: r[0])
+    return [(r[0], ["\n".join(t) if t else None for t in r[2]]) for r in out]
 
 
 def subtitle_tracks(clips):
@@ -3412,6 +3539,2018 @@ def subtitle_codec(caps):
         raise UserError("This ffmpeg can't write subtitles (the srt encoder is missing). Remove the subtitles, "
                         "or install a fuller ffmpeg.", install_hint("ffmpeg"))
     return "srt"
+
+
+# ---------------------------------------------------------------- speech: subtitles from what is said
+#
+# Transcribe (Cohere Transcribe 2: speech to text with the time of each word), tell speakers apart
+# (sherpa-onnx: pyannote's segmentation and a 3D-Speaker voice model), and translate (Mozilla's Firefox
+# Translations models, run here in numpy). They run in a Python environment of their own in the speech folder
+# (speech_dir: ~/.config/vid-combine), made the first time they are used, with the models downloaded there
+# too: this file runs in it as a worker process (speech_worker), so torch never loads into the window's
+# process. Only the tools and models are kept there: they hold nothing of anyone's videos. What they make
+# (transcripts, plain .srt files, each with the words it was made from beside it in a .json so its lines can
+# be laid out again) is in this run's RAM folder (session_dir), and the choices made are only in memory:
+# nothing of the videos is left once the app closes. The Subtitles tab adds the .srt files like any other.
+
+SPEECH_LANGS = ("en", "fr", "de", "es", "it", "pt", "nl", "pl", "el", "ar", "zh", "ja", "ko", "vi")  # heard
+# the languages Whisper hears (its codes, ISO 639-1 but for Hawaiian, Javanese and Cantonese)
+WHISPER_LANGS = tuple("en zh de es ru ko fr ja pt tr pl ca nl ar sv it id hi fi vi he uk el ms cs ro da hu ta no th "
+                      "ur hr bg lt la mi ml cy sk te fa lv bn sr az sl kn et mk br eu is hy ne mn bs kk sq sw gl mr pa "
+                      "si km sn yo so af oc ka be tg sd gu am yi lo uz fo ht ps tk nn mt sa lb my bo tl mg as tt haw "
+                      "ln ha ba jw su yue".split())
+UNSPACED_LANGS = ("zh", "ja", "th", "lo", "my")  # written without spaces between words
+# key -> (Hugging Face repository, name, what it is like)
+TRANSCRIBE_MODELS = {
+    "full": ("CohereLabs/cohere-transcribe-2.0", "Transcribe 2", "most accurate"),
+    "nano": ("CohereLabs/cohere-transcribe-2.0-nano", "Transcribe 2 Nano", "faster, less accurate"),
+    "whisper": ("openai/whisper-large-v3-turbo", "Whisper large-v3 turbo", "many more languages"),
+}
+DEFAULT_TRANSCRIBE_MODEL = "full"
+WHISPER_MODEL = "whisper"  # (for the languages Transcribe 2 doesn't hear)
+TRANSCRIBE_MODEL_BYTES = {"nano": 915617602, "full": 4298293756, "whisper": 1622443339}  # (to tell before the download starts)
+HF_URL = "https://huggingface.co"
+TRANSLATE_REGISTRY_URL = ("https://storage.googleapis.com/moz-fx-translations-data--303e-prod-translations-data"
+                          "/db/models.json")
+TRANSLATE_REGISTRY_DAYS = 7  # how long the list of translation models is kept before it is read again
+# Mozilla's code for a language, where it isn't the ISO 639-1 one
+TRANSLATE_CODES = {"no": "nb"}
+_SHERPA = "https://github.com/k2-fsa/sherpa-onnx/releases/download/"
+SPEAKER_MODELS = {  # file -> (url, the member of the archive it is in, or None, bytes)
+    "segmentation.onnx": (_SHERPA + "speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2",
+                          "sherpa-onnx-pyannote-segmentation-3-0/model.onnx", 6958444),
+    "voices.onnx": (_SHERPA + "speaker-recongition-models/3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx",
+                    None, 29596979),
+}
+SPEAKER_THRESHOLD = 0.6  # how unlike two voices must be to be told apart, when the number of speakers isn't given
+PIP_ZIPAPP_URL = "https://bootstrap.pypa.io/pip/pip.pyz"
+TORCH_CPU_INDEX = "https://download.pytorch.org/whl/cpu"
+SPEECH_MIN_PYTHON = (3, 11)
+# what each part needs installed in the speech environment
+SPEECH_PACKAGES = {
+    "transcribe": ("torch>=2.6", "torchaudio>=2.6", "transformers>=5.27,<6", "numpy>=1.24"),
+    "translate": ("numpy>=1.24", "sentencepiece>=0.2"),
+    "speakers": ("numpy>=1.24", "sherpa-onnx>=1.12,<3"),
+    # (not speech: OpenCV, to follow an object, when this Python has none. The contrib build has CSRT)
+    "opencv": ("numpy>=1.24", "opencv-contrib-python-headless>=4.5,<5"),
+}
+SPEECH_PACKAGE_BYTES = {"transcribe": 1400 * 2**20, "translate": 60 * 2**20, "speakers": 80 * 2**20,
+                        "opencv": 90 * 2**20}
+SPEECH_CUDA_BYTES = 5 * 2**30  # torch for NVIDIA cards instead
+# how subtitle lines are laid out (words_to_cues): characters a line (a wide character, as in Chinese, counts
+# two), lines on screen at once, and the longest and shortest time a subtitle stays up
+DEFAULT_LINES = {"chars": 42, "lines": 2, "longest": 6.0, "shortest": 1.0, "speaker_names": True}
+SPEECH_PAUSE = 0.8  # a silence this long (s) ends a subtitle
+SENTENCE_PAUSE = 1.5  # and this long, a sentence (to translate)
+SENTENCE_ENDS = (".", "?", "!", "…", "。", "？", "！", "؟")
+CLAUSE_ENDS = (",", ";", ":", "，", "、", "；", "：", "،")
+
+
+def speech_dir(*parts):
+    """ the folder of the speech tools and what they make: $VIDCOMBINE_AI_DIR, or ~/.config/vid-combine """
+    root = os.environ.get("VIDCOMBINE_AI_DIR") or os.path.join(
+        os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "vid-combine")
+    return os.path.join(root, *parts)
+
+
+def two_letter(code):
+    """ the ISO 639-1 code of a language code of LANGUAGES ("eng" -> "en"), or "" """
+    for name, t, b, two in LANGUAGES:
+        if code in (t, b, two) and two:
+            return two
+    return ""
+
+
+def three_letter(two):
+    """ the language code (as LANGUAGES has it) of an ISO 639-1 code ("en" -> "eng"), or UNKNOWN_LANGUAGE """
+    two = {"nb": "no", "nn": "no"}.get(two, two)
+    for name, t, b, two_ in LANGUAGES:
+        if two == two_:
+            return t
+    return UNKNOWN_LANGUAGE
+
+
+def short_language_name(two):
+    return language_name(three_letter(two)) if three_letter(two) != UNKNOWN_LANGUAGE else two
+
+
+# common words of the languages written in Latin letters, to tell which one a text is in
+_COMMON_WORDS = {
+    "en": "the and of to is in that it you was for on are with as this be have not they he she we what",
+    "fr": "le la les et des est un une que qui pas pour dans ce il je vous ne sur au du nous elle avec",
+    "de": "der die und das ist nicht ich sie es ein eine zu den mit von sich auf dem für wir auch",
+    "es": "el la de que y los las en un una es por con no para se lo del más pero como está",
+    "it": "il di che la e è non un una per sono del della le gli con si ho ma anche questo",
+    "pt": "o a de que e do da não um uma os as para com é em no na se mais você está",
+    "nl": "de het een en van is dat niet ik je op te zijn met voor er die we ook maar",
+    "pl": "i w nie się na to że z jest do jak co ale tak po o czy już ja mi jest",
+}
+_COMMON = {lang: set(words.split()) for lang, words in _COMMON_WORDS.items()}
+_VIETNAMESE = set("ăâđêôơưĂÂĐÊÔƠƯ")
+
+
+def guess_text_language(text):
+    """ which of SPEECH_LANGS a text is in: told by its script (Arabic, Greek, Korean, Japanese, Chinese,
+    Vietnamese's letters), or for the other Latin-script ones by their common words; "" when it can't tell """
+    counts = collections.Counter()
+    letters = 0
+    for ch in text:
+        o = ord(ch)
+        if 0x0600 <= o <= 0x06FF:
+            counts["ar"] += 1
+        elif 0x0370 <= o <= 0x03FF:
+            counts["el"] += 1
+        elif 0xAC00 <= o <= 0xD7AF or 0x1100 <= o <= 0x11FF:
+            counts["ko"] += 1
+        elif 0x3040 <= o <= 0x30FF:
+            counts["kana"] += 1
+        elif 0x4E00 <= o <= 0x9FFF:
+            counts["han"] += 1
+        elif 0x1EA0 <= o <= 0x1EF9 or ch in _VIETNAMESE:
+            counts["vi"] += 1
+        if ch.isalpha():
+            letters += 1
+    if not letters:
+        return ""
+    if counts["kana"] > 0.05 * letters:
+        return "ja"
+    if counts["han"] > 0.3 * letters:
+        return "zh"
+    for lang in ("ar", "el", "ko"):
+        if counts[lang] > 0.3 * letters:
+            return lang
+    if counts["vi"] > 0.04 * letters:
+        return "vi"
+    words = re.findall(r"[^\W\d_]+", text.lower())
+    if not words:
+        return ""
+    score = {lang: sum(w in common for w in words) for lang, common in _COMMON.items()}
+    best = max(score, key=score.get)
+    return best if score[best] else ""
+
+
+def text_width(text):
+    """ how wide text is on screen, in narrow characters: Chinese, Japanese and Korean characters count two """
+    return sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in text)
+
+
+def join_words(texts, spaced=True):
+    if spaced:
+        return " ".join(t for t in texts if t)
+    return "".join(texts)
+
+
+def _ends(text, marks):
+    return text.rstrip("\"'”’»)]」』").endswith(marks)
+
+
+def layout_lines(tokens, spaced, width, max_lines):
+    """ a subtitle's words as at most max_lines lines, as even as they can be (a line ends after a comma
+    rather than elsewhere, when that is as good), each at most width wide where possible """
+    text = join_words(tokens, spaced)
+    if text_width(text) <= width or max_lines <= 1 or len(tokens) < 2:
+        return [text]
+    n = len(tokens)
+    widths = [text_width(t) for t in tokens]
+    sep = 1 if spaced else 0
+    best = None
+    # the fewest lines that fit, then the most even split (the longest line as short as it can be)
+    for k in range(2, max_lines + 1):
+        # dp[j][i]: (cost, splits) of tokens[:i] in j lines
+        dp = [{0: (0, ())}] + [dict() for _ in range(k)]
+        for j in range(1, k + 1):
+            for i in range(j, n + 1):
+                for p, (cost, splits) in dp[j - 1].items():
+                    if p >= i:
+                        continue
+                    w = sum(widths[p:i]) + sep * (i - p - 1)
+                    c = max(cost, w + (0 if w <= width else 1000 + w))
+                    if i < n and not _ends(tokens[i - 1], CLAUSE_ENDS + SENTENCE_ENDS):
+                        c += 0.5  # (a little worse than ending the line at a comma)
+                    if i not in dp[j] or c < dp[j][i][0]:
+                        dp[j][i] = (c, splits + (i,))
+        if n in dp[k] and (best is None or dp[k][n][0] < best[0]):
+            best = dp[k][n]
+            if best[0] < 1000:
+                break
+    if best is None:
+        return [text]
+    lines, p = [], 0
+    for i in best[1]:
+        lines.append(join_words(tokens[p:i], spaced))
+        p = i
+    return lines
+
+
+def speaker_label(n):
+    return "Speaker {}".format(n + 1)
+
+
+def words_to_cues(words, lines=None, lang="", speakers=False):
+    """ subtitles from timed words [(text, start, end, speaker or None)]: [(start, end, text)]. A subtitle
+    ends at a long enough pause, a new speaker (when speakers are told apart), when the next word wouldn't fit
+    on its lines, or would keep it up too long; at the end of a sentence once it has been up long enough, and
+    at a comma once it is mostly full. With speaker_names, the first subtitle of each turn starts with who
+    speaks ("Speaker 1: "). """
+    st = dict(DEFAULT_LINES)
+    st.update(lines or {})
+    width, max_lines = max(8, int(st["chars"])), max(1, int(st["lines"]))
+    longest, shortest = max(1.0, float(st["longest"])), max(0.2, float(st["shortest"]))
+    spaced = lang not in UNSPACED_LANGS
+    cap = width * max_lines
+    names = speakers and st.get("speaker_names")
+    groups, cur, turn = [], [], None
+
+    def fits(tokens, named):
+        """ whether these words go on the lines, broken between words (and after the speaker's name) """
+        if named:
+            tokens = ["x" * (named - 1) + " " + tokens[0]] + tokens[1:]
+        if text_width(join_words(tokens, spaced)) > cap:
+            return False
+        return all(text_width(l) <= width for l in layout_lines(tokens, spaced, width, max_lines))
+    for w in words:
+        text, start, end = w[0], w[1], w[2]
+        if not text:
+            continue
+        if cur:
+            first, prev = cur[0], cur[-1]
+            # (a subtitle that starts a turn starts with the speaker's name too)
+            named = len(speaker_label(0)) + 2 if names and len(first) > 3 and first[3] != turn else 0
+            used = text_width(join_words([x[0] for x in cur], spaced)) + named
+            new_speaker = speakers and len(w) > 3 and w[3] != first[3]
+            too_long = not fits([x[0] for x in cur + [w]], named)
+            if (new_speaker or too_long or start - prev[2] >= SPEECH_PAUSE or end - first[1] > longest
+                    or (_ends(prev[0], SENTENCE_ENDS) and prev[2] - first[1] >= shortest)
+                    or (_ends(prev[0], CLAUSE_ENDS) and used >= 0.6 * cap)):
+                groups.append(cur)
+                turn = cur[-1][3] if len(cur[-1]) > 3 else None
+                cur = []
+        cur.append(w)
+    if cur:
+        groups.append(cur)
+    cues = []
+    last_speaker, order = None, {}
+    for k, g in enumerate(groups):
+        start = g[0][1]
+        end = max(g[-1][2], start + 0.2)
+        nxt = groups[k + 1][0][1] if k + 1 < len(groups) else None
+        end = max(end, start + shortest, g[-1][2] + 0.3)  # (it stays up a little after the last word)
+        if nxt is not None:
+            end = min(end, nxt - 0.04)
+        end = max(end, g[-1][2], start + 0.1)
+        tokens = [x[0] for x in g]
+        if speakers and st.get("speaker_names"):
+            spk = g[0][3] if len(g[0]) > 3 else None
+            if spk is not None and spk != last_speaker:
+                order.setdefault(spk, len(order))
+                tokens[0] = "{}: {}".format(speaker_label(order[spk]), tokens[0]) if spaced else \
+                    "{}：{}".format(speaker_label(order[spk]), tokens[0])
+            last_speaker = spk
+        cues.append((start, end, "\n".join(layout_lines(tokens, spaced, width, max_lines))))
+    return cues
+
+
+def apply_fixes(words, fixes):
+    """ the words with the user's corrections made (fixes: [(wrong, right)], each a word or a few: "Jon" ->
+    "John"), matched whatever their case and the punctuation after them (which is kept) """
+    rules = []
+    for wrong, right in fixes or ():
+        parts = [_plain(p) for p in wrong.split()]
+        if parts and all(parts):
+            rules.append((parts, right))
+    if not rules:
+        return list(words)
+    out, i = [], 0
+    while i < len(words):
+        for parts, right in rules:
+            n = len(parts)
+            if i + n <= len(words) and [_plain(w[0]) for w in words[i:i + n]] == parts:
+                last = words[i + n - 1]
+                tail = re.search(r"[^\w]*$", last[0]).group(0)
+                out.append((right + tail, words[i][1], last[2]) + tuple(words[i][3:]))
+                i += n
+                break
+        else:
+            out.append(words[i])
+            i += 1
+    return out
+
+
+def _plain(text):
+    """ a word without its case and punctuation, to compare words by """
+    return re.sub(r"[^\w]", "", text.lower())
+
+
+def sentences_from_words(words):
+    """ the words grouped into sentences, to translate one at a time: [[index of a word]]. A sentence ends at
+    a full stop (or ?, !…), a long pause, a new speaker, or after 60 words """
+    out, cur = [], []
+    for i, w in enumerate(words):
+        if cur:
+            prev = words[cur[-1]]
+            if (_ends(prev[0], SENTENCE_ENDS) or w[1] - prev[2] >= SENTENCE_PAUSE or len(cur) >= 60
+                    or (len(w) > 3 and len(prev) > 3 and w[3] != prev[3])):
+                out.append(cur)
+                cur = []
+        cur.append(i)
+    if cur:
+        out.append(cur)
+    return out
+
+
+def split_tokens(text, lang):
+    """ text as the units it is laid out and timed by: words, or for Chinese and Japanese, characters (with
+    the punctuation after one kept with it) """
+    if lang not in UNSPACED_LANGS:
+        return text.split()
+    out = []
+    for ch in text.strip():
+        if ch.isspace():
+            continue
+        if out and (unicodedata.category(ch).startswith("P") or not text_width(ch) > 1 and not ch.isalnum()):
+            out[-1] += ch
+        else:
+            out.append(ch)
+    return out
+
+
+def spread_tokens(tokens, source):
+    """ timed words for text that says what the timed words source say (a translation): each token is timed
+    by where it is in the text, as a share of it, at that share of the source's speech (so the pauses between
+    the source's words stay pauses) """
+    if not tokens or not source:
+        return []
+    sw = [max(1, text_width(w[0])) for w in source]
+    total = float(sum(sw))
+    bounds, acc = [], 0.0
+    for w, n in zip(source, sw):
+        bounds.append((acc / total, (acc + n) / total, w[1], w[2]))
+        acc += n
+
+    def at(f, starting=False):
+        # (where a word of the source ends and the next starts, a token starting there starts with the next)
+        for a, b, s, e in bounds:
+            if (f < b if starting else f <= b) or (a, b, s, e) == bounds[-1]:
+                return s + (e - s) * min(1.0, max(0.0, (f - a) / max(1e-9, b - a)))
+        return bounds[-1][3]
+    tw = [max(1, text_width(t)) for t in tokens]
+    ttotal = float(sum(tw))
+    speakers = collections.Counter(w[3] for w in source if len(w) > 3)
+    spk = speakers.most_common(1)[0][0] if speakers else None
+    out, acc = [], 0.0
+    for t, n in zip(tokens, tw):
+        s, e = at(acc / ttotal, True), at((acc + n) / ttotal)
+        out.append((t, s, max(e, s + 0.01), spk))
+        acc += n
+    return out
+
+
+def cue_words(cues, lang):
+    """ timed words for subtitles that have no times for their words: each subtitle's words spread over
+    its time """
+    out = []
+    for start, end, text in cues:
+        tokens = split_tokens(re.sub(r"<[^>]*>|\{\\[^}]*\}", "", text), lang)
+        out += spread_tokens(tokens, [(text, start, end, None)])
+    return out
+
+
+def words_in_cues(words, cues, spaced=True, lines=None):
+    """ subtitles timed as the cues are, with the words that fall in each (by the middle of each word) as
+    its text, laid out in lines (as many as it takes): for a translation of subtitles that keeps their times """
+    st = dict(DEFAULT_LINES)
+    st.update(lines or {})
+    width = max(8, int(st["chars"]))
+    texts = [[] for _ in cues]
+    k = 0
+    for w in words:
+        mid = (w[1] + w[2]) / 2
+        while k + 1 < len(cues) and mid >= cues[k + 1][0] - 0.02:
+            k += 1
+        texts[k].append(w[0])
+    out = []
+    for (s, e, _), t in zip(cues, texts):
+        if t:
+            need = -(-text_width(join_words(t, spaced)) // width)
+            out.append((s, e, "\n".join(layout_lines(t, spaced, width, max(int(st["lines"]), need)))))
+    return out
+
+
+def assign_speakers(words, segments):
+    """ the words with who says each: the speaker whose turn (segments: [(start, end, speaker)]) overlaps
+    it most, or the nearest turn's """
+    if not segments:
+        return [tuple(w[:3]) + (None,) for w in words]
+    out = []
+    for w in words:
+        s, e = w[1], w[2]
+        best, best_overlap, nearest = None, 0.0, None
+        for a, b, spk in segments:
+            overlap = min(e, b) - max(s, a)
+            if overlap > best_overlap:
+                best, best_overlap = spk, overlap
+            gap = max(a - e, s - b, 0)
+            if nearest is None or gap < nearest[0]:
+                nearest = (gap, spk)
+        out.append(tuple(w[:3]) + (best if best is not None else nearest[1],))
+    return out
+
+
+def match_script(units, heard):
+    """ the times of a script's units (its words; Chinese and Japanese characters) from the timed words heard
+    in the speech, which say about the same: those that match a heard word (the longest runs of matches
+    first) take its time; the others share out the time between the matched ones around them. Returns
+    [(start, end)] and the runs of unmatched units [(first, last + 1, start, end)] (for a closer look) """
+    a = [_plain(u) for u in units]
+    b = [_plain(w[0]) for w in heard]
+    times = [None] * len(units)
+    for i, j, n in difflib.SequenceMatcher(None, a, b, autojunk=False).get_matching_blocks():
+        for k in range(n):
+            if a[i + k]:
+                times[i + k] = (heard[j + k][1], heard[j + k][2])
+    runs = []
+    i = 0
+    end_all = heard[-1][2] if heard else 0.0
+    while i < len(units):
+        if times[i] is not None:
+            i += 1
+            continue
+        j = i
+        while j < len(units) and times[j] is None:
+            j += 1
+        lo = times[i - 1][1] if i > 0 else None
+        hi = times[j][0] if j < len(units) else None
+        need = sum(max(1, text_width(u)) for u in units[i:j]) * 0.07  # (seconds: about a character's time)
+        if lo is None and hi is None:
+            lo, hi = 0.0, max(end_all, need)
+        elif lo is None:
+            lo = max(0.0, hi - need)
+        elif hi is None:
+            hi = lo + need
+        if hi < lo:
+            hi = lo
+        widths = [max(1, text_width(u)) for u in units[i:j]]
+        total, acc = float(sum(widths)), 0.0
+        for k, n in zip(range(i, j), widths):
+            times[k] = (lo + (hi - lo) * acc / total, lo + (hi - lo) * (acc + n) / total)
+            acc += n
+        runs.append((i, j, lo, hi))
+        i = j
+    return times, runs
+
+
+def script_units(text, lang):
+    """ a script's text as units to time (split_tokens), with which line (subtitle) each is in """
+    units, owner = [], []
+    for n, line in enumerate(text):
+        for t in split_tokens(line, lang):
+            units.append(t)
+            owner.append(n)
+    return units, owner
+
+
+def retime_cues(cues, times, owner):
+    """ subtitles with the times of their words: each from its first word's start to its last's end (and up
+    a little longer, until the next one) """
+    spans = {}
+    for (s, e), n in zip(times, owner):
+        a, b = spans.get(n, (s, e))
+        spans[n] = (min(a, s), max(b, e))
+    out = []
+    for n, (start, end, text) in enumerate(cues):
+        if n in spans:
+            out.append([spans[n][0], spans[n][1], text])
+    out.sort(key=lambda c: c[0])
+    for k, c in enumerate(out):
+        nxt = out[k + 1][0] if k + 1 < len(out) else None
+        c[1] = max(c[1], c[0] + 0.3)
+        if nxt is not None:
+            c[1] = max(min(c[1] + 0.3, nxt - 0.04), min(c[1], nxt - 0.04), c[0] + 0.1)
+        else:
+            c[1] += 0.3
+    return [tuple(c) for c in out]
+
+
+def write_srt(path, cues):
+    """ subtitles [(start, end, text)] as a SubRip file (UTF-8), written whole or not at all """
+    tmp = path + ".part"
+    with open(tmp, "w", encoding="utf-8") as f:
+        for n, (s, e, text) in enumerate(cues, 1):
+            f.write("{}\n{} --> {}\n{}\n\n".format(n, srt_time(s), srt_time(e), text.strip("\n")))
+    os.replace(tmp, path)
+    _srt_cache.pop(path, None)
+
+
+def read_json(path, default=None):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+_speech_choices = {}  # what save_speech_settings was given this run
+
+
+def speech_settings():
+    """ the speech choices made this run: the line layout, word fixes, and what was picked last. Only in
+    memory: they go when the app closes (word fixes are words of the videos, and the rest says what they were) """
+    s = dict(_speech_choices)
+    lines = dict(DEFAULT_LINES)
+    lines.update({k: v for k, v in (s.get("lines") or {}).items() if k in DEFAULT_LINES})
+    s["lines"] = lines
+    s["fixes"] = [tuple(f) for f in s.get("fixes") or () if isinstance(f, (list, tuple)) and len(f) == 2]
+    return s
+
+
+def save_speech_settings(**changes):
+    """ remember speech choices for the rest of this run (not on disk) """
+    _speech_choices.update(changes)
+
+
+def parse_fixes(text):
+    """ word fixes from the lines "wrong = right" (or "wrong -> right") """
+    out = []
+    for line in text.splitlines():
+        m = re.match(r"\s*(.+?)\s*(?:=|->|→)\s*(.*?)\s*$", line)
+        if m and m.group(1).strip():
+            out.append((m.group(1), m.group(2)))
+    return out
+
+
+def fixes_text(fixes):
+    return "\n".join("{} = {}".format(a, b) for a, b in fixes)
+
+
+def subtitle_meta_path(srt):
+    return srt + ".json"
+
+
+def made_subtitles_dir():
+    """ where the subtitles the speech tools make, and copies of others with their text edited, are kept:
+    this run's RAM folder, so they go when the app closes (a file's Save As… keeps a copy, an export has them) """
+    return session_dir("subtitles")
+
+
+def is_made_subtitles(path):
+    """ was this subtitle file made here (by the speech tools, or an edited copy)? """
+    try:
+        d = made_subtitles_dir()
+    except (UserError, Cancelled):
+        return False
+    return bool(path) and os.path.dirname(os.path.abspath(path)) == os.path.abspath(d)
+
+
+def subtitle_meta(srt):
+    """ what a subtitle file the speech tools made was made from (its .json beside it), or None for any
+    other file """
+    if not is_made_subtitles(srt):
+        return None
+    meta = read_json(subtitle_meta_path(srt))
+    return meta if isinstance(meta, dict) and meta.get("words") is not None else None
+
+
+def new_subtitle_path(clip_path, tag):
+    """ a new file for subtitles of a video made here ("Film.en.srt", or "Film.en.2.srt"...), in RAM """
+    d = made_subtitles_dir()
+    stem = safe_stem(os.path.splitext(os.path.basename(clip_path))[0], "video")[:80]
+    for n in itertools.count(1):
+        p = os.path.join(d, "{}.{}{}.srt".format(stem, tag, "" if n == 1 else ".{}".format(n)))
+        if not os.path.exists(p) and not os.path.exists(p + ".part"):
+            return p
+
+
+def make_speech_subtitles(path, meta, lines=None, fixes=None):
+    """ (re)write a speech subtitle file from its meta (its words, language, whether speakers are told
+    apart): laid out with lines, the fixes made. Returns its cues. """
+    st = speech_settings()
+    lines = lines or st["lines"]
+    fixes = st["fixes"] if fixes is None else fixes
+    words = [tuple(w) for w in meta["words"]]
+    words = apply_fixes(words, fixes)
+    lang = meta.get("lang", "")
+    if meta.get("keep_text") and meta.get("cues"):  # (a script's own subtitles, retimed)
+        cues = [tuple(c) for c in meta["cues"]]
+    elif meta.get("cues"):  # (keeps the times of the subtitles it was made from)
+        cues = words_in_cues(words, [tuple(c) for c in meta["cues"]], lang not in UNSPACED_LANGS, lines)
+    else:
+        cues = words_to_cues(words, lines, lang, speakers=bool(meta.get("speakers")))
+    if not cues:
+        raise UserError("No words were heard in it.")
+    write_srt(path, cues)
+    meta = dict(meta, lines=lines, edited=False)
+    write_json(subtitle_meta_path(path), meta)
+    return cues
+
+
+def mark_subtitles_edited(path):
+    meta = subtitle_meta(path)
+    if meta is not None and not meta.get("edited"):
+        meta["edited"] = True
+        write_json(subtitle_meta_path(path), meta)
+
+
+# ----- the speech environment: Python packages and models, downloaded the first time they are needed
+
+_speech_setup_lock = threading.Lock()
+
+
+def speech_python():
+    """ the speech environment's Python """
+    return speech_dir("python", "bin", "python")
+
+
+def speech_installed():
+    """ the parts (SPEECH_PACKAGES) installed in the speech environment, as they were asked for """
+    marker = read_json(speech_dir("python", "installed.json"), {})
+    if not os.path.exists(speech_python()) or not isinstance(marker, dict):
+        return set()
+    return {part for part, pkgs in SPEECH_PACKAGES.items() if marker.get(part) == list(pkgs)}
+
+
+_nvidia = []
+
+
+def has_nvidia():
+    """ an NVIDIA card with its driver: torch is installed with CUDA then (asked once) """
+    if not _nvidia:
+        smi = shutil.which("nvidia-smi")
+        try:
+            _nvidia.append(bool(smi) and subprocess.run([smi, "-L"], capture_output=True, timeout=10).returncode == 0)
+        except (OSError, subprocess.SubprocessError):
+            _nvidia.append(False)
+    return _nvidia[0]
+
+
+def base_python():
+    """ a Python new enough to make the speech environment with: this one, or another on the PATH """
+    names = [sys.executable] + ["python3.{}".format(n) for n in range(15, SPEECH_MIN_PYTHON[1] - 1, -1)] + ["python3"]
+    for name in names:
+        exe = name if os.path.isabs(name or "") else shutil.which(name or "")
+        if not exe:
+            continue
+        try:
+            out = subprocess.run([exe, "-c", "import sys; print(sys.version_info[0], sys.version_info[1])"],
+                                 capture_output=True, timeout=20, text=True)
+            if out.returncode == 0 and tuple(int(x) for x in out.stdout.split()) >= SPEECH_MIN_PYTHON:
+                return exe
+        except (OSError, ValueError, subprocess.SubprocessError):
+            continue
+    raise UserError("The speech tools need Python {}.{} or newer, which wasn't found.".format(*SPEECH_MIN_PYTHON),
+                    install_hint("python"))
+
+
+def model_languages(key):
+    """ the languages (ISO 639-1) a speech model (of TRANSCRIBE_MODELS) hears """
+    return WHISPER_LANGS if key == WHISPER_MODEL else SPEECH_LANGS
+
+
+def model_for_language(key, lang):
+    """ the speech model to use for lang: key, unless it doesn't hear lang and Whisper does """
+    return WHISPER_MODEL if lang and lang not in model_languages(key) and lang in WHISPER_LANGS else key
+
+
+def transcribe_model_dir(key):
+    return speech_dir("models", "transcribe", key)
+
+
+def transcribe_model_ready(key):
+    manifest = read_json(os.path.join(transcribe_model_dir(key), "files.json"))
+    if not isinstance(manifest, list):
+        return False
+    return all(os.path.getsize(os.path.join(transcribe_model_dir(key), f["path"])) == f["size"]
+               if os.path.exists(os.path.join(transcribe_model_dir(key), f["path"])) else False for f in manifest)
+
+
+def speaker_models_ready():
+    return all(os.path.exists(speech_dir("models", "speakers", name)) for name in SPEAKER_MODELS)
+
+
+def translate_registry(job=None, refresh=False):
+    """ Mozilla's list of translation models ({'models': {"fr-en": [...]}, 'baseUrl'}), read again once a
+    week; the copy kept is used while it can't be read. None when there is none. """
+    path = speech_dir("models", "translate", "models.json")
+    have = read_json(path)
+    fresh = have is not None and time.time() - os.path.getmtime(path) < TRANSLATE_REGISTRY_DAYS * 86400
+    if have is not None and (fresh or job is None) and not refresh:
+        return have
+    if job is None:
+        return have
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        download(TRANSLATE_REGISTRY_URL, path, job)
+        return read_json(path) or have
+    except UserError as e:
+        log("the list of translation models wasn't read:", e)
+        return have
+
+
+def translate_entry(registry, src, dst):
+    """ the model Firefox uses to translate src to dst (ISO 639-1 codes), from the registry, or None """
+    if not registry:
+        return None
+    entries = registry.get("models", {}).get("{}-{}".format(TRANSLATE_CODES.get(src, src), TRANSLATE_CODES.get(dst, dst)))
+    if not entries:
+        return None
+    rank = {"Release Desktop": 0, "Release": 1, "Beta": 2, "Nightly": 3}
+    usable = [e for e in entries if e.get("releaseStatus") in rank]
+    return min(usable, key=lambda e: rank[e["releaseStatus"]]) if usable else None
+
+
+def translation_steps(src, dst):
+    """ the translations (src, dst) a translation is made of: through English when neither is English """
+    if src == dst:
+        return []
+    if "en" in (src, dst):
+        return [(src, dst)]
+    return [(src, "en"), ("en", dst)]
+
+
+def can_translate(registry, src, dst):
+    return src != dst and all(translate_entry(registry, a, b) for a, b in translation_steps(src, dst))
+
+
+def translate_targets(registry, src=None):
+    """ the languages (ISO 639-1, of LANGUAGES) there are translations into (from src) """
+    out = []
+    for name, t, b, two in LANGUAGES:
+        if two and two != src and (can_translate(registry, src, two) if src else
+                                   two == "en" or translate_entry(registry, "en", two)):
+            out.append(two)
+    return out
+
+
+def translate_pair_dir(src, dst):
+    return speech_dir("models", "translate", "{}-{}".format(src, dst))
+
+
+def translate_pair_ready(src, dst):
+    return os.path.exists(os.path.join(translate_pair_dir(src, dst), "files.json"))
+
+
+def speech_downloads(parts, model=None, translations=(), registry=None):
+    """ what using the speech tools for these parts would download first: [(what, bytes)] """
+    out = []
+    have = speech_installed()
+    missing = [p for p in parts if p not in have]
+    if missing:
+        cuda = "transcribe" in missing and has_nvidia()
+        size = sum(SPEECH_PACKAGE_BYTES[p] for p in missing) + (SPEECH_CUDA_BYTES if cuda else 0)
+        out.append(("Python packages ({})".format(", ".join(
+            {"transcribe": "torch, transformers", "translate": "sentencepiece", "speakers": "sherpa-onnx",
+             "opencv": "OpenCV"}[p]
+            for p in missing)), size))
+    if model and not transcribe_model_ready(model):
+        out.append(("The {} speech model".format(TRANSCRIBE_MODELS[model][1]), TRANSCRIBE_MODEL_BYTES[model]))
+    if "speakers" in parts and not speaker_models_ready():
+        out.append(("Speaker models", sum(v[2] for v in SPEAKER_MODELS.values())))
+    for src, dst in translations:
+        for a, b in translation_steps(src, dst):
+            if not translate_pair_ready(a, b):
+                e = translate_entry(registry, a, b)
+                size = e["files"]["model"].get("uncompressedSize", 40 * 2**20) if e else 40 * 2**20
+                out.append(("Translation from {} to {}".format(short_language_name(a), short_language_name(b)),
+                            int(size * 1.2)))
+    return out
+
+
+def download(url, dst, job, on_progress=None, sha256=None, size=None, gunzip=False):
+    """ download url to the file dst (whole or not at all: to dst.part, then renamed; a .part left by an
+    earlier try is carried on from where it stopped). sha256: what its contents must hash to. gunzip: it is
+    gzip-compressed; dst gets it uncompressed (then not carried on). """
+    import urllib.request
+    import urllib.error
+    tmp = dst + ".part"
+    have = os.path.getsize(tmp) if os.path.exists(tmp) and not gunzip else 0
+    headers = {"User-Agent": "vid-combine/{}".format(VERSION)}
+    if have:
+        headers["Range"] = "bytes={}-".format(have)
+    try:
+        resp = urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=60)
+    except urllib.error.HTTPError as e:
+        if e.code == 416 and have:  # (all there already)
+            resp, have = None, have
+        else:
+            raise UserError("Couldn't download {}: {} {}.".format(os.path.basename(dst), e.code, e.reason), url)
+    except (urllib.error.URLError, OSError) as e:
+        raise UserError("Couldn't download {}: {}. Are you online?".format(
+            os.path.basename(dst), getattr(e, "reason", None) or e), url)
+    h = hashlib.sha256()
+    if have:
+        with open(tmp, "rb") as f:
+            for block in iter(lambda: f.read(2**20), b""):
+                h.update(block)
+    if resp is not None:
+        if have and resp.status != 206:  # (it started again from the beginning)
+            have, h = 0, hashlib.sha256()
+        total = (int(resp.headers.get("Content-Length") or 0) + have) or size or 0
+        counted = _Counted(resp, have)
+        src = counted
+        if gunzip:
+            import gzip
+            src = gzip.GzipFile(fileobj=counted)
+        try:
+            with open(tmp, "ab" if have else "wb") as f:
+                while True:
+                    job.check()
+                    block = src.read(2**20)
+                    if not block:
+                        break
+                    f.write(block)
+                    h.update(block)
+                    if on_progress and total:
+                        on_progress(min(1.0, counted.n / total), counted.n, total)
+        except (OSError, EOFError) as e:
+            raise UserError("Couldn't download {}: {}.".format(os.path.basename(dst), getattr(e, "strerror", None) or e), url)
+        finally:
+            resp.close()
+    if sha256 and h.hexdigest() != sha256:
+        os.remove(tmp)
+        raise UserError("The download of {} was damaged (its checksum is wrong). Try again.".format(
+            os.path.basename(dst)), url)
+    os.replace(tmp, dst)
+
+
+class _Counted:
+    """ a file read through, counting the bytes read (n) """
+    def __init__(self, f, n=0):
+        self.f, self.n = f, n
+
+    def read(self, size=-1):
+        data = self.f.read(size)
+        self.n += len(data)
+        return data
+
+
+class Progress:
+    """ a share of the progress of a task of several steps: step(weight) starts the next one, f(x) reports
+    how far into it (0..1) it is; on_progress gets (fraction of the whole, what is being done) """
+    def __init__(self, on_progress, weights):
+        self.on_progress, self.total = on_progress, float(sum(weights.values()) or 1)
+        self.weights, self.done, self.cur, self.text = weights, 0.0, None, ""
+
+    def step(self, name, text):
+        if self.cur is not None:
+            self.done += self.weights.get(self.cur, 0)
+        self.cur, self.text = name, text
+        self.f(0.0)
+
+    def f(self, x, text=None):
+        if text:
+            self.text = text
+        w = self.weights.get(self.cur, 0)
+        self.on_progress(min(1.0, (self.done + w * max(0.0, min(1.0, x))) / self.total), self.text)
+
+    def finish(self, text="Done"):
+        self.on_progress(1.0, text)
+
+
+def setup_speech(job, parts, model=None, translations=(), progress=None):
+    """ install what using the speech tools for these parts needs: the environment and its packages, the
+    transcribe model, the speaker models, the translation models of translations [(src, dst)].
+    progress(fraction, text). One setup at a time. """
+    progress = progress or (lambda f, text: None)
+    with _speech_setup_lock:
+        job.check()
+        have = speech_installed()
+        missing = [p for p in parts if p not in have]
+        if missing:
+            _install_packages(job, missing, progress)
+        if model and not transcribe_model_ready(model):
+            _download_transcribe_model(job, model, progress)
+        if "speakers" in parts and not speaker_models_ready():
+            _download_speaker_models(job, progress)
+        if translations:
+            registry = translate_registry(job)
+            for src, dst in translations:
+                for a, b in translation_steps(src, dst):
+                    if not translate_pair_ready(a, b):
+                        _download_translation(job, registry, a, b, progress)
+
+
+def _install_packages(job, parts, progress):
+    env = speech_dir("python")
+    py = speech_python()
+    os.makedirs(speech_dir(), exist_ok=True)
+    if not os.path.exists(py):
+        progress(0.0, "Making a Python environment for the speech tools…")
+        base = base_python()
+        try:
+            job.run([base, "-m", "venv", env], timeout=600)
+        except UserError:  # (no ensurepip: Debian's Python without python3-venv, say)
+            shutil.rmtree(env, ignore_errors=True)
+            job.run([base, "-m", "venv", "--without-pip", env], timeout=600)
+    try:
+        job.run([py, "-m", "pip", "--version"], timeout=120)
+        pip = [py, "-m", "pip"]
+    except UserError:
+        pyz = speech_dir("pip.pyz")
+        if not os.path.exists(pyz):
+            progress(0.0, "Downloading pip…")
+            download(PIP_ZIPAPP_URL, pyz, job)
+        pip = [py, pyz]
+    marker = read_json(os.path.join(env, "installed.json"), {})
+    marker = marker if isinstance(marker, dict) else {}
+    cuda = "transcribe" in parts and has_nvidia()
+    for n, part in enumerate(parts):
+        pkgs = list(SPEECH_PACKAGES[part])
+        torch = [p for p in pkgs if re.match(r"(torch|torchaudio)\b", p)]
+        rest = [p for p in pkgs if p not in torch]
+        steps = []
+        if torch:  # (torch for the processor only, a tenth the size, unless there is an NVIDIA card)
+            steps.append(torch + ([] if cuda else ["--index-url", TORCH_CPU_INDEX]))
+        if rest:
+            steps.append(rest)
+        for k, args in enumerate(steps):
+            text = "Installing {}…".format(", ".join(re.split(r"[<>=]", p)[0] for p in args if not p.startswith("-")
+                                                     and "://" not in p))
+            progress(0.0, text)
+            _pip(job, pip + ["install", "--disable-pip-version-check", "--progress-bar", "raw"] + args,
+                 lambda f: progress(f, text))
+        marker[part] = list(SPEECH_PACKAGES[part])
+        write_json(os.path.join(env, "installed.json"), marker)
+
+
+def _pip(job, cmd, on_progress):
+    """ run pip, reporting how far the download of each package is ("Progress n of m" lines) """
+    p = job.popen(cmd, background=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                  universal_newlines=True, errors="replace", bufsize=1)
+    tail = deque(maxlen=200)
+    try:
+        for line in p.stdout:
+            tail.append(line.rstrip("\n"))
+            m = re.match(r"\s*Progress (\d+) of (\d+)", line)
+            if m and int(m.group(2)):
+                on_progress(int(m.group(1)) / int(m.group(2)))
+        p.wait()
+    finally:
+        job._release(p)
+    job.check()
+    if p.returncode != 0:
+        why = next((l.strip() for l in reversed(tail) if l.strip().startswith("ERROR")), "pip failed.")
+        raise UserError("The speech tools couldn't be installed: {}".format(why),
+                        "\n".join(tail)[-6000:] + "\n\n$ " + shlex.join(cmd))
+
+
+def _download_transcribe_model(job, key, progress):
+    import urllib.request
+    import urllib.error
+    repo = TRANSCRIBE_MODELS[key][0]
+    d = transcribe_model_dir(key)
+    os.makedirs(d, exist_ok=True)
+    text = "Downloading the {} speech model…".format(TRANSCRIBE_MODELS[key][1])
+    progress(0.0, text)
+    try:
+        req = urllib.request.Request("{}/api/models/{}/tree/main?recursive=1".format(HF_URL, repo),
+                                     headers={"User-Agent": "vid-combine/{}".format(VERSION)})
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            listing = json.loads(resp.read().decode("utf-8"))
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        raise UserError("The speech model's files couldn't be listed: {}. Are you online?".format(
+            getattr(e, "reason", None) or e))
+    files = [{"path": f["path"], "size": f.get("size", 0), "sha256": (f.get("lfs") or {}).get("oid")}
+             for f in listing if f.get("type") == "file" and not f["path"].startswith(("assets/", "tests/", "."))
+             and f["path"] not in ("README.md", "fp8_scales.safetensors")]
+    total = float(sum(f["size"] for f in files) or 1)
+    done = 0
+    for f in files:
+        dst = os.path.join(d, f["path"])
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        if not (os.path.exists(dst) and os.path.getsize(dst) == f["size"]):
+            download("{}/{}/resolve/main/{}".format(HF_URL, repo, f["path"]), dst, job,
+                     lambda x, got, size, base=done: progress((base + got) / total, text),
+                     sha256=f["sha256"], size=f["size"])
+        done += f["size"]
+        progress(done / total, text)
+    write_json(os.path.join(d, "files.json"), files)
+
+
+def _download_speaker_models(job, progress):
+    import tarfile
+    d = speech_dir("models", "speakers")
+    os.makedirs(d, exist_ok=True)
+    text = "Downloading the speaker models…"
+    for name, (url, member, size) in SPEAKER_MODELS.items():
+        dst = os.path.join(d, name)
+        if os.path.exists(dst):
+            continue
+        tmp = dst + ".download"
+        download(url, tmp, job, lambda f, got, total: progress(f, text), size=size)
+        if member:
+            with tarfile.open(tmp) as tar:
+                src = tar.extractfile(member)
+                if src is None:
+                    raise UserError("The speaker model download has no {}.".format(member), url)
+                with open(dst + ".part", "wb") as out:
+                    shutil.copyfileobj(src, out)
+            os.replace(dst + ".part", dst)
+            os.remove(tmp)
+        else:
+            os.replace(tmp, dst)
+
+
+def _download_translation(job, registry, src, dst, progress):
+    entry = translate_entry(registry, src, dst)
+    if entry is None:
+        raise UserError("There is no translation from {} to {}.".format(short_language_name(src),
+                                                                       short_language_name(dst)))
+    d = translate_pair_dir(src, dst)
+    os.makedirs(d, exist_ok=True)
+    text = "Downloading the translation from {} to {}…".format(short_language_name(src), short_language_name(dst))
+    names = {"model": "model.bin", "lexicalShortlist": "shortlist.bin", "vocab": "vocab.spm",
+             "srcVocab": "source.spm", "trgVocab": "target.spm"}
+    files = [(k, f) for k, f in entry["files"].items() if k in names]
+    for n, (kind, f) in enumerate(files):
+        out = os.path.join(d, names[kind])
+        download("{}/{}".format(registry.get("baseUrl", "").rstrip("/"), f["path"]), out, job,
+                 lambda x, got, total, n=n: progress((n + x) / len(files), text),
+                 sha256=f.get("uncompressedHash"), gunzip=f["path"].endswith(".gz"))
+    write_json(os.path.join(d, "files.json"), {"entry": entry, "files": [names[k] for k, f in files]})
+
+
+def translation_files(src, dst):
+    d = translate_pair_dir(src, dst)
+    vocab = os.path.join(d, "vocab.spm")
+    return {"model": os.path.join(d, "model.bin"), "shortlist": os.path.join(d, "shortlist.bin"),
+            "source": vocab if os.path.exists(vocab) else os.path.join(d, "source.spm"),
+            "target": vocab if os.path.exists(vocab) else os.path.join(d, "target.spm")}
+
+
+# ----- running the worker, and what it made
+
+def run_speech_worker(payload, job, on_progress=None):
+    """ run the speech worker (speech_worker) in the speech environment with payload (JSON on its stdin),
+    passing on its progress ("p <fraction> [text]" lines); returns what it wrote to payload['out'] """
+    cmd = [speech_python(), SCRIPT_PATH, "--speech-worker"]
+    threads = max(1, (os.cpu_count() or 2) - 1)
+    # whatever the libraries keep for themselves (temporary files, caches: of the sound, say) is in RAM too
+    scratch = session_dir("speech-scratch")
+    env = dict(os.environ, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", TRANSFORMERS_VERBOSITY="error",
+               TOKENIZERS_PARALLELISM="false", OPENBLAS_NUM_THREADS=str(min(4, threads)),
+               OMP_NUM_THREADS=str(threads), PYTHONNOUSERSITE="1", TMPDIR=scratch, TEMP=scratch, TMP=scratch,
+               XDG_CACHE_HOME=scratch, HF_HOME=os.path.join(scratch, "hf"), TRITON_CACHE_DIR=os.path.join(scratch, "triton"),
+               PYTHONDONTWRITEBYTECODE="1")
+    payload = dict(payload, threads=threads)
+    out = payload["out"]
+    p = job.popen(cmd, background=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                  universal_newlines=True, errors="replace", bufsize=1, env=env)
+    err_lines = deque(maxlen=300)
+    reader = threading.Thread(target=lambda: err_lines.extend(l.rstrip("\n") for l in p.stderr),
+                              daemon=True, name="speech-stderr")
+    reader.start()
+    why = None
+    try:
+        try:
+            p.stdin.write(json.dumps(payload))
+            p.stdin.close()
+        except (BrokenPipeError, OSError):
+            pass
+        for line in p.stdout:
+            if line.startswith("p "):
+                parts = line[2:].rstrip("\n").split(" ", 1)
+                try:
+                    if on_progress:
+                        on_progress(float(parts[0]), parts[1] if len(parts) > 1 else None)
+                except ValueError:
+                    pass
+            elif line.startswith("e "):
+                why = line[2:].strip() or None
+        p.wait()
+    finally:
+        _kill(p)
+        p.wait()
+        job._release(p)
+    reader.join(5)
+    job.check()
+    if p.returncode != 0:
+        raise UserError(why or "The speech tools failed.", "\n".join(err_lines)[-8000:] + "\n\n$ " + shlex.join(cmd))
+    result = read_json(out)
+    if result is None:
+        raise UserError("The speech tools gave no result.", "\n".join(err_lines)[-8000:])
+    return result
+
+
+def transcript_key(clip, model, mode, language):
+    return hashlib.sha1("{}|{}|{}|{}|{}".format(file_identity(clip.path), clip.audio_index, model, mode,
+                                                language or "auto").encode()).hexdigest()[:20]
+
+
+def transcribe_clip(job, clip, ffmpeg, model, mode, language, on_progress):
+    """ the words said in the clip's sound (all of it, so its trims can change): the transcript kept from
+    before in this run (in RAM), or made now (speech_worker). {'words': [[text, start, end]], 'language': ISO 639-1} """
+    path = os.path.join(session_dir("transcripts"), transcript_key(clip, model, mode, language) + ".json")
+    have = read_json(path)
+    if isinstance(have, dict) and have.get("words") is not None:
+        on_progress(1.0, None)
+        return have
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    result = run_speech_worker({"task": "transcribe", "ffmpeg": ffmpeg, "path": clip.path,
+                                "stream": clip.audio_index, "duration": clip.duration,
+                                "model": transcribe_model_dir(model), "language": language or None, "mode": mode,
+                                "out": path + ".part"}, job, on_progress)
+    if not result.get("language"):
+        result["language"] = language or guess_text_language(" ".join(w[0] for w in result["words"])) or ""
+    write_json(path, result)
+    os.remove(path + ".part")
+    return result
+
+
+def speakers_of_clip(job, clip, ffmpeg, count, on_progress):
+    """ who speaks when in the clip's sound: [[start, end, speaker]]; count speakers, or -1 for any number """
+    key = hashlib.sha1("{}|{}|speakers|{}".format(file_identity(clip.path), clip.audio_index, count)
+                       .encode()).hexdigest()[:20]
+    path = os.path.join(session_dir("transcripts"), key + ".speakers.json")
+    have = read_json(path)
+    if isinstance(have, dict) and have.get("segments") is not None:
+        on_progress(1.0, None)
+        return have["segments"]
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    result = run_speech_worker({"task": "speakers", "ffmpeg": ffmpeg, "path": clip.path, "stream": clip.audio_index,
+                                "segmentation": speech_dir("models", "speakers", "segmentation.onnx"),
+                                "voices": speech_dir("models", "speakers", "voices.onnx"), "count": count,
+                                "threshold": SPEAKER_THRESHOLD, "out": path + ".part"}, job, on_progress)
+    write_json(path, result)
+    os.remove(path + ".part")
+    return result["segments"]
+
+
+def translate_texts(job, texts, src, dst, on_progress):
+    """ texts translated from src to dst (through English when neither is), by the speech worker """
+    steps = [dict(translation_files(a, b), src=a, dst=b) for a, b in translation_steps(src, dst)]
+    if not steps or not texts:
+        return list(texts)
+    out = os.path.join(session_dir("speech"), "translation-{}.json".format(next(_speech_seq)))
+    result = run_speech_worker({"task": "translate", "steps": steps, "texts": list(texts), "out": out}, job,
+                               on_progress)
+    os.remove(out)
+    return result["texts"]
+
+
+_speech_seq = itertools.count(1)
+
+
+def translated_words(job, words, src, dst, on_progress):
+    """ the words, translated: each sentence (sentences_from_words) translated, and its translation timed
+    over the time its words were said (spread_tokens) """
+    sentences = sentences_from_words(words)
+    spaced = src not in UNSPACED_LANGS
+    texts = [join_words([words[i][0] for i in s], spaced) for s in sentences]
+    done = translate_texts(job, texts, src, dst, on_progress)
+    out = []
+    for s, text in zip(sentences, done):
+        out += spread_tokens(split_tokens(text, dst), [words[i] for i in s])
+    return out
+
+
+def read_script(path):
+    """ a script to time: a .srt file's subtitles [(start, end, text)], or a text file's paragraphs (blank
+    lines between them; or lines, when there are none) as subtitles not yet timed (0, 0, text) """
+    if path.lower().endswith(".srt"):
+        return read_srt(path), True
+    try:
+        with open(path, "rb") as f:
+            text = decode_text(f.read(SRT_MAX_BYTES + 1)[:SRT_MAX_BYTES])
+    except OSError as e:
+        raise UserError("Can't read the script {}: {}.".format(os.path.basename(path), e.strerror or e))
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    parts = [p for p in re.split(r"\n\s*\n", text) if p.strip()]
+    if len(parts) <= 1:
+        parts = [p for p in text.split("\n") if p.strip()]
+    if not parts:
+        raise UserError("The script {} has no text in it.".format(os.path.basename(path)))
+    return [(0.0, 0.0, " ".join(p.split())) for p in parts], False
+
+
+def time_script(job, clip, caps, cues, lang, heard, P):
+    """ timed units of a script's text [(unit, start, end)], and the units' subtitles: matched to the words
+    heard (match_script), with the runs that didn't match timed by aligning their text to their stretch of the
+    sound, where it is short enough """
+    units, owner = script_units([c[2] for c in cues], lang)
+    if not units:
+        raise UserError("The script has no words in it.")
+    times, runs = match_script(units, heard)
+    spaced = lang not in UNSPACED_LANGS
+    pieces = [(max(0.0, lo - 0.25), hi + 0.25, join_words(units[i:j], spaced), i, j)
+              for i, j, lo, hi in runs if 0.2 <= hi - lo <= 30 and spaced]
+    # (aligning known text is Transcribe 2's: with Whisper, by one of them that is downloaded, if any)
+    aligner = P.model if P.model != WHISPER_MODEL else next(
+        (k for k in TRANSCRIBE_MODELS if k != WHISPER_MODEL and transcribe_model_ready(k)), None)
+    if pieces and aligner and lang in SPEECH_LANGS:
+        P.step("align", "Timing the script…")
+        out = os.path.join(session_dir("speech"), "align-{}.json".format(next(_speech_seq)))
+        try:
+            result = run_speech_worker({"task": "align", "ffmpeg": caps.ffmpeg, "path": clip.path,
+                                        "stream": clip.audio_index, "model": transcribe_model_dir(aligner),
+                                        "language": lang, "pieces": [p[:3] for p in pieces], "out": out},
+                                       job, P.f)
+            for (_s, _e, _text, i, j), words in zip(pieces, result["pieces"]):
+                if words and len(words) == j - i:
+                    for k, w in zip(range(i, j), words):
+                        times[k] = (w[1], w[2])
+        except UserError as e:  # (they keep their shared-out times)
+            log("the script's unmatched words weren't aligned:", e, e.details or "")
+        finally:
+            if os.path.exists(out):
+                os.remove(out)
+    return [(u, s, e) for u, (s, e) in zip(units, times)], owner
+
+
+def run_speech_request(job, clip, caps, req, progress, others=()):
+    """ do what the speech tools were asked for the clip (in a background thread): req is
+    {'kind': 'transcribe', 'model', 'language' (ISO 639-1 or None to detect), 'mode', 'speakers' (0: don't
+    tell them apart; -1: any number; or how many), 'translate' (ISO 639-1 or None), 'script' (a file to time
+    rather than recognize the words, or None)}; {'kind': 'translate', 'source' (a subtitle file), 'lang'
+    (its language code), 'to'}; or {'kind': 'retime', 'source', 'lang', 'model'}. others: the clip's subtitles
+    (to name new tracks apart from them). Returns the subtitles to add: [((path, lang, title, default),
+    the file it replaces or None)]. progress(fraction, text). """
+    kind = req["kind"]
+    model = req.get("model") or DEFAULT_TRANSCRIBE_MODEL
+    st = speech_settings()
+    if kind == "translate":
+        meta = subtitle_meta(req["source"])
+        src = (meta or {}).get("lang") or two_letter(req.get("lang") or "")
+        if not src:
+            src = guess_text_language(" ".join(c[2] for c in read_srt(req["source"])))
+        if not src:
+            raise UserError("Which language these subtitles are in isn't known: pick it first.")
+        translations, parts = [(src, req["to"])], ["translate"]
+    else:
+        lang = req.get("language") or (two_letter(req.get("lang") or "") if kind == "retime" else None)
+        model = model_for_language(model, lang)
+        lang = lang if lang in model_languages(model) else None
+        script = req.get("script") if kind == "transcribe" else req["source"]
+        parts = ["transcribe"] + (["speakers"] if req.get("speakers") else [])
+        translations = []
+        if req.get("translate"):
+            translations = [(lang, req["translate"])] if lang else []
+            parts.append("translate")
+    registry = translate_registry() if translations else None
+    downloads = speech_downloads(parts, model if kind != "translate" else None, translations, registry)
+    weights = {"setup": 3 if downloads else 0, "transcribe": 6, "speakers": 2, "align": 1, "translate": 2}
+    P = Progress(progress, {k: v for k, v in weights.items()
+                            if k != "speakers" or req.get("speakers")})
+    P.model = model
+    P.step("setup", "Getting the speech tools…")
+    if kind == "translate":
+        setup_speech(job, parts, None, translations, P.f)
+    else:
+        # (the translation models are got once the language is known: below)
+        setup_speech(job, parts, model, translations, P.f)
+    names = {(sub[1], (sub[2] or "").strip() or language_name(sub[1])) for sub in others}
+
+    def title_for(lang3, what):
+        """ "" (the language's name) unless a track of the clip is called that already """
+        if (lang3, language_name(lang3)) in names:
+            return "{} ({})".format(language_name(lang3), what)
+        return ""
+    out = []
+    if kind == "translate":
+        P.step("translate", "Translating…")
+        if meta and not meta.get("edited"):
+            words = apply_fixes([tuple(w) for w in meta["words"]], st["fixes"])
+            keep = meta.get("cues")
+            speakers = bool(meta.get("speakers"))
+        else:
+            keep = read_srt(req["source"])
+            words = cue_words(keep, src)
+            speakers = False
+        dst = req["to"]
+        words = translated_words(job, words, src, dst, P.f)
+        path = new_subtitle_path(clip.path, dst)
+        make_speech_subtitles(path, {"version": 1, "kind": "translation", "source": clip.path, "from": src,
+                                     "lang": dst, "words": words, "speakers": speakers, "cues": keep})
+        lang3 = three_letter(dst)
+        P.finish()
+        return [((path, lang3, title_for(lang3, "translated"), False), None)]
+    P.step("transcribe", "Transcribing…")
+    tr = transcribe_clip(job, clip, caps.ffmpeg, model, req.get("mode") or "verbatim", lang, P.f)
+    heard = [tuple(w) for w in tr["words"]]
+    lang = lang or tr.get("language") or ""
+    if script:
+        cues, timed = read_script(script)
+        if not lang:
+            lang = guess_text_language(" ".join(c[2] for c in cues))
+        words, owner = time_script(job, clip, caps, cues, lang, heard, P)
+        keep = retime_cues(cues, [(w[1], w[2]) for w in words], owner) if timed else None
+        meta = {"version": 1, "kind": "script", "source": clip.path, "script": script, "lang": lang,
+                "words": words, "cues": keep, "keep_text": bool(timed)}
+    else:
+        if not heard:
+            raise UserError("No speech was heard in {}.".format(clip.name))
+        words = heard
+        meta = {"version": 1, "kind": "speech", "source": clip.path, "lang": lang, "words": words,
+                "model": model, "mode": req.get("mode") or "verbatim"}
+    if req.get("speakers"):
+        P.step("speakers", "Telling the speakers apart…")
+        segments = speakers_of_clip(job, clip, caps.ffmpeg, int(req["speakers"]), P.f)
+        meta["words"] = words = assign_speakers(words, segments)
+        meta["speakers"] = True
+    lang3 = three_letter(lang) if lang else UNKNOWN_LANGUAGE
+    path = new_subtitle_path(clip.path, lang or "und")
+    make_speech_subtitles(path, meta)
+    replaces = req["source"] if kind == "retime" else None
+    out.append(((path, lang3, title_for(lang3, "timed" if script else "transcribed") if not replaces else
+                 req.get("title", ""), req.get("default", False)), replaces))
+    dst = req.get("translate")
+    if dst and dst != lang:
+        # (the translation is added too, as the default subtitles; when it fails, the transcript still is)
+        try:
+            if not lang:
+                raise UserError("The language spoken wasn't recognized, so the subtitles weren't translated: "
+                                "pick it in the Subtitles tab, then use Translate in their ⋯ menu.")
+            if not can_translate(registry or translate_registry(job), lang, dst):
+                raise UserError("There is no translation from {} to {}: only the {} subtitles were made.".format(
+                    short_language_name(lang), short_language_name(dst), short_language_name(lang)))
+            P.step("translate", "Getting the translation…")
+            setup_speech(job, ["translate"], None, [(lang, dst)], P.f)
+            P.f(0.0, "Translating…")
+            tw = translated_words(job, apply_fixes(words, st["fixes"]), lang, dst, P.f)
+            tpath = new_subtitle_path(clip.path, dst)
+            make_speech_subtitles(tpath, {"version": 1, "kind": "translation", "source": clip.path, "from": lang,
+                                          "lang": dst, "words": tw, "speakers": bool(meta.get("speakers")),
+                                          "cues": meta.get("cues")})
+        except UserError as e:
+            e.made = out
+            raise
+        t3 = three_letter(dst)
+        out.append(((tpath, t3, title_for(t3, "translated"), True), None))
+    P.finish()
+    return out
+
+
+# ----- the speech worker: runs in the speech environment (torch, transformers, numpy, sherpa-onnx)
+
+SPEECH_RATE = 16000  # the models hear 16 kHz mono
+SPEECH_WINDOW = 300.0  # seconds transcribed at a time (the model splits them into its own 35 s pieces)
+
+
+def speech_worker():
+    """ --speech-worker: does one task (JSON on stdin: 'task' transcribe | speakers | align | translate),
+    writes what it made (JSON) to the file 'out', and prints "p <fraction> [what]" as it goes; failing,
+    "e <why>", with the details on stderr """
+    die_with_parent()
+
+    def progress(f, text=None):
+        try:
+            print("p", "{:.4f}".format(max(0.0, min(1.0, f))) + (" " + text if text else ""), flush=True)
+        except (BrokenPipeError, OSError):  # (the app is gone: so is what this was for)
+            os._exit(1)
+    try:
+        spec = json.load(sys.stdin)
+        task = {"transcribe": _w_transcribe, "speakers": _w_speakers, "align": _w_align,
+                "translate": _w_translate}[spec["task"]]
+        result = _w_run(task, spec, progress)
+        write_json(spec["out"], result)
+        progress(1.0)
+        return 0
+    except (BrokenPipeError, KeyboardInterrupt):
+        pass
+    except Exception as e:
+        try:
+            print("e", " ".join(str(e).split()) or type(e).__name__, flush=True)
+        except (BrokenPipeError, OSError):
+            pass
+        sys.stderr.write(traceback.format_exc())
+    return 1
+
+
+def _w_audio(spec, start=None, length=None):
+    """ the sound of the file, 16 kHz mono float32, as an ffmpeg process to read from """
+    cmd = [spec["ffmpeg"], "-nostdin", "-v", "error"]
+    if start:
+        cmd += ["-ss", "{:.3f}".format(start)]
+    if length:
+        cmd += ["-t", "{:.3f}".format(length)]
+    cmd += ["-i", spec["path"]]
+    if spec.get("stream") is not None:
+        cmd += ["-map", "0:{}".format(spec["stream"])]
+    # (from the start of the video's timeline: where the sound starts later than the picture, as it can, by seconds
+    # even, that is silence, else every time heard would be early by that much; and a gap in it is silence too)
+    cmd += ["-vn", "-af", "aresample=async=1:first_pts=0", "-ac", "1", "-ar", str(SPEECH_RATE), "-f", "f32le", "-"]
+    return subprocess.Popen(cmd, stdout=subprocess.PIPE, stdin=subprocess.DEVNULL)
+
+
+def _w_read_all(spec, start=None, length=None):
+    import numpy as np
+    p = _w_audio(spec, start, length)
+    data = p.stdout.read()
+    p.wait()
+    if p.returncode != 0:
+        raise RuntimeError("ffmpeg couldn't read the sound")
+    return np.frombuffer(data[:len(data) // 4 * 4], dtype=np.float32)
+
+
+def _w_quiet_cut(np, audio, lo, hi):
+    """ the quietest place (a sample index) between lo and hi, to cut the sound at between two words """
+    frame = SPEECH_RATE // 20
+    seg = audio[lo:hi]
+    n = len(seg) // frame
+    if n < 2:
+        return hi
+    energy = (seg[:n * frame].reshape(n, frame) ** 2).mean(1)
+    k = int(np.argmin(np.convolve(energy, np.ones(5) / 5, mode="same")))
+    return lo + k * frame + frame // 2
+
+
+# video memory the speech model needs beyond its weights
+# for SPEECH_WINDOW of sound at once (transcribing), for a piece of a script (aligning: at most 30 s), and for
+# Whisper's pieces (30 s; 4 at once only when there is room for them: WHISPER_BATCH_ROOM)
+SPEECH_GPU_ROOM = {"transcribe": 2 * 2**30, "align": 2**30, "whisper": 768 * 2**20}
+WHISPER_BATCH_ROOM = 2 * 2**30
+
+
+def _w_device(torch, spec, progress, room):
+    """ "cuda" when there is an NVIDIA card with enough free memory for the model (its weights, at half
+    precision as they are stored, and room to work), else "cpu". Which, and why, is spec['device_note'] (shown
+    under what is being done: _w_with_note). """
+    if spec.get("device") == "cpu":  # (asked for: once more after the GPU ran out of memory, say)
+        device, note = "cpu", spec.get("device_note") or "Using CPU"
+    else:
+        device, note = "cpu", "Using CPU (no NVIDIA GPU)"
+    if spec.get("device") != "cpu" and torch.cuda.is_available():
+        try:
+            free, total = torch.cuda.mem_get_info()
+        except Exception as e:  # (a driver that can't say: the card isn't used)
+            sys.stderr.write("the graphics card's memory can't be read: {}\n".format(e))
+            free = None
+            note = "Using CPU (the GPU's free memory can't be read)"
+        if free is not None:
+            weights = sum(os.path.getsize(os.path.join(spec["model"], f)) for f in os.listdir(spec["model"])
+                          if f.endswith(".safetensors"))
+            need = int(weights * 1.1) + room
+            if free < need:
+                sys.stderr.write("not using the graphics card: {} of video memory free, {} needed\n".format(
+                    fmt_bytes(free), fmt_bytes(need)))
+                note = "Using CPU (for GPU {} is needed but only {} is available)".format(fmt_bytes(need),
+                                                                                          fmt_bytes(free))
+            else:
+                device, note = "cuda", "Using GPU (reserving {})".format(fmt_bytes(need))
+    spec["device_note"] = note
+    progress(0.0, _w_with_note(spec, "Loading the speech model…"))
+    return device
+
+
+def _w_with_note(spec, text):
+    """ a progress text with which device does it, and why (spec['device_note']), after a tab: the window shows
+    it on a line of its own """
+    return text + "\t" + spec["device_note"] if spec.get("device_note") else text
+
+
+def _w_out_of_memory(e):
+    """ whether the error is the graphics card running out of memory """
+    return type(e).__name__ == "OutOfMemoryError" or "CUDA out of memory" in str(e)
+
+
+def _w_run(task, spec, progress):
+    """ do the task; when the graphics card runs out of memory part way (another program took some), do it
+    again on the processor """
+    failed = None
+    try:
+        return task(spec, progress)
+    except Exception as e:
+        if spec.get("device") == "cpu" or not _w_out_of_memory(e):
+            raise
+        failed = " ".join(str(e).split())[:300]
+    # (outside the except: its traceback no longer holds the model, so its memory can be given back)
+    sys.stderr.write("the graphics card ran out of memory ({}): again on the processor\n".format(failed))
+    try:
+        import gc
+        gc.collect()
+        import torch
+        torch.cuda.empty_cache()
+    except Exception:
+        pass
+    spec = dict(spec, device="cpu", device_note="Using CPU (the GPU ran out of memory)")
+    progress(0.0, _w_with_note(spec, "Starting again…"))
+    return task(spec, progress)
+
+
+def _w_model(spec, progress, room):
+    import torch
+    from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
+    torch.set_num_threads(int(spec.get("threads") or 1))
+    device = _w_device(torch, spec, progress, room)
+    if device == "cuda":
+        dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+    else:
+        dtype = torch.float32
+    processor = AutoProcessor.from_pretrained(spec["model"])
+    model = AutoModelForSpeechSeq2Seq.from_pretrained(spec["model"], dtype=dtype)
+    model = model.to(device).eval()
+    return torch, processor, model
+
+
+def _w_words(chunks, offset, end):
+    """ the aligned words of a piece of sound, timed from the file's start: [[text, start, end]]. Words that
+    couldn't be aligned (they are at the end) share the time after the last aligned one. """
+    words = [[c["text"], round(c["timestamp"][0] + offset, 3), round(c["timestamp"][1] + offset, 3)]
+             for c in chunks.get("chunks") or [] if c.get("text")]
+    lost = [w.get("text", "") if isinstance(w, dict) else str(w) for w in chunks.get("unaligned_words") or []]
+    lost = [w for w in lost if w]
+    if lost:
+        lo = words[-1][2] if words else offset
+        step = max(0.05, (end - lo) / len(lost))
+        for k, text in enumerate(lost):
+            words.append([text, round(lo + k * step, 3), round(lo + (k + 1) * step, 3)])
+    return words
+
+
+def _w_pieces(spec):
+    """ the sound, SPEECH_WINDOW at a time, each cut at a quiet moment near its end: (piece, its start, s) """
+    import numpy as np
+    p = _w_audio(spec)
+    window = int(SPEECH_WINDOW * SPEECH_RATE)
+    carry = np.zeros(0, np.float32)
+    offset = 0.0
+    done = False
+    try:
+        while not done:
+            data = p.stdout.read(window * 4)
+            done = len(data) < window * 4
+            audio = np.concatenate([carry, np.frombuffer(data[:len(data) // 4 * 4], np.float32)])
+            if not done and len(audio) > 30 * SPEECH_RATE:
+                cut = _w_quiet_cut(np, audio, len(audio) - 15 * SPEECH_RATE, len(audio))
+            else:
+                cut = len(audio)
+            piece, carry = audio[:cut], audio[cut:]
+            yield piece, offset
+            offset += len(piece) / SPEECH_RATE
+    finally:
+        p.kill()
+        p.wait()
+
+
+def _w_is_whisper(model_dir):
+    return (read_json(os.path.join(model_dir, "config.json")) or {}).get("model_type") == "whisper"
+
+
+def _w_transcribe(spec, progress):
+    """ the words said in the sound, with their times: {'words': [[text, start, end]], 'language'}. The sound
+    is transcribed SPEECH_WINDOW at a time (_w_pieces). """
+    if _w_is_whisper(spec["model"]):
+        return _w_whisper(spec, progress)
+    progress(0.0, "Loading the speech model…")
+    torch, processor, model = _w_model(spec, progress, SPEECH_GPU_ROOM["transcribe"])
+    duration = float(spec.get("duration") or 0)
+    lang = spec.get("language") or None
+    words, texts = [], []
+    end = 0.0
+    doing = _w_with_note(spec, "Transcribing…")
+    for piece, offset in _w_pieces(spec):
+        progress(offset / duration if duration else 0.0, doing)
+        if len(piece) >= SPEECH_RATE // 10:
+            inputs = processor.apply_transcription_request(piece, language=lang, transcript_mode=spec.get("mode")
+                                                           or "verbatim")
+            chunk_index = inputs["audio_chunk_index"]
+            inputs = inputs.to(model.device, dtype=model.dtype)
+            with torch.inference_mode():
+                out = model.generate(**inputs, return_alignment_logits=True)
+            text = processor.decode(out.sequences, skip_special_tokens=True, audio_chunk_index=chunk_index)[0]
+            if text.strip():
+                texts.append(text)
+                heard = lang or guess_text_language(" ".join(texts)) or "en"
+                aligned = processor.align_word_timestamps([text], out.alignment_logits, inputs["attention_mask"],
+                                                          language=heard, audio_chunk_index=chunk_index)
+                words += _w_words(aligned[0] if isinstance(aligned, list) else aligned, offset,
+                                  offset + len(piece) / SPEECH_RATE)
+        end = offset + len(piece) / SPEECH_RATE
+        progress(end / duration if duration else 0.0, doing)
+    return {"words": words, "language": lang or guess_text_language(" ".join(texts)), "duration": end}
+
+
+
+WHISPER_SPOTS = 2  # the loudest 30 s pieces of the sound the language spoken is told from (when not given)
+WHISPER_PIECE = 30.0  # seconds of sound Whisper hears at once
+# how Whisper transcribes each piece: one guess at a time (transformers would keep 5 by default, half as fast).
+# (Not its long-form transcription: with one guess, that wrote everything in lower case without punctuation.)
+WHISPER_GENERATE = {"task": "transcribe", "num_beams": 1}
+WHISPER_QUIET = 0.002  # a piece no louder than this (its loudest sample) is silence: not transcribed, as
+# Whisper makes words up in silence
+
+
+def _w_whisper_language(torch, processor, model, audio):
+    """ the language spoken (Whisper's code for it: ISO 639-1 mostly), told from the loudest pieces of
+    the sound """
+    import numpy as np
+    n = 30 * SPEECH_RATE
+    pieces = [audio[i:i + n] for i in range(0, len(audio), n)]
+    pieces = sorted(pieces, key=lambda a: -float(np.mean(a ** 2)))[:WHISPER_SPOTS]
+    feats = processor.feature_extractor(pieces, sampling_rate=SPEECH_RATE, return_tensors="pt").input_features
+    gc = model.generation_config
+    codes, ids = zip(*gc.lang_to_id.items())
+    with torch.inference_mode():
+        start = torch.full((len(pieces), 1), gc.decoder_start_token_id, device=model.device, dtype=torch.long)
+        logits = model(input_features=feats.to(model.device, dtype=model.dtype), decoder_input_ids=start,
+                       use_cache=False).logits[:, -1, list(ids)]
+        chance = logits.float().softmax(-1).sum(0)
+    return codes[int(chance.argmax())].strip("<|>")
+
+
+def _w_whisper_words(chunks, offset, end):
+    """ Whisper's words (the pipeline's chunks), timed from the file's start: [[text, start, end]] """
+    words = []
+    for c in chunks:
+        text = (c.get("text") or "").strip()
+        if not text:
+            continue
+        s, e = c.get("timestamp") or (None, None)
+        s = words[-1][2] - offset if s is None and words else (s or 0.0)
+        e = s + 0.3 if e is None or e < s else e
+        words.append([text, round(min(s + offset, end), 3), round(min(e + offset, end), 3)])
+    return words
+
+
+def _w_whisper_pieces(np, audio):
+    """ the sound cut into pieces Whisper hears at once (at most WHISPER_PIECE), each at a quiet moment
+    in its last 8 s: [(its start, in samples, piece)] """
+    n = int(WHISPER_PIECE * SPEECH_RATE)
+    out, at = [], 0
+    while len(audio) - at > n:
+        cut = _w_quiet_cut(np, audio, at + n - 8 * SPEECH_RATE, at + n)
+        out.append((at, audio[at:cut]))
+        at = cut
+    if len(audio) - at >= SPEECH_RATE // 10:
+        out.append((at, audio[at:]))
+    return out
+
+
+def _w_trim_silence(np, audio, words, start):
+    """ Whisper's word times, moved off the silence either side: it gives a pause to the word next to it (the
+    first word of a piece starts with the piece, a word after a pause starts in the pause), so each word's
+    start is moved to where the sound gets loud, and its end back to where it was last loud (by 20 ms steps,
+    leaving it at least 80 ms; a word with nothing loud in it stays as it is). audio: the piece the words were heard in, starting at `start` seconds. """
+    frame = SPEECH_RATE // 50
+    n = len(audio) // frame
+    if n < 2 or not words:
+        return words
+    level = np.sqrt((audio[:n * frame].reshape(n, frame) ** 2).mean(1))
+    loud = level > max(0.15 * float(np.percentile(level, 95)), 1e-4)
+    out = []
+    for text, s, e in words:
+        a, b = int((s - start) * 50), int(math.ceil((e - start) * 50))
+        a, b = max(0, min(a, n)), max(0, min(b, n))
+        if not loud[a:b].any():  # (said quietly, or nothing to go by: as it was)
+            out.append([text, s, e])
+            continue
+        while a < b - 4 and not loud[a]:
+            a += 1
+        while b > a + 4 and not loud[b - 1]:
+            b -= 1
+        out.append([text, round(max(s, start + a / 50), 3), round(min(e, start + b / 50), 3)])
+    return out
+
+
+def _w_whisper(spec, progress):
+    """ _w_transcribe with OpenAI's Whisper: each piece of the sound (_w_whisper_pieces) transcribed, with the
+    time of each word from where the decoder's attention looks """
+    import numpy as np
+    progress(0.0, "Loading the speech model…")
+    torch, processor, model = _w_model(spec, progress, SPEECH_GPU_ROOM["whisper"])
+    # (for those times generate asks every layer for its attention; the encoder's isn't needed, and kept it
+    # would be some 6 GB for each 30 s)
+    encoder = model.get_encoder()
+    encode = encoder.forward
+    encoder.forward = lambda *a, **kw: encode(*a, **dict(kw, output_attentions=False))
+    from transformers import pipeline
+    # (on the device _w_model put it on: given none, the pipeline would move it to the graphics card whenever
+    # there is one, even without the memory for it, and again when it is run once more on the processor)
+    asr = pipeline("automatic-speech-recognition", model=model, tokenizer=processor.tokenizer,
+                   feature_extractor=processor.feature_extractor, device=model.device)
+    batch = 1
+    if model.device.type == "cuda":
+        try:
+            batch = 4 if torch.cuda.mem_get_info()[0] >= WHISPER_BATCH_ROOM else 1
+        except Exception:
+            pass
+    duration = float(spec.get("duration") or 0)
+    lang = spec.get("language") or None
+    words = []
+    end = 0.0
+    doing = _w_with_note(spec, "Transcribing…")
+    for window, offset in _w_pieces(spec):
+        if lang is None and len(window) >= SPEECH_RATE // 10:
+            progress(offset / duration if duration else 0.0, _w_with_note(spec, "Telling which language is spoken…"))
+            lang = _w_whisper_language(torch, processor, model, window)
+        pieces = [(at, p) for at, p in _w_whisper_pieces(np, window) if np.abs(p).max() > WHISPER_QUIET]
+        for k in range(0, len(pieces), batch):
+            group = pieces[k:k + batch]
+            progress((offset + group[0][0] / SPEECH_RATE) / duration if duration else 0.0, doing)
+            with torch.inference_mode():
+                outs = asr([{"raw": p, "sampling_rate": SPEECH_RATE} for at, p in group], batch_size=batch,
+                           return_timestamps="word", generate_kwargs=dict(WHISPER_GENERATE, language=lang))
+            for (at, p), out in zip(group, outs):
+                start = offset + at / SPEECH_RATE
+                words += _w_trim_silence(np, p, _w_whisper_words(out.get("chunks") or [], start,
+                                                                 start + len(p) / SPEECH_RATE), start)
+            done = offset + (group[-1][0] + len(group[-1][1])) / SPEECH_RATE
+            progress(done / duration if duration else 0.0, doing)
+        end = offset + len(window) / SPEECH_RATE
+        progress(end / duration if duration else 0.0, doing)
+    return {"words": words, "language": lang or "", "duration": end}
+
+
+def _w_speakers(spec, progress):
+    """ who speaks when: {'segments': [[start, end, speaker]]} (speakers numbered from 0) """
+    import sherpa_onnx
+    progress(0.0, "Reading the sound…")
+    audio = _w_read_all(spec)
+    threads = int(spec.get("threads") or 1)
+    count = int(spec.get("count") or -1)
+    config = sherpa_onnx.OfflineSpeakerDiarizationConfig(
+        segmentation=sherpa_onnx.OfflineSpeakerSegmentationModelConfig(
+            pyannote=sherpa_onnx.OfflineSpeakerSegmentationPyannoteModelConfig(model=spec["segmentation"]),
+            num_threads=threads),
+        embedding=sherpa_onnx.SpeakerEmbeddingExtractorConfig(model=spec["voices"], num_threads=threads),
+        clustering=sherpa_onnx.FastClusteringConfig(num_clusters=count if count > 0 else -1,
+                                                    threshold=float(spec.get("threshold") or SPEAKER_THRESHOLD)),
+        min_duration_on=0.3, min_duration_off=0.5)
+    if not config.validate():
+        raise RuntimeError("the speaker models can't be used")
+    sd = sherpa_onnx.OfflineSpeakerDiarization(config)
+
+    def cb(done, total):
+        progress(done / max(1, total), "Telling the speakers apart…")
+        return 0
+    result = sd.process(audio, callback=cb).sort_by_start_time()
+    return {"segments": [[round(r.start, 3), round(r.end, 3), int(r.speaker)] for r in result]}
+
+
+def _w_align(spec, progress):
+    """ the times of the words of known text in pieces of the sound (forced alignment): spec 'pieces':
+    [[start, end, text]] -> {'pieces': [[[word, start, end]] or None]} """
+    progress(0.0, "Loading the speech model…")
+    torch, processor, model = _w_model(spec, progress, SPEECH_GPU_ROOM["align"])
+    lang = spec.get("language") or "en"
+    out = []
+    pieces = spec["pieces"]
+    for n, (start, end, text) in enumerate(pieces):
+        try:
+            audio = _w_read_all(spec, start, max(0.2, end - start))
+            inputs = processor.apply_transcription_request(audio, language=lang)
+            chunk_index = inputs["audio_chunk_index"]
+            inputs = inputs.to(model.device, dtype=model.dtype)
+            with torch.inference_mode():
+                enc = model.model.encoder(inputs["input_features"], attention_mask=inputs["attention_mask"],
+                                          output_hidden_states=True)
+                logits = model.get_alignment_logits(enc, inputs["input_features"], inputs["attention_mask"])
+            r = processor.align_word_timestamps(text, logits, inputs["attention_mask"], language=lang,
+                                                audio_chunk_index=chunk_index)
+            r = r[0] if isinstance(r, list) else r
+            out.append(None if r.get("unaligned_words") else _w_words(r, start, end))
+        except Exception as e:  # (that piece keeps the times it has; out of video memory: _w_run tries again)
+            if _w_out_of_memory(e):
+                raise
+            sys.stderr.write("piece {} wasn't aligned: {}\n".format(n, e))
+            out.append(None)
+        progress((n + 1) / len(pieces), "Timing the script…")
+    return {"pieces": out}
+
+
+def _w_translate(spec, progress):
+    """ texts translated, through each step's model in turn: {'texts': [...]} """
+    texts = list(spec["texts"])
+    steps = spec["steps"]
+    for k, step in enumerate(steps):
+        progress(k / len(steps), "Loading the translation model…")
+        tr = MarianTranslator(step["model"], step["source"], step["target"], step.get("shortlist"))
+        texts = tr.translate(texts, lambda f: progress((k + f) / len(steps), "Translating…"))
+    return {"texts": texts}
+
+
+class MarianTranslator:
+    """ a Firefox Translations model (Mozilla's Marian models for Bergamot: a transformer encoder, and a
+    decoder whose self-attention is a simple recurrent unit, SSRU), run in numpy. The model file
+    (model.*.intgemm.alphas.bin) has its weights as 8-bit integers, each matrix with its scale; they are
+    turned back into floats, and as Marian does, each product's input is first rounded to 8 bits with the
+    scale the model has for it. Decoding is greedy (as Firefox's), each step choosing among the shortlist's
+    words (those likely to translate the sentence's words, and the most common ones). """
+    T_FLOAT32, T_INTGEMM8 = 0x404, 0x4101
+
+    def __init__(self, model, source_vocab=None, target_vocab=None, shortlist=None):
+        """ (without the vocabularies, it translates token numbers: _batch) """
+        import numpy as np
+        self.np = np
+        self.W, self.qa, self.cfg = self._read(model)
+        self.src_sp = self.trg_sp = None
+        self.eos = 0  # ("</s>": Marian's vocabularies have it first)
+        if source_vocab:
+            import sentencepiece as spm
+            self.src_sp = spm.SentencePieceProcessor(model_file=source_vocab)
+            self.trg_sp = spm.SentencePieceProcessor(model_file=target_vocab)
+            self.eos = self.src_sp.piece_to_id("</s>")
+        self.shortlist = self._read_shortlist(shortlist) if shortlist and os.path.exists(shortlist) else None
+        c = self.cfg
+        if c.get("type") != "transformer" or c.get("transformer-decoder-autoreg") != "rnn" \
+                or c.get("dec-cell") != "ssru" or c.get("transformer-postprocess", "dan") != "dan" \
+                or c.get("transformer-preprocess", "") or c.get("transformer-postprocess-top", ""):
+            raise RuntimeError("this kind of translation model isn't supported")
+        self.d = int(c["dim-emb"])
+        self.heads = int(c["transformer-heads"])
+        self.enc_depth, self.dec_depth = int(c["enc-depth"]), int(c["dec-depth"])
+        self.ffn_depth = int(c.get("transformer-ffn-depth") or 2)
+        self.swish = c.get("transformer-ffn-activation", "relu") == "swish"
+        W = self.W
+        self.src_emb = W["Wemb"] if "Wemb" in W else W["encoder_Wemb"]
+        self.trg_emb = W["Wemb"] if "Wemb" in W else W["decoder_Wemb"]
+        self.out_W = np.ascontiguousarray(W["decoder_ff_logit_out_W"] if "decoder_ff_logit_out_W" in W
+                                          else self.trg_emb.T)
+        self.out_b = W.get("decoder_ff_logit_out_b", np.zeros((1, self.out_W.shape[1]), np.float32)).reshape(-1)
+        self.out_qa = self.qa.get("decoder_ff_logit_out_W", self.qa.get("Wemb"))
+
+    @staticmethod
+    def _yaml(text):
+        out, key = {}, None
+        for line in text.splitlines():
+            if not line.strip():
+                continue
+            if line.strip().startswith("- ") and key:
+                if not isinstance(out.get(key), list):
+                    out[key] = []
+                out[key].append(line.strip()[2:].strip())
+                continue
+            k, _, v = line.partition(":")
+            key, v = k.strip(), v.strip().strip("\"'")
+            out[key] = {"true": True, "false": False}.get(v, v)
+        return out
+
+    def _read(self, path):
+        import struct
+        np = self.np
+        with open(path, "rb") as f:
+            b = f.read()
+        version, n = struct.unpack_from("<QQ", b, 0)
+        if version != 1:
+            raise RuntimeError("not a Marian model")
+        off = 16
+        heads = [struct.unpack_from("<QQQQ", b, off + 32 * i) for i in range(n)]
+        off += 32 * n
+        names = []
+        for name_len, t, shape_len, size in heads:
+            names.append(b[off:off + name_len - 1].decode())
+            off += name_len
+        shapes = []
+        for name_len, t, shape_len, size in heads:
+            shapes.append(struct.unpack_from("<{}i".format(shape_len), b, off))
+            off += 4 * shape_len
+        pad, = struct.unpack_from("<Q", b, off)
+        off += 8 + pad
+        W, qa, cfg = {}, {}, {}
+        for (name_len, t, shape_len, size), name, shape in zip(heads, names, shapes):
+            data = memoryview(b)[off:off + size]
+            off += size
+            if name == "special:model.yml":
+                cfg = self._yaml(bytes(data).decode("utf-8", "replace").rstrip("\0"))
+            elif name.endswith("_QuantMultA"):
+                if t == self.T_INTGEMM8:  # (one 8-bit number, then its scale)
+                    qa[name[:-11]] = struct.unpack_from("<b", data, 0)[0] / struct.unpack_from("<f", data, 1)[0]
+                else:
+                    qa[name[:-11]] = struct.unpack_from("<f", data, 0)[0]
+            elif t == self.T_FLOAT32:
+                W[name] = np.frombuffer(data, np.float32).reshape(shape).copy()
+            elif t == self.T_INTGEMM8:
+                rows, cols = shape
+                q = np.frombuffer(data[:rows * cols], np.int8)
+                scale, = struct.unpack_from("<f", data, rows * cols)
+                if "Wemb" in name:  # (kept as it is; the others are stored transposed)
+                    W[name] = q.reshape(rows, cols).astype(np.float32) / scale
+                else:
+                    W[name] = np.ascontiguousarray(q.reshape(cols, rows).T).astype(np.float32) / scale
+            elif not name.startswith("special:"):
+                raise RuntimeError("{} is of a kind ({:#x}) that isn't supported".format(name, t))
+        return W, qa, cfg
+
+    def _read_shortlist(self, path):
+        import struct
+        np = self.np
+        with open(path, "rb") as f:
+            b = f.read()
+        magic, check, first, best, n_off, n_lists = struct.unpack_from("<6Q", b, 0)
+        if magic != 0xF11A48D5013417F5:
+            return None
+        return (int(first), np.frombuffer(b, np.uint64, n_off, 48).astype(np.int64),
+                np.frombuffer(b, np.uint32, n_lists, 48 + 8 * n_off).astype(np.int64))
+
+    def _allowed(self, ids):
+        first, off, lists = self.shortlist
+        keep = self.np.zeros(self.out_W.shape[1], bool)
+        keep[:first] = True
+        for w in set(ids):
+            if w + 1 < len(off):
+                keep[lists[off[w]:off[w + 1]]] = True
+        return keep
+
+    def _mm(self, x, name):
+        np = self.np
+        w = self.W[name]
+        q = self.qa.get(name)
+        if q:
+            x = np.clip(np.rint(x * q), -127, 127) / q
+        return (x.reshape(-1, x.shape[-1]) @ w).reshape(x.shape[:-1] + (w.shape[1],))
+
+    def _ln(self, p, x):
+        np = self.np
+        m = x.mean(-1, keepdims=True)
+        v = ((x - m) ** 2).mean(-1, keepdims=True)
+        return (x - m) / np.sqrt(v + 1e-6) * self.W[p + "_ln_scale"] + self.W[p + "_ln_bias"]
+
+    def _pos(self, n, start=0):
+        np = self.np
+        half = self.d // 2
+        inc = np.log(10000.0) / (half - 1)
+        p = np.arange(start, start + n, dtype=np.float32)[:, None] * np.exp(np.arange(half) * -inc)[None, :]
+        return np.concatenate([np.sin(p), np.cos(p)], -1).astype(np.float32)
+
+    def _heads(self, x):
+        B, L, d = x.shape
+        return x.reshape(B, L, self.heads, d // self.heads).transpose(0, 2, 1, 3)
+
+    def _attend(self, p, x, k, v, mask):
+        np = self.np
+        B, L, d = x.shape
+        q = self._heads(self._mm(x, p + "_Wq") + self.W[p + "_bq"])
+        z = q @ k.transpose(0, 1, 3, 2) / np.sqrt(d // self.heads) + mask
+        z = np.exp(z - z.max(-1, keepdims=True))
+        z /= z.sum(-1, keepdims=True)
+        o = (z @ v).transpose(0, 2, 1, 3).reshape(B, L, d)
+        return self._mm(o, p + "_Wo") + self.W[p + "_bo"]
+
+    def _kv(self, p, x):
+        return (self._heads(self._mm(x, p + "_Wk") + self.W[p + "_bk"]),
+                self._heads(self._mm(x, p + "_Wv") + self.W[p + "_bv"]))
+
+    def _ffn(self, p, x):
+        np = self.np
+        for i in range(1, self.ffn_depth):
+            x = self._mm(x, "{}_W{}".format(p, i)) + self.W["{}_b{}".format(p, i)]
+            x = x / (1 + np.exp(-x)) if self.swish else np.maximum(x, 0)
+        return self._mm(x, "{}_W{}".format(p, self.ffn_depth)) + self.W["{}_b{}".format(p, self.ffn_depth)]
+
+    def _batch(self, batch):
+        np = self.np
+        B, L = len(batch), max(len(s) for s in batch)
+        ids = np.full((B, L), self.eos, np.int64)
+        for i, s in enumerate(batch):
+            ids[i, :len(s)] = s
+        lengths = np.array([len(s) for s in batch])
+        x = self.src_emb[ids] * np.sqrt(self.d) + self._pos(L)[None]
+        mask = np.where(np.arange(L)[None, :] < lengths[:, None], 0.0, -1e8).astype(np.float32)[:, None, None, :]
+        for i in range(1, self.enc_depth + 1):
+            p = "encoder_l{}".format(i)
+            k, v = self._kv(p + "_self", x)
+            x = self._ln(p + "_self_Wo", x + self._attend(p + "_self", x, k, v, mask))
+            x = self._ln(p + "_ffn_ffn", x + self._ffn(p + "_ffn", x))
+        kv = [self._kv("decoder_l{}_context".format(i), x) for i in range(1, self.dec_depth + 1)]
+        cells = [np.zeros((B, 1, self.d), np.float32) for _ in range(self.dec_depth)]
+        if self.shortlist is not None:
+            allow = np.stack([self._allowed(s) for s in batch])
+            cols = np.flatnonzero(allow.any(0))
+            out_W, out_b, allow = np.ascontiguousarray(self.out_W[:, cols]), self.out_b[cols], allow[:, cols]
+        else:
+            cols, out_W, out_b, allow = None, self.out_W, self.out_b, None
+        y_emb = np.zeros((B, 1, self.d), np.float32)
+        out = [[] for _ in range(B)]
+        done = np.zeros(B, bool)
+        limit = lengths * 3 + 10
+        for t in range(int(limit.max())):
+            y = y_emb * np.sqrt(self.d) + self._pos(1, t)[None]
+            for i in range(1, self.dec_depth + 1):
+                p = "decoder_l{}".format(i)
+                f = 1 / (1 + np.exp(-(self._mm(y, p + "_rnn_Wf") + self.W[p + "_rnn_bf"])))
+                cells[i - 1] = f * cells[i - 1] + (1 - f) * self._mm(y, p + "_rnn_W")
+                y = self._ln(p + "_rnn_ffn", np.maximum(cells[i - 1], 0) + y)
+                y = self._ln(p + "_context_Wo", y + self._attend(p + "_context", y, kv[i - 1][0], kv[i - 1][1], mask))
+                y = self._ln(p + "_ffn_ffn", y + self._ffn(p + "_ffn", y))
+            h = y[:, 0]
+            if self.out_qa:
+                h = np.clip(np.rint(h * self.out_qa), -127, 127) / self.out_qa
+            logits = h @ out_W + out_b
+            if allow is not None:
+                logits = np.where(allow, logits, -np.inf)
+            best = logits.argmax(-1)
+            nxt = cols[best] if cols is not None else best
+            for b in range(B):
+                if not done[b]:
+                    if nxt[b] == self.eos or len(out[b]) >= limit[b]:
+                        done[b] = True
+                    else:
+                        out[b].append(int(nxt[b]))
+            if done.all():
+                break
+            y_emb = self.trg_emb[nxt][:, None, :]
+        return out
+
+    def translate(self, texts, on_progress=None, batch_size=24):
+        """ the texts translated, in order (sentences of a length are translated together: it is faster) """
+        result = [""] * len(texts)
+        ids = [self.src_sp.encode(t.strip())[:400] + [self.eos] if t.strip() else None for t in texts]
+        order = sorted((i for i, s in enumerate(ids) if s), key=lambda i: len(ids[i]))
+        for n in range(0, len(order), batch_size):
+            part = order[n:n + batch_size]
+            for i, r in zip(part, self._batch([ids[i] for i in part])):
+                result[i] = self.trg_sp.decode(r)
+            if on_progress:
+                on_progress(min(1.0, (n + len(part)) / max(1, len(order))))
+        return result
 
 
 # ---------------------------------------------------------------- command line
@@ -3508,6 +5647,8 @@ def early_cli(argv):
             SPLIT_MODE = True
         elif a == "--track-worker":  # (internal: the process that tracks an object, run_track)
             sys.exit(track_worker())
+        elif a == "--speech-worker":  # (internal: transcribes, translates… in the speech environment)
+            sys.exit(speech_worker())
         elif a == "--tracker-info":  # (internal: which tracker it would use, Caps.check_tracker)
             print(tracker_info())
             sys.exit(0)
@@ -3612,6 +5753,14 @@ scrolledwindow.scroll-shade > undershoot.bottom {
 .mode-switch > button.toggle:checked:hover { background-color: shade(@vc_accent, 1.08); }
 .mode-switch > button.toggle:checked:active { background-color: shade(@vc_accent, 0.92); }
 """
+
+
+def colour_swatch(colour, tooltip=None, size=10):
+    """ a small square of a colour """
+    area = Gtk.DrawingArea(content_width=size, content_height=size, valign=Gtk.Align.CENTER, tooltip_text=tooltip)
+    area.set_draw_func(lambda a, cr, w, h: (cr.set_source_rgba(*(lambda c: (c.red, c.green, c.blue, 1.0))(C(colour))),
+                                            cr.rectangle(0, 0, w, h), cr.fill()))
+    return area
 
 
 def R(x, y, w, h):
@@ -4063,6 +6212,38 @@ def pick_video(parent, title, cb, start=None):
 pick_video.keep = set()
 
 
+def pick_save_path(parent, title, name, start, cb):
+    """ ask where to save a file (name: what it is called at first); cb(path), or cb(None) when cancelled """
+    if hasattr(Gtk, "FileDialog"):
+        dlg = Gtk.FileDialog(title=title, modal=True, initial_name=name)
+        if start and os.path.isdir(start):
+            dlg.set_initial_folder(Gio.File.new_for_path(start))
+
+        def done(d, res):
+            try:
+                g = d.save_finish(res)
+            except GLib.Error:
+                g = None
+            cb(g.get_path() if g is not None else None)
+        dlg.save(parent, None, done)
+    else:
+        dlg = Gtk.FileChooserNative.new(title, parent, Gtk.FileChooserAction.SAVE, "Save", "Cancel")
+        dlg.set_current_name(name)
+        if start and os.path.isdir(start):
+            try:
+                dlg.set_current_folder(Gio.File.new_for_path(start))
+            except GLib.Error:
+                pass
+
+        def response(d, r):
+            g = d.get_file() if r == Gtk.ResponseType.ACCEPT else None
+            pick_video.keep.discard(d)
+            cb(g.get_path() if g is not None else None)
+        dlg.connect("response", response)
+        pick_video.keep.add(dlg)  # a native dialog must be kept alive while it is open
+        dlg.show()
+
+
 def pick_files(parent, title, kind, patterns, cb, start=None):
     """ ask for files of one kind (several at once); cb([paths]), cb([]) when cancelled """
     f = Gtk.FileFilter()
@@ -4179,6 +6360,692 @@ def message_dialog(parent, title, text, details=None, kind="error", buttons=None
     return win
 
 
+# ----- speech tools: their windows
+
+def form_window(parent, title, width=480):
+    """ a small window of settings: (window, the box its contents go in, the row its buttons go in);
+    Escape closes it """
+    win = Gtk.Window(title=title, modal=parent is not None, default_width=width, resizable=True)
+    if parent is not None:
+        win.set_transient_for(parent)
+    outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14, margin_top=18, margin_bottom=18,
+                    margin_start=18, margin_end=18)
+    body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, vexpand=True)
+    outer.append(body)
+    row = Gtk.Box(spacing=8, halign=Gtk.Align.END)
+    outer.append(row)
+    win.set_child(outer)
+    keys = Gtk.EventControllerKey()
+    keys.connect("key-pressed", lambda c, kv, kc, st: (win.close(), True)[1] if kv == Gdk.KEY_Escape else False)
+    win.add_controller(keys)
+    return win, body, row
+
+
+def form_button(row, text, cb, style=None):
+    b = Gtk.Button(label=text)
+    if style:
+        b.add_css_class(style)
+    b.connect("clicked", lambda *_: cb())
+    row.append(b)
+    return b
+
+
+def heading(text):
+    t = label(wrap=True)
+    t.set_markup("<b>{}</b>".format(GLib.markup_escape_text(text)))
+    return t
+
+
+def lines_settings(lines, speakers=True):
+    """ the widgets of the subtitle layout (DEFAULT_LINES): (a grid, a function giving the settings) """
+    g = Gtk.Grid(column_spacing=8, row_spacing=6)
+    chars = spin(16, 80, 1, value=lines["chars"], width=4)
+    count = spin(1, 3, 1, value=lines["lines"], width=4)
+    longest = spin(2, 12, 0.5, 1, value=lines["longest"], width=4)
+    shortest = spin(0.3, 3, 0.1, 1, value=lines["shortest"], width=4)
+    names = Gtk.CheckButton(label="Start each speaker's turn with their name", active=lines["speaker_names"],
+                            visible=speakers, tooltip_text="\"Speaker 1: …\" (Word fixes can rename them: "
+                                                           "Speaker 1 = Anna)")
+    for n, (text, w, tip) in enumerate((
+            ("Characters a line", chars, "The longest a line can be. Chinese, Japanese and Korean characters "
+                                         "count two."),
+            ("Lines at once", count, "How many lines a subtitle can have"),
+            ("Longest on screen", longest, "Seconds: a subtitle longer than this is split"),
+            ("Shortest on screen", shortest, "Seconds: a short subtitle stays up this long, unless the next "
+                                             "one comes first"))):
+        g.attach(label(text, tooltip_text=tip), 0, n, 1, 1)
+        w.set_tooltip_text(tip)
+        w.set_halign(Gtk.Align.START)
+        g.attach(w, 1, n, 1, 1)
+    g.attach(names, 0, 4, 2, 1)
+
+    def get():
+        return {"chars": int(chars.get_value()), "lines": int(count.get_value()),
+                "longest": round(longest.get_value(), 1), "shortest": round(shortest.get_value(), 1),
+                "speaker_names": names.get_active()}
+    return g, get
+
+
+def fixes_editor(fixes):
+    """ the word fixes, one a line ("wrong = right"), in an expander: (widget, a function giving them) """
+    exp = Gtk.Expander(label="Word fixes ({})".format(len(fixes)) if fixes else "Word fixes")
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+    box.append(label("Words the speech tools get wrong, as they should be: one a line, \"wrong = right\" "
+                     "(Jon = John). Made in every transcript and translation until the app closes.", css="hint", wrap=True,
+                     max_width_chars=50))
+    sw = Gtk.ScrolledWindow(min_content_height=90, max_content_height=200, propagate_natural_height=True)
+    tv = Gtk.TextView(monospace=True, wrap_mode=Gtk.WrapMode.WORD_CHAR)
+    tv.get_buffer().set_text(fixes_text(fixes))
+    sw.set_child(tv)
+    box.append(sw)
+    exp.set_child(box)
+
+    def get():
+        b = tv.get_buffer()
+        return parse_fixes(b.get_text(b.get_start_iter(), b.get_end_iter(), False))
+    return exp, get
+
+
+def downloads_note(downloads):
+    """ what will be downloaded first, or "" """
+    if not downloads:
+        return ""
+    return "First downloads {} to {}: {}.".format(
+        fmt_bytes(sum(n for _, n in downloads)), short_dir(speech_dir()),
+        "; ".join("{} ({})".format(what, fmt_bytes(n)) for what, n in downloads))
+
+
+def speech_languages():
+    """ the languages a speech model hears (and LANGUAGES names), by name """
+    named = {two for name, t, b, two in LANGUAGES if two}
+    return sorted(set(WHISPER_LANGS + SPEECH_LANGS) & named, key=short_language_name)
+
+
+def model_note(key, lang):
+    """ what to tell when the model picked doesn't hear the language picked, or "" """
+    used = model_for_language(key, lang)
+    if used == key:
+        return ""
+    return "{} doesn't hear {}: {} is used.".format(TRANSCRIBE_MODELS[key][1], short_language_name(lang),
+                                                     TRANSCRIBE_MODELS[used][1])
+
+
+def model_choices():
+    return [("{}: {} ({}){}".format(name, what, fmt_bytes(TRANSCRIBE_MODEL_BYTES[k]),
+                                    ", downloaded" if transcribe_model_ready(k) else ""), k)
+            for k, (repo, name, what) in TRANSCRIBE_MODELS.items()]
+
+
+def fetch_registry_then(widget, cb):
+    """ read the list of translation models in the background (if there is none yet), then cb() on the main
+    thread, unless widget is gone """
+    if translate_registry() is not None:
+        cb()
+        return
+
+    def work():
+        translate_registry(Job())
+        idle(lambda: widget.get_root() is not None and cb())
+    threading.Thread(target=work, daemon=True, name="translate-registry").start()
+
+
+def translate_target_names(src=None):
+    """ [(name, ISO 639-1)] of the languages there are translations into, by name (from src, or from
+    English when the source isn't known yet), or None while the list isn't known """
+    registry = translate_registry()
+    if registry is None:
+        return None
+    codes = translate_targets(registry, src) if src else translate_targets(registry)
+    return sorted(((short_language_name(c), c) for c in codes), key=lambda x: x[0])
+
+
+def transcribe_dialog(parent, clip, on_go):
+    """ the Transcribe window: how to make subtitles of what is said in the clip; on_go(request) """
+    st = speech_settings()
+    win, body, row = form_window(parent, "Add Subtitles with AI")
+    body.append(heading("Subtitles of what is said in {}".format(clip.name)))
+    g = Gtk.Grid(column_spacing=10, row_spacing=8)
+    body.append(g)
+    # the words: heard, or a script's
+    hear = Gtk.CheckButton(label="Recognize the speech", active=True)
+    use = Gtk.CheckButton(label="Time a script to it:")
+    use.set_group(hear)
+    script = [None]
+    script_btn = Gtk.Button(label="Choose…", tooltip_text="A .txt file of what is said (a paragraph or line a "
+                                                          "subtitle), or .srt subtitles whose times are wrong")
+    words_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+    words_box.append(hear)
+    sbox = Gtk.Box(spacing=6)
+    sbox.append(use)
+    sbox.append(script_btn)
+    words_box.append(sbox)
+    g.attach(label("Words", valign=Gtk.Align.START), 0, 0, 1, 1)
+    g.attach(words_box, 1, 0, 1, 1)
+
+    def picked(paths):
+        if paths:
+            script[0] = paths[0]
+            script_btn.set_label(os.path.basename(paths[0]))
+            use.set_active(True)
+        update()
+    script_btn.connect("clicked", lambda *_: pick_files(win, "Script", "Scripts (.txt, .srt)",
+                                                        ["*.txt", "*.TXT", "*.srt", "*.SRT", "*.Srt"], picked,
+                                                        start=os.path.dirname(clip.path)))
+    models = model_choices()
+    keys = [k for _, k in models]
+    model_dd = dropdown([t for t, _ in models], keys.index(st.get("model") if st.get("model") in keys
+                                                         else DEFAULT_TRANSCRIBE_MODEL))
+    g.attach(label("Model"), 0, 1, 1, 1)
+    g.attach(model_dd, 1, 1, 1, 1)
+    langs = [None] + speech_languages()
+    lang_dd = dropdown(["Detect it"] + [short_language_name(c) for c in langs[1:]],
+                       langs.index(st.get("language")) if st.get("language") in langs else 0)
+    lang_dd.set_list_factory(line_after_first_factory())
+    lang_dd.set_tooltip_text("The language spoken. Detected, it may be wrong in a short clip: pick it then. "
+                             "Transcribe 2 hears {} of these; Whisper the others.".format(len(SPEECH_LANGS)))
+    g.attach(label("Language"), 0, 2, 1, 1)
+    g.attach(lang_dd, 1, 2, 1, 1)
+    modes = ["verbatim", "clean"]
+    mode_dd = dropdown(["Everything said (with “uh”, repeats…)", "Clean (without “uh”, repeats…)"],
+                       modes.index(st.get("mode")) if st.get("mode") in modes else 0)
+    mode_tip = "Whisper leaves out most “uh”s and repeats on its own."
+    g.attach(label("Words kept"), 0, 3, 1, 1)
+    g.attach(mode_dd, 1, 3, 1, 1)
+    counts = [0, -1] + list(range(2, 9))
+    spk_dd = dropdown(["One speaker", "Auto-detect speakers"] + ["{} speakers".format(n) for n in range(2, 9)],
+                      1)  # (detected: how many speak is the video's, so the choice isn't kept)
+    spk_dd.set_tooltip_text("Who speaks: each speaker's turn starts a new subtitle, with their name if you "
+                            "like. Knowing how many speak helps.")
+    g.attach(label("Speakers"), 0, 4, 1, 1)
+    g.attach(spk_dd, 1, 4, 1, 1)
+    targets = [None]
+    tr_dd = dropdown(["Don't translate"])
+    tr_dd.set_tooltip_text("Also make subtitles in another language (with Mozilla's Firefox Translations "
+                           "models, on this computer)")
+    g.attach(label("Translate to"), 0, 5, 1, 1)
+    g.attach(tr_dd, 1, 5, 1, 1)
+
+    def fill_targets():
+        names = translate_target_names()
+        if names is None:
+            tr_dd.set_model(Gtk.StringList.new(["Don't translate", "(the list can't be read: offline?)"]))
+            del targets[1:]
+            return
+        targets[1:] = [c for _, c in names]
+        tr_dd.set_model(Gtk.StringList.new(["Don't translate"] + [n for n, _ in names]))
+        tr_dd.set_list_factory(line_after_first_factory())
+        tr_dd.set_selected(targets.index(st.get("translate")) if st.get("translate") in targets else 0)
+        update()
+    exp = Gtk.Expander(label="Lines")
+    lines_grid, get_lines = lines_settings(st["lines"])
+    lines_grid.set_margin_top(6)
+    exp.set_child(lines_grid)
+    body.append(exp)
+    fixes_w, get_fixes = fixes_editor(st["fixes"])
+    body.append(fixes_w)
+    note = label("", css="hint", wrap=True, max_width_chars=60)
+    body.append(note)
+    form_button(row, "Cancel", win.close)
+    go = form_button(row, "Transcribe", lambda: done(), "suggested-action")
+
+    def request():
+        sel = tr_dd.get_selected()
+        lang = langs[lang_dd.get_selected()]
+        return {"kind": "transcribe", "model": model_for_language(keys[model_dd.get_selected()], lang),
+                "language": lang,
+                "mode": modes[mode_dd.get_selected()], "speakers": counts[spk_dd.get_selected()],
+                "translate": targets[sel] if sel < len(targets) else None,
+                "script": script[0] if use.get_active() else None}
+
+    def update(*_):
+        req = request()
+        parts = ["transcribe"] + (["speakers"] if req["speakers"] else []) + (["translate"] if req["translate"] else [])
+        src = req["language"] or "en"
+        downloads = speech_downloads(parts, req["model"], [(src, req["translate"])] if req["translate"] else [],
+                                     translate_registry())
+        text = " ".join(t for t in (model_note(keys[model_dd.get_selected()], req["language"]),
+                                    downloads_note(downloads)) if t)
+        note.set_text(text)
+        note.set_visible(bool(text))
+        whisper = req["model"] == WHISPER_MODEL
+        mode_dd.set_sensitive(not whisper)
+        mode_dd.set_tooltip_text(mode_tip if whisper else None)
+        go.set_label("Download and Transcribe" if downloads else "Transcribe")
+        go.set_sensitive(not use.get_active() or script[0] is not None)
+    def lang_picked(*_):
+        # (a language Transcribe 2 doesn't hear: Whisper)
+        key = model_for_language(keys[model_dd.get_selected()], langs[lang_dd.get_selected()])
+        if key != keys[model_dd.get_selected()]:
+            model_dd.set_selected(keys.index(key))
+    lang_dd.connect("notify::selected", lang_picked)
+    lang_picked()
+    for w in (model_dd, lang_dd, spk_dd, tr_dd):
+        w.connect("notify::selected", update)
+    use.connect("toggled", update)
+
+    def done():
+        req = request()
+        save_speech_settings(lines=get_lines(), fixes=get_fixes(), model=keys[model_dd.get_selected()],
+                             language=req["language"],
+                             mode=req["mode"], translate=req["translate"])
+        win.close()
+        on_go(req)
+    update()
+    fetch_registry_then(tr_dd, fill_targets)
+    win.present()
+    return win
+
+
+def subtitle_source_language(sub):
+    """ the language (ISO 639-1) a subtitle file is in: as the speech tools made it, as it is marked, or told
+    from its text; "" when it isn't known """
+    path, lang, title, default = sub
+    meta = subtitle_meta(path)
+    src = (meta or {}).get("lang") or two_letter(lang)
+    if not src:
+        try:
+            src = guess_text_language(" ".join(c[2] for c in read_srt(path)))
+        except UserError:
+            src = ""
+    return src
+
+
+def translate_dialog(parent, clip, subs, on_go, first=0):
+    """ the Translate window: one of the clip's subtitle files (subs: [(path, lang, title, default)], from
+    subs[first]; a From list when there are several) translated into another language, English unless they
+    are in English """
+    win, body, row = form_window(parent, "Translate")
+    body.append(heading("Translate {}".format(os.path.basename(subs[0][0])) if len(subs) == 1
+                        else "Add a translation of these subtitles"))
+    g = Gtk.Grid(column_spacing=10, row_spacing=8)
+    body.append(g)
+    names = [(title or language_name(lang)) + (" (default)" if default else "") for path, lang, title, default in subs]
+    from_dd = dropdown(names, first)
+    if len(subs) > 1:
+        g.attach(label("From"), 0, 0, 1, 1)
+        g.attach(from_dd, 1, 0, 1, 1)
+    targets = []
+    dd = dropdown(["…"])
+    g.attach(label("Translate to"), 0, 1, 1, 1)
+    g.attach(dd, 1, 1, 1, 1)
+    about = label("", wrap=True, css="hint", max_width_chars=50)
+    body.append(about)
+    keep = label("", css="hint", wrap=True, max_width_chars=50)
+    body.append(keep)
+    note = label("", css="hint", wrap=True, max_width_chars=60)
+    body.append(note)
+    form_button(row, "Cancel", win.close)
+    go = form_button(row, "Translate", lambda: done(), "suggested-action")
+    go.set_sensitive(False)
+    st = speech_settings()
+    src = [""]
+
+    def source():
+        return subs[from_dd.get_selected()]
+
+    def fill(*_):
+        """ the languages there are translations into from the file picked, English first picked """
+        sub = source()
+        src[0] = subtitle_source_language(sub)
+        meta = subtitle_meta(sub[0])
+        del targets[:]
+        go.set_sensitive(False)
+        keep.set_visible(bool(src[0]))
+        note.set_visible(False)
+        if not src[0]:
+            about.set_text("Which language these subtitles are in isn't known. Pick it in the Subtitles tab first.")
+            dd.set_model(Gtk.StringList.new(["…"]))
+            return
+        about.set_text("From {}, with Mozilla's Firefox Translations models, on this computer{}.".format(
+            short_language_name(src[0]), "" if src[0] == "en" else " (through English)"))
+        keep.set_text("The translation keeps these subtitles' times." if not meta or meta.get("cues") or
+                      meta.get("edited") else "Its lines are laid out as for the transcript (Lay Out Lines…).")
+        names = translate_target_names(src[0])
+        if names is None:
+            dd.set_model(Gtk.StringList.new(["(the list of translations can't be read: offline?)"]))
+            return
+        if not names:
+            dd.set_model(Gtk.StringList.new(["(there are no translations from {})".format(
+                short_language_name(src[0]))]))
+            return
+        targets[:] = [c for _, c in names]
+        dd.set_model(Gtk.StringList.new([n for n, _ in names]))
+        prefer = next((c for c in ("en", st.get("translate")) if c in targets), targets[0])
+        dd.set_selected(targets.index(prefer))
+        go.set_sensitive(True)
+        update()
+
+    def update(*_):
+        if not targets:
+            return
+        dst = targets[dd.get_selected()]
+        downloads = speech_downloads(["translate"], None, [(src[0], dst)], translate_registry())
+        note.set_text(downloads_note(downloads))
+        note.set_visible(bool(downloads))
+        go.set_label("Download and Translate" if downloads else "Translate")
+    dd.connect("notify::selected", update)
+    from_dd.connect("notify::selected", fill)
+    fetch_registry_then(dd, fill)
+
+    def done():
+        if not targets:
+            return
+        dst = targets[dd.get_selected()]
+        save_speech_settings(translate=dst)
+        win.close()
+        path, lang, title, default = source()
+        on_go({"kind": "translate", "source": path, "lang": lang, "to": dst})
+    win.present()
+    return win
+
+
+def retime_dialog(parent, clip, sub, on_go):
+    """ the Time to the Speech window: retime a subtitle file by what is said """
+    path, lang, title, default = sub
+    st = speech_settings()
+    win, body, row = form_window(parent, "Time to the Speech")
+    body.append(heading("Time {} to what is said".format(os.path.basename(path))))
+    body.append(label("Each subtitle is moved to when its words are said, found by recognizing the speech. "
+                      "Its text stays as it is. Use it for subtitles that are out of step, or timed for "
+                      "another cut of the video.", wrap=True, css="hint", max_width_chars=50))
+    two = two_letter(lang)
+    if two not in speech_languages():
+        body.append(label("{} isn't one of the languages the speech models hear: the subtitles are timed by "
+                          "matching what they hear, which may not work.".format(language_name(lang))
+                          if lang != UNKNOWN_LANGUAGE else
+                          "Their language isn't known: the language spoken is detected.", wrap=True,
+                          max_width_chars=50))
+    g = Gtk.Grid(column_spacing=10, row_spacing=8)
+    body.append(g)
+    models = model_choices()
+    keys = [k for _, k in models]
+    pick = model_for_language(st.get("model") if st.get("model") in keys else DEFAULT_TRANSCRIBE_MODEL, two)
+    model_dd = dropdown([t for t, _ in models], keys.index(pick))
+    g.attach(label("Model"), 0, 0, 1, 1)
+    g.attach(model_dd, 1, 0, 1, 1)
+    note = label("", css="hint", wrap=True, max_width_chars=60)
+    body.append(note)
+    form_button(row, "Cancel", win.close)
+    go = form_button(row, "Time Them", lambda: done(), "suggested-action")
+
+    def update(*_):
+        key = keys[model_dd.get_selected()]
+        downloads = speech_downloads(["transcribe"], model_for_language(key, two))
+        text = " ".join(t for t in (model_note(key, two), downloads_note(downloads)) if t)
+        note.set_text(text)
+        note.set_visible(bool(text))
+        go.set_label("Download and Time Them" if downloads else "Time Them")
+    model_dd.connect("notify::selected", update)
+
+    def done():
+        save_speech_settings(model=keys[model_dd.get_selected()])
+        win.close()
+        on_go({"kind": "retime", "source": path, "lang": lang, "title": title, "default": default,
+               "model": keys[model_dd.get_selected()]})
+    update()
+    win.present()
+    return win
+
+
+def layout_dialog(parent, path, on_done):
+    """ the Lay Out Lines window: lay a transcript's or translation's lines out again """
+    meta = subtitle_meta(path)
+    st = speech_settings()
+    win, body, row = form_window(parent, "Lay Out Lines")
+    body.append(heading("Lay out the lines of {}".format(os.path.basename(path))))
+    if meta.get("cues"):
+        body.append(label("These subtitles keep the times of those they were made from: only the word fixes "
+                          "change them.", wrap=True, css="hint", max_width_chars=50))
+    grid, get_lines = lines_settings(meta.get("lines") or st["lines"], speakers=bool(meta.get("speakers")))
+    grid.set_visible(not meta.get("cues"))
+    body.append(grid)
+    fixes_w, get_fixes = fixes_editor(st["fixes"])
+    body.append(fixes_w)
+    if meta.get("edited"):
+        body.append(label("The changes you made to its text (Edit Text…) will be lost.", wrap=True,
+                          css="error-text", max_width_chars=50))
+    form_button(row, "Cancel", win.close)
+
+    def done():
+        lines, fixes = get_lines(), get_fixes()
+        save_speech_settings(lines=lines, fixes=fixes)
+        try:
+            make_speech_subtitles(path, meta, lines, fixes)
+        except (UserError, OSError) as e:
+            message_dialog(win, "The lines weren't laid out", str(e))
+            return
+        win.close()
+        on_done()
+    form_button(row, "Lay Out", done, "suggested-action")
+    win.present()
+    return win
+
+
+class SubtitleTextWindow:
+    """ the Edit Text window: a subtitle file as text (SubRip: number, times, lines), to change its words or
+    times, with find and replace. Saved, a file the speech tools made is changed; any other is copied to the
+    RAM folder of what is made first (its own file isn't changed): on_saved(the path saved to). With on_saved None, the View
+    Subtitles window: the same, to read (and find in) only, opened at the subtitle at the playhead. """
+    def __init__(self, parent, clip, path, on_saved, position=None):
+        self.clip, self.path, self.on_saved, self.position = clip, path, on_saved, position
+        editing = on_saved is not None
+        win, body, row = form_window(parent, "{}: {}".format("Edit Text" if editing else "View Subtitles",
+                                                             os.path.basename(path)), width=640)
+        win.set_default_size(640, 640)
+        self.win = win
+        bar = Gtk.Box(spacing=6)
+        self.find = Gtk.SearchEntry(placeholder_text="Find" if editing else "Find (Enter: the next one)",
+                                    hexpand=True)
+        bar.append(self.find)
+        if editing:
+            self.replace = Gtk.Entry(placeholder_text="Replace with", hexpand=True)
+            bar.append(self.replace)
+            rep = Gtk.Button(label="Replace All")
+            rep.connect("clicked", lambda *_: self._replace_all())
+            bar.append(rep)
+        body.append(bar)
+        if editing:
+            self.remember = Gtk.CheckButton(label="Also fix it in transcripts made until the app closes (a word fix)")
+            body.append(self.remember)
+        sw = Gtk.ScrolledWindow(vexpand=True, hexpand=True)
+        self.tv = Gtk.TextView(monospace=True, wrap_mode=Gtk.WrapMode.WORD_CHAR, left_margin=6, right_margin=6,
+                               top_margin=6, bottom_margin=6, editable=editing)
+        try:
+            with open(path, "rb") as f:
+                text = decode_text(f.read(SRT_MAX_BYTES))
+        except OSError as e:
+            text = ""
+            message_dialog(parent, "Can't read the subtitles", "{}: {}.".format(os.path.basename(path), e.strerror or e))
+        self.tv.get_buffer().set_text(text.replace("\r\n", "\n").replace("\r", "\n"))
+        sw.set_child(self.tv)
+        body.append(sw)
+        self.find.connect("activate", lambda *_: self._find_next())
+        self.status = label("", css="hint", hexpand=True, wrap=True)
+        row.set_halign(Gtk.Align.FILL)
+        row.append(self.status)
+        if position is not None:
+            form_button(row, "Go to Playhead", self._go_to_playhead)
+        if editing:
+            form_button(row, "Cancel", win.close)
+            form_button(row, "Save", self._save, "suggested-action")
+        else:
+            form_button(row, "Close", win.close, "suggested-action")
+        win.present()
+        if not editing and position is not None:
+            GLib.idle_add(lambda: (self._go_to_playhead(), False)[1])
+
+    def _text(self):
+        b = self.tv.get_buffer()
+        return b.get_text(b.get_start_iter(), b.get_end_iter(), False)
+
+    def _find_next(self):
+        needle = self.find.get_text()
+        if not needle:
+            return
+        b = self.tv.get_buffer()
+        start = b.get_iter_at_mark(b.get_insert())
+        found = start.forward_search(needle, Gtk.TextSearchFlags.CASE_INSENSITIVE, None) or \
+            b.get_start_iter().forward_search(needle, Gtk.TextSearchFlags.CASE_INSENSITIVE, None)
+        if found:
+            b.select_range(found[1], found[0])
+            self.tv.scroll_to_iter(found[0], 0.2, False, 0, 0)
+
+    def _replace_all(self):
+        wrong, right = self.find.get_text(), self.replace.get_text()
+        if not wrong:
+            return
+        text = self._text()
+        pattern = re.compile(r"(?<!\w){}(?!\w)".format(re.escape(wrong)) if re.match(r"\w", wrong)
+                             else re.escape(wrong), re.IGNORECASE)
+        # (only in the subtitles' text, not in their numbers and times)
+        lines, n = [], 0
+        for line in text.split("\n"):
+            if _SRT_TIMING.match(line) or line.strip().isdigit():
+                lines.append(line)
+            else:
+                line, k = pattern.subn(right, line)
+                lines.append(line)
+                n += k
+        self.tv.get_buffer().set_text("\n".join(lines))
+        self.status.set_text("{} replaced.".format(n) if n else "“{}” isn't in it.".format(wrong))
+        if n and self.remember.get_active():
+            st = speech_settings()
+            fixes = [f for f in st["fixes"] if f[0].lower() != wrong.lower()] + [(wrong, right)]
+            save_speech_settings(fixes=fixes)
+
+    def _go_to_playhead(self):
+        t = self.position()
+        b = self.tv.get_buffer()
+        text = self._text()
+        best, offset = None, 0
+        for line in text.split("\n"):
+            m = _SRT_TIMING.match(line)
+            if m:
+                g = m.groups()
+                s = _srt_secs(*g[:4])
+                if s <= t + 0.001:
+                    best = offset
+            offset += len(line) + 1
+        if best is not None:
+            it = b.get_iter_at_offset(best)
+            b.place_cursor(it)
+            self.tv.scroll_to_iter(it, 0.1, True, 0, 0.3)
+            self.tv.grab_focus()
+
+    def _save(self):
+        cues = parse_srt(self._text())
+        if not cues:
+            self.status.set_text("There are no subtitles in it: each needs its times "
+                                 "(00:00:01,000 --> 00:00:02,500) and its text.")
+            self.status.add_css_class("error-text")
+            return
+        path = self.path
+        if not is_made_subtitles(path):
+            path = new_subtitle_path(self.clip.path, "edited")
+        try:
+            write_srt(path, cues)
+            mark_subtitles_edited(path)
+        except OSError as e:
+            self.status.set_text("It couldn't be saved: {}.".format(e.strerror or e))
+            self.status.add_css_class("error-text")
+            return
+        self.win.close()
+        self.on_saved(path)
+
+
+class SubtitlesSideBySide:
+    """ the View Side by Side window: all of a clip's subtitle files at once, a column each, a row for each
+    time a line starts. The lines that start together (a translation's and its original's) are on one row, so
+    they scroll together. Find looks in every column; double-click a row (or Enter): the playhead goes there. """
+    def __init__(self, parent, clip, position, seek):
+        self.position, self.seek = position, seek
+        lists, titles, problems = [], [], []
+        for path, lang, title, default in clip.subtitles:
+            try:
+                lists.append(read_srt(path))
+            except UserError as e:
+                lists.append([])
+                problems.append(str(e))
+            titles.append((title or language_name(lang)) + (" (default)" if default else ""))
+        for j, t in enumerate(titles):  # (two of the same language: their files tell them apart)
+            if titles.count(t) > 1:
+                titles[j] = "{}: {}".format(t, os.path.basename(clip.subtitles[j][0]))
+        anchor = next((j for j, sub in enumerate(clip.subtitles) if sub[3]), 0)  # (the default's lines)
+        self.rows = align_cues(lists, anchor)
+        self.starts = [r[0] for r in self.rows]
+        win, body, row = form_window(parent, "Subtitles Side by Side: {}".format(clip.name),
+                                     width=min(1400, 220 + 380 * len(titles)))
+        win.set_default_size(min(1400, 220 + 380 * len(titles)), 700)
+        self.win = win
+        self.find = Gtk.SearchEntry(placeholder_text="Find in any of them (Enter: the next one)", hexpand=True)
+        self.find.connect("activate", lambda *_: self._find_next())
+        body.append(self.find)
+        self.sel = Gtk.SingleSelection(model=Gtk.StringList.new([str(i) for i in range(len(self.rows))]),
+                                       autoselect=False, can_unselect=True)
+        self.cv = Gtk.ColumnView(model=self.sel, show_row_separators=True, show_column_separators=True)
+        self.cv.connect("activate", lambda cv, pos: self.seek(self.rows[pos][0]))
+        self._column("Time", lambda r: GLib.markup_escape_text(fmt_time(r[0])), False)
+        for j, t in enumerate(titles):
+            self._column(t, lambda r, j=j: self._markup(r[1][j]), True)
+        sw = Gtk.ScrolledWindow(vexpand=True, hexpand=True)
+        sw.set_child(self.cv)
+        body.append(sw)
+        self.status = label("; ".join(problems) if problems else
+                            "Double-click a line to move the playhead there.", css="hint", hexpand=True, wrap=True)
+        row.set_halign(Gtk.Align.FILL)
+        row.append(self.status)
+        form_button(row, "Go to Playhead", self._go_to_playhead)
+        form_button(row, "Close", win.close, "suggested-action")
+        win.present()
+        GLib.idle_add(lambda: (self._go_to_playhead(), False)[1])
+
+    def _column(self, title, markup_of, expand):
+        f = Gtk.SignalListItemFactory()
+        f.connect("setup", lambda f, item: item.set_child(
+            label("", wrap=True, yalign=0.0, wrap_mode=Pango.WrapMode.WORD_CHAR, width_chars=8 if not expand else 16,
+                  max_width_chars=60, margin_top=2, margin_bottom=2, margin_start=4, margin_end=4)))
+        f.connect("bind", lambda f, item: item.get_child().set_markup(
+            markup_of(self.rows[int(item.get_item().get_string())])))
+        self.cv.append_column(Gtk.ColumnViewColumn(title=title, factory=f, expand=expand, resizable=True))
+
+    @staticmethod
+    def _markup(text):
+        if text is None:
+            return ""
+        markup = subtitle_markup(text)
+        try:
+            Pango.parse_markup(markup, -1, "\0")
+            return markup
+        except GLib.Error:  # (tags that don't pair up: the text without them)
+            return GLib.markup_escape_text(re.sub(r"<[^>]*>|\{\\[^}]*\}", "", text))
+
+    def _show_row(self, k):
+        if hasattr(self.cv, "scroll_to"):  # (GTK 4.12)
+            self.cv.scroll_to(k, None, Gtk.ListScrollFlags.SELECT | Gtk.ListScrollFlags.FOCUS, None)
+        else:
+            self.sel.set_selected(k)
+
+    def _go_to_playhead(self):
+        k = bisect.bisect_right(self.starts, self.position() + 0.001) - 1
+        if self.rows:
+            self._show_row(max(k, 0))
+
+    def _find_next(self):
+        needle = self.find.get_text().lower()
+        if not needle or not self.rows:
+            return
+        n = len(self.rows)
+        at = self.sel.get_selected()
+        at = -1 if at == Gtk.INVALID_LIST_POSITION else at
+        for d in range(1, n + 1):
+            k = (at + d) % n
+            if any(t is not None and needle in t.lower() for t in self.rows[k][1]):
+                self._show_row(k)
+                self.status.set_text("")
+                return
+        self.status.set_text("“{}” isn't in them.".format(self.find.get_text()))
+
+
 class ErrorCollector:
     """ shows unexpected exceptions in one dialog instead of a pile of them """
     def __init__(self, app):
@@ -4233,6 +7100,9 @@ class FrameView(Gtk.Widget):
         # following an object: () -> None, or the box around it in the frame shown, (x0, y0, x1, y1, kind) in
         # source pixels, kind "mark" (marked by hand), "tracked", or "lost" (where it was last seen)
         self.track_at = None
+        # subtitles: () -> the line to show over the picture now (SubRip text, with <i>, <b>, <u>), or None
+        self.subtitle_at = None
+        self._sub_layout = None  # (text, width, font size, the Pango layout)
         self.marking = False  # a drag draws a box around the object to follow (on_mark(x0, y0, x1, y1))
         self.on_mark = None
         self.mark_drag = None  # while drawing it: {"x0", "y0": where the press was (widget), "box": source px}
@@ -4667,6 +7537,10 @@ class FrameView(Gtk.Widget):
             self._draw_image(snap, R(ox, oy, iw, ih))
             snap.pop()
         self._draw_track(snap, L, R(ox, oy, iw, ih))
+        if self.crop:
+            self._draw_subtitle(snap, x0, y0, x1 - x0, y1 - y0)
+        else:
+            self._draw_subtitle(snap, ox, oy, iw, ih)
         self.output_caption = None
         if self.crop and self.output_size:
             self._draw_output_frame(snap, x0, y0, x1, y1)
@@ -4694,6 +7568,52 @@ class FrameView(Gtk.Widget):
         focus = self._focus_point(L)
         if focus:
             self._draw_loupe(snap, L, *focus)
+
+    # subtitles as mpv shows them by default: a sans-serif font 38 high, a black outline 3 wide, 22 above the
+    # bottom, all of a picture 720 high (and in step with its height), centered, wrapped to its width
+    SUB_FONT, SUB_BORDER, SUB_MARGIN = 38 / 720, 3 / 720, 22 / 720
+    _SUB_RING = [(math.cos(a * math.pi / 8), math.sin(a * math.pi / 8)) for a in range(16)]
+
+    def _draw_subtitle(self, snap, x, y, w, h):
+        """ the line at the playhead (subtitle_at) over the picture kept (x, y, w, h in the widget) """
+        text = self.subtitle_at() if self.subtitle_at is not None else None
+        if not text or w < 40 or h < 40:
+            return
+        size = max(6.0, h * self.SUB_FONT)
+        border, margin = max(1.0, h * self.SUB_BORDER), h * self.SUB_MARGIN
+        width = int(w - 2 * max(margin, size / 2))
+        key = (text, width, round(size, 1))
+        if self._sub_layout is None or self._sub_layout[0] != key:
+            layout = self.create_pango_layout(None)
+            font = Pango.FontDescription.from_string("Sans")
+            font.set_absolute_size(size * Pango.SCALE)
+            layout.set_font_description(font)
+            layout.set_width(max(1, width) * Pango.SCALE)
+            layout.set_wrap(Pango.WrapMode.WORD_CHAR)
+            layout.set_alignment(Pango.Alignment.CENTER)
+            markup = subtitle_markup(text)
+            try:
+                Pango.parse_markup(markup, -1, "\0")
+                layout.set_markup(markup, -1)
+            except GLib.Error:  # (tags that don't pair up: the text without them)
+                layout.set_text(re.sub(r"<[^>]*>|\{\\[^}]*\}", "", text), -1)
+            self._sub_layout = (key, layout)
+        layout = self._sub_layout[1]
+        lw, lh = layout.get_pixel_size()
+        # (a centered layout's lines are placed within its width)
+        left, top = x + (w - width) / 2, y + h - margin - lh
+        snap.push_clip(R(x, y, w, h))
+        black, white = C("black"), C("white")
+        for dx, dy in self._SUB_RING:
+            snap.save()
+            snap.translate(Graphene.Point().init(left + dx * border, top + dy * border))
+            snap.append_layout(layout, black)
+            snap.restore()
+        snap.save()
+        snap.translate(Graphene.Point().init(left, top))
+        snap.append_layout(layout, white)
+        snap.restore()
+        snap.pop()
 
     TRACK_COLOURS = {"mark": "#ffd400", "tracked": "#57e389", "lost": "#ff6b6b"}
 
@@ -4860,6 +7780,8 @@ class Timeline(Gtk.Widget):
     CUT = 30    # px: the band a part cut off an end is squeezed into
     GRAB = 2 * HANDLE + 12  # px: the narrowest the scrubber gets: on a handle it still has 6 px each side to grab
     ZOOM_MS = 250  # how long the timeline takes to zoom to a changed trim
+    SUB_LANE = 5  # px: the height of a subtitle file's lane along its bottom (Subtitles tab)
+    SUB_LANES = 4  # the most lanes shown
 
     def __init__(self, on_seek, on_preview, on_trim):
         super().__init__()
@@ -4887,6 +7809,8 @@ class Timeline(Gtk.Widget):
         self.marks = []  # split points to show on it: [(time, "auto" or "manual")]; or the marks of an object
                          # followed, "track"
         self.lost = []  # where the object followed was lost: [(start, end)], red along its bottom
+        self.subs = []  # in the Subtitles tab: each subtitle file's (name, lines [(start, end, text)]), each in a
+                        # lane of its colour (SUBTITLE_COLOURS) along its bottom
         self.followers = []  # widgets drawn on its scale (the Split tab's graph): redrawn with it
         self.connect("unmap", lambda *_: self._zoom_done(quiet=True))
         drag = Gtk.GestureDrag()
@@ -5121,7 +8045,21 @@ class Timeline(Gtk.Widget):
         self._update_preview()
         self.queue_draw()
 
+    def _sub_lane_at(self, y):
+        """ the subtitle file whose lane is at height y, or None """
+        lanes = self.subs[:self.SUB_LANES]
+        top = self.get_height() - 2 - len(lanes) * self.SUB_LANE
+        i = int((y - top) // self.SUB_LANE) if y >= top else -1
+        return lanes[i] if 0 <= i < len(lanes) else None
+
     def _tooltip(self, widget, x, y, keyboard, tooltip):
+        lane = self._sub_lane_at(y) if self.handle_drag is None else None
+        if lane is not None:
+            name, cues = lane
+            t = self._t(x)
+            line = next((text for s, e, text in cues if s <= t < e), None)
+            tooltip.set_text(name + ("\n" + plain_subtitle(line) if line else ": nothing here"))
+            return True
         for x0, x1, secs, end in self._cut_bands():
             if x0 <= x <= x1 and self.handle_drag is None:
                 tooltip.set_text("{} cut off the {}, squeezed into this band. Drag the {} handle into it to "
@@ -5219,6 +8157,7 @@ class Timeline(Gtk.Widget):
             if t1 > a and t0 < b:
                 lx0, lx1 = self._x_in(L, max(t0, a)), self._x_in(L, min(t1, b))
                 snap.append_color(C("#ff6b6b"), R(lx0, H - 6, max(2.0, lx1 - lx0), 4))
+        self._draw_sub_lanes(snap, L, x_in, x_out, H)
         colours = {"manual": "#4fd1ff", "track": "#57e389"}
         for t, kind in self.marks:  # split points (in the Split tab), or the object's marks (Stabilize)
             if a <= t < b:
@@ -5251,6 +8190,36 @@ class Timeline(Gtk.Widget):
             snap.append_color(colour, R(gx, gy, gw, gh))
             for i in (-1, 1):  # two ridges on the grip
                 snap.append_color(C("rgba(0,0,0,0.5)"), R(gx + gw / 2 + i * 1.5 - 0.5, gy + 5, 1, gh - 10))
+
+    def _draw_sub_lanes(self, snap, L, x_in, x_out, H):
+        """ each subtitle file's lines in the kept part: a bar for each in its lane, with a line where it starts
+        (lines less than a pixel apart are drawn as one bar) """
+        lanes = self.subs[:self.SUB_LANES]
+        if not lanes or x_out <= x_in:
+            return
+        a, b = L[0], L[1]
+        top = H - 2 - len(lanes) * self.SUB_LANE
+        snap.append_color(C("rgba(0,0,0,0.8)"), R(x_in, top - 1, x_out - x_in, len(lanes) * self.SUB_LANE + 1))
+        for i, (name, cues) in enumerate(lanes):
+            colour = SUBTITLE_COLOURS[i % len(SUBTITLE_COLOURS)]
+            fill, edge = C(colour + "c0"), C(colour)
+            y, h = top + i * self.SUB_LANE, self.SUB_LANE - 1
+            run, last_edge = None, -9.0
+            for s, e, text in cues:
+                if e <= a or s >= b:
+                    continue
+                x0, x1 = self._x_in(L, max(s, a)), self._x_in(L, min(e, b))
+                if run is not None and x0 <= run[1] + 1:
+                    run[1] = max(run[1], x1)
+                else:
+                    if run is not None:
+                        snap.append_color(fill, R(run[0], y, max(1.0, run[1] - run[0]), h))
+                    run = [x0, x1]
+                if s >= a and x0 - last_edge >= 3:  # (its start, where there is room to see it)
+                    snap.append_color(edge, R(x0, y, 1, h))
+                    last_edge = x0
+            if run is not None:
+                snap.append_color(fill, R(run[0], y, max(1.0, run[1] - run[0]), h))
 
     def _draw_cut_band(self, snap, x0, x1, H, secs, end):
         """ a band standing for a part cut off the start or end: diagonal stripes, a zigzag where it meets
@@ -5958,9 +8927,7 @@ class Player:
             view = self.ed.view
             if view.paintable is m:
                 view.set_paintable(None)
-                if self.clip.thumb_fits() and view.texture is None:
-                    view.set_texture(self.clip.thumb)
-                elif not self.ed.stills.is_current():
+                if not self.ed.stills.is_current():
                     view.set_blank(True)  # the still from before it played, of another time now
             self.media = self.media_path = None
         self.pending = None
@@ -6239,7 +9206,8 @@ class ClipEditor(Gtk.Box):
     Subtitles tab has the clip's subtitle files. The Trim section is in every tab. """
     STRIP_COUNT = STRIP_COUNT
 
-    def __init__(self, main, clip):
+    def __init__(self, main, clip, carry=None):
+        """ carry: what the panel of this clip that this one replaces was showing (picture()) """
         super().__init__(orientation=Gtk.Orientation.VERTICAL, hexpand=True, vexpand=True)
         self.main, self.clip, self.app = main, clip, main.app
         self.caps = self.app.caps
@@ -6270,6 +9238,7 @@ class ClipEditor(Gtk.Box):
         self.banner = label("", css="vc-banner warning", wrap=True, visible=False)
         left.append(self.banner)
         self.view = FrameView()
+        self.view.subtitle_at = self._subtitle_now
         self.view.set_source(clip.vw, clip.vh, clip.vsar)
         self.view.paintable_orient = clip.orient
         self.view.paintable_natural = (clip.width * float(clip.sar), clip.height)
@@ -6342,7 +9311,14 @@ class ClipEditor(Gtk.Box):
         self.set_focusable(True)
         clip.listen(self._on_clip_event)
 
-        if clip.thumb_fits():  # until the frame at the playhead comes
+        # until the frame at the playhead comes: the one the panel this replaces had (so rebuilding it
+        # doesn't flash), or a picture's thumbnail. Not a video's: it is of another time (a little way in),
+        # and showing it, then the frame here, would flash; the checkerboard says the frame is on its way
+        if carry is not None and carry[1][0] == self.stills.source() \
+                and abs(carry[2] - self.position) <= self.stills._half_frame():
+            self.view.set_texture(carry[0])
+            self.stills.shown, self.stills.shown_pos = carry[1], carry[2]
+        elif clip.is_image and clip.thumb_fits():
             self.view.set_texture(clip.thumb)
         self._sync_from_clip()
         self._request_strip()
@@ -6429,6 +9405,7 @@ class ClipEditor(Gtk.Box):
         self.view.editable = not split
         self._sync_from_clip()
         self._update_track_marks()
+        self._update_subtitle_lanes()
 
     def _build_controls(self):
         row = Gtk.Box(spacing=4)
@@ -6710,6 +9687,11 @@ class ClipEditor(Gtk.Box):
         self.follow_box.append(self.marks_list)
         self.follow_hint = label("", css="hint", wrap=True, selectable=True, max_width_chars=20, visible=False)
         self.follow_box.append(self.follow_hint)
+        self.opencv_btn = Gtk.Button(label="Download OpenCV", visible=False, halign=Gtk.Align.START,
+                                     tooltip_text="Download OpenCV for Python (about 90 MB) into the folder of the "
+                                     "downloaded tools, {}: nothing to install yourself".format(short_dir(speech_dir())))
+        self.opencv_btn.connect("clicked", lambda *_: self.app.download_opencv())
+        self.follow_box.append(self.opencv_btn)
         box.append(self.follow_box)
         g = self._grid(box)
         g.set_margin_top(6)
@@ -6795,15 +9777,50 @@ class ClipEditor(Gtk.Box):
             "until they pick another. Where a clip has no subtitles in a language, its track shows nothing.\n\n"
             "The language is guessed from the file's name (Film.en.srt, Film_French.srt). Give two files "
             "of one language different names to keep them apart (\"English\" and \"English SDH\"); files with "
-            "the same language and name, in different clips or the same one, are one track."))
+            "the same language and name, in different clips or the same one, are one track.\n\n"
+            "Add Subtitles with AI makes subtitles of what is said, on this computer: Cohere Transcribe 2 "
+            "recognizes the speech (OpenAI's Whisper, in the languages Transcribe 2 doesn't hear), and Mozilla's Firefox Translations models translate it (both are added; the "
+            "translation is the default). A file's ⋯ menu edits its text, "
+            "lays its lines out again, translates it, or times it to the speech. The tools are downloaded to {} the "
+            "first time. What they make is kept in memory only, until the app closes: export the video, or use "
+            "a file's Save As…, to keep it.".format(short_dir(speech_dir()))))
         self.subs_list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         box.append(self.subs_list)
-        add = Gtk.Button(label="Add Subtitles…", halign=Gtk.Align.START, margin_top=6,
-                         tooltip_text="Add subtitle files (.srt) for this video")
+        # the speech tools at work: what they do, how far, Cancel; or why they failed
+        self.speech_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, margin_top=6, visible=False)
+        self.speech_label = label("", wrap=True, max_width_chars=20)
+        self.speech_bar = Gtk.ProgressBar()
+        speech_row = Gtk.Box(spacing=6)
+        self.speech_details = Gtk.Button(label="Details", visible=False)
+        self.speech_details.connect("clicked", lambda *_: self._speech_error_details())
+        self.speech_cancel = Gtk.Button(label="Cancel")
+        self.speech_cancel.connect("clicked", lambda *_: self.app.cancel_speech(self.clip))
+        speech_row.append(self.speech_details)
+        speech_row.append(self.speech_cancel)
+        for w in (self.speech_label, self.speech_bar, speech_row):
+            self.speech_box.append(w)
+        box.append(self.speech_box)
+        buttons = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin_top=6)
+        add = Gtk.Button(label="Add Subtitles from File…", tooltip_text="Add subtitle files (.srt) for this video")
         add.connect("clicked", lambda *_: self._pick_subtitles())
-        box.append(add)
+        buttons.append(add)
+        self.transcribe_btn = Gtk.Button(label="Add Subtitles with AI…", tooltip_text="Make subtitles of what is "
+                                         "said in it with a speech model (and translate them), on this computer")
+        self.transcribe_btn.connect("clicked", lambda *_: self._transcribe())
+        buttons.append(self.transcribe_btn)
+        self.translate_btn = Gtk.Button(label="Add Translation…", visible=False,
+                                        tooltip_text="Translate these subtitles into another language (with "
+                                        "Mozilla's Firefox Translations models, on this computer)")
+        self.translate_btn.connect("clicked", lambda *_: self._add_translation())
+        buttons.append(self.translate_btn)
+        self.side_by_side_btn = Gtk.Button(label="View Side by Side…", tooltip_text="Read all these subtitles "
+                                           "at once, a column each, the lines that start together side by side")
+        self.side_by_side_btn.connect("clicked", lambda *_: self._view_side_by_side())
+        buttons.append(self.side_by_side_btn)
+        box.append(buttons)
         self.sub_rows = []  # for each of clip.subtitles: (its info label, the label with its line at the playhead)
         self._show_subtitles()
+        self._update_speech_status()
         return self._side_page(box)
 
     def _show_subtitles(self):
@@ -6815,6 +9832,10 @@ class ClipEditor(Gtk.Box):
             self.subs_list.remove(child)
             child = nxt
         self.sub_rows = []
+        if getattr(self, "side_by_side_btn", None) is not None:
+            self.side_by_side_btn.set_sensitive(len(c.subtitles) > 1)
+        if getattr(self, "translate_btn", None) is not None:
+            self.translate_btn.set_visible(bool(c.subtitles))  # (once there are some, in any language)
         if not c.subtitles:
             self.subs_list.append(label("No subtitles. Add .srt files, in one language or several.", css="hint",
                                         wrap=True, max_width_chars=20))
@@ -6822,10 +9843,16 @@ class ClipEditor(Gtk.Box):
             if i:
                 self.subs_list.append(Gtk.Separator(margin_top=4, margin_bottom=4))
             head = Gtk.Box(spacing=6)
+            if i < Timeline.SUB_LANES:  # (its colour on the timeline)
+                head.append(colour_swatch(SUBTITLE_COLOURS[i % len(SUBTITLE_COLOURS)],
+                                          "Its lines are marked in this colour along the bottom of the timeline"))
             name = label(ellipsize=Pango.EllipsizeMode.MIDDLE, hexpand=True, tooltip_text=path)
             name.set_markup("<b>{}</b>".format(GLib.markup_escape_text(os.path.basename(path))))
             head.append(name)
-            head.append(icon_button("list-remove-symbolic", "Remove these subtitles",
+            head.append(icon_button("system-search-symbolic", "View these subtitles",
+                                    lambda i=i: self._view_subtitles(i)))
+            head.append(self._subtitle_menu(i))
+            head.append(icon_button("window-close-symbolic", "Remove these subtitles",
                                     lambda i=i: self._remove_subtitles(i)))
             self.subs_list.append(head)
             g = self._grid(self.subs_list)
@@ -6853,10 +9880,38 @@ class ClipEditor(Gtk.Box):
             self.sub_rows.append((info, now))
         self._refresh_subtitles()
 
+    def _subtitle_now(self):
+        """ the line of the clip's default subtitles at the playhead (as a player shows them), or None """
+        c = self.clip
+        if c.is_image or c.removed:
+            return None
+        sub = next((sub for sub in c.subtitles if sub[3]), None)
+        if sub is None:
+            return None
+        try:
+            cues = read_srt(sub[0])
+        except UserError:
+            return None
+        key = (sub[0], id(cues), c.trim_in, c.trim_out)
+        if getattr(self, "_sub_cues", (None,))[0] != key:
+            kept = clip_cues(c, cues)
+            self._sub_cues = (key, kept, [s for s, e, text in kept])
+        key, kept, starts = self._sub_cues
+        t = self.position - (c.trim_in or 0.0)
+        k = bisect.bisect_right(starts, t) - 1
+        # (cues can overlap: the latest one started that hasn't ended)
+        while k >= 0 and k >= bisect.bisect_right(starts, t) - 8:
+            if kept[k][0] <= t < kept[k][1]:
+                return kept[k][2]
+            k -= 1
+        return None
+
     def _refresh_subtitles(self):
         """ how many lines each subtitle file has (in the kept part), and the line it shows at the playhead;
         the summary in the Edit tab """
         c = self.clip
+        self.view.queue_draw()  # (the line over the picture)
+        self._update_subtitle_lanes()
         if c.is_image or self.subs_summary is None:
             return
         self.subs_summary.set_text(", ".join(subtitle_names(c)) or "None")
@@ -6879,8 +9934,157 @@ class ClipEditor(Gtk.Box):
                 now.set_markup("<i>{}</i>".format("Nothing at the playhead"))
                 now.add_css_class("hint")
             else:
-                now.set_text(re.sub(r"<[^>]*>|\{\\[^}]*\}", "", line))  # (without its styling tags)
+                now.set_text(plain_subtitle(line))
                 now.remove_css_class("hint")
+
+    def _update_subtitle_lanes(self):
+        """ the timeline shows each subtitle file's lines, in the Subtitles tab (made again only when a file,
+        its name or which is the default changes: this is called as the playhead moves) """
+        c = self.clip
+        files = []
+        if self.tab == "subtitles" and not c.is_image:
+            for path, lang, title, default in c.subtitles[:Timeline.SUB_LANES]:
+                try:
+                    cues = read_srt(path)  # (kept from the last time, unless the file changed)
+                except UserError:
+                    cues = []
+                files.append(((title or language_name(lang)) + (" (default)" if default else ""), cues))
+        key = [(name, id(cues)) for name, cues in files]
+        if key != getattr(self, "_lanes_key", None):
+            self._lanes_key = key
+            self.timeline.update(subs=files)
+
+    def _subtitle_menu(self, i):
+        """ the ⋯ menu of a subtitle file: Edit Text, Lay Out Lines (of a transcript or translation),
+        Translate, Time to the Speech, and Save As… (one made here) or Show in Folder """
+        path = self.clip.subtitles[i][0]
+        meta = subtitle_meta(path)
+        pop = Gtk.Popover()
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        items = [("Edit Text…", "Change its words or times", self._edit_subtitle_text)]
+        if meta is not None and not meta.get("keep_text"):
+            items.append(("Lay Out Lines…", "Lay its lines out again (line length, lines on screen…), and make "
+                          "the word fixes", self._layout_subtitles))
+        items.append(("Translate…", "Make subtitles in another language from these", self._translate_subtitles))
+        if self.clip.audio_index is not None:
+            items.append(("Time to the Speech…", "Move each subtitle to when its words are said",
+                          self._retime_subtitles))
+        if is_made_subtitles(path):  # (in RAM until the app closes: a copy can be kept)
+            items.append(("Save As…", "Keep a copy of these subtitles (.srt): what is made here is only kept until "
+                          "the app closes", self._save_subtitles_as))
+        else:
+            items.append(("Show in Folder", "Show the file in the file manager",
+                          lambda i: show_in_folder(self.clip.subtitles[i][0], self.get_root())))
+        for text, tip, fn in items:
+            b = Gtk.Button(label=text, tooltip_text=tip, css_classes=["flat"])
+            b.get_child().set_xalign(0.0)
+            b.connect("clicked", lambda _b, fn=fn: (pop.popdown(), fn(i)))
+            box.append(b)
+        pop.set_child(box)
+        mb = Gtk.MenuButton(icon_name="view-more-symbolic", tooltip_text="More", css_classes=["flat"],
+                            valign=Gtk.Align.CENTER)
+        mb.set_popover(pop)
+        return mb
+
+    # ----- the speech tools
+
+    def _speech_busy(self):
+        if self.clip.speech_job is not None:
+            message_dialog(self.get_root(), "The speech tools are busy",
+                           "Wait for them to finish with this clip, or cancel what they are doing.", kind="info")
+            return True
+        return False
+
+    def _transcribe(self):
+        if self._speech_busy():
+            return
+        transcribe_dialog(self.get_root(), self.clip, lambda req: self.app.start_speech(self.clip, req))
+
+    def _translate_subtitles(self, i):
+        if not self._speech_busy():
+            translate_dialog(self.get_root(), self.clip, [self.clip.subtitles[i]],
+                             lambda req: self.app.start_speech(self.clip, req))
+
+    def _add_translation(self):
+        """ Add Translation: of any of the clip's subtitle files (the default ones first) """
+        subs = list(self.clip.subtitles)
+        if subs and not self._speech_busy():
+            first = next((k for k, sub in enumerate(subs) if sub[3]), 0)
+            translate_dialog(self.get_root(), self.clip, subs, lambda req: self.app.start_speech(self.clip, req),
+                             first)
+
+    def _retime_subtitles(self, i):
+        if not self._speech_busy():
+            retime_dialog(self.get_root(), self.clip, self.clip.subtitles[i],
+                          lambda req: self.app.start_speech(self.clip, req))
+
+    def _layout_subtitles(self, i):
+        path = self.clip.subtitles[i][0]
+        layout_dialog(self.get_root(), path, lambda: (self._refresh_subtitles(), self.clip.emit(ClipEvent.EDIT)))
+
+    def _view_subtitles(self, i):
+        SubtitleTextWindow(self.get_root(), self.clip, self.clip.subtitles[i][0], None, position=lambda: self.position)
+
+    def _save_subtitles_as(self, i):
+        path, lang = self.clip.subtitles[i][:2]
+        stem = os.path.splitext(os.path.basename(self.clip.path))[0]
+        name = "{}.{}.srt".format(stem, two_letter(lang) or lang) if lang != UNKNOWN_LANGUAGE else stem + ".srt"
+
+        def chosen(dest):
+            if not dest:
+                return
+            try:
+                shutil.copyfile(path, dest)
+            except OSError as e:
+                message_dialog(self.get_root(), "The subtitles weren't saved",
+                               "{}: {}.".format(os.path.basename(dest), e.strerror or e))
+        pick_save_path(self.get_root(), "Save Subtitles As", name, os.path.dirname(self.clip.path), chosen)
+
+    def _view_side_by_side(self):
+        SubtitlesSideBySide(self.get_root(), self.clip, lambda: self.position, self.seek)
+
+    def _edit_subtitle_text(self, i):
+        c = self.clip
+        path = c.subtitles[i][0]
+
+        def saved(new):
+            if c.removed:
+                return
+            k = next((k for k, sub in enumerate(c.subtitles) if sub[0] == path), None)
+            if k is not None and new != path:
+                old = c.subtitles[k]
+                c.subtitles = c.subtitles[:k] + ((new,) + tuple(old[1:]),) + c.subtitles[k + 1:]
+            self._show_subtitles()
+            c.emit(ClipEvent.EDIT)
+        SubtitleTextWindow(self.get_root(), c, path, saved, position=lambda: self.position)
+
+    def _update_speech_status(self):
+        c = self.clip
+        if c.is_image or not hasattr(self, "speech_box"):
+            return
+        working, failed = c.speech_state == 'working', c.speech_state == 'error'
+        self.speech_box.set_visible(working or failed)
+        self.transcribe_btn.set_sensitive(not working and c.audio_index is not None)
+        self.translate_btn.set_sensitive(not working)
+        if c.audio_index is None:
+            self.transcribe_btn.set_tooltip_text("This video has no sound.")
+        self.speech_bar.set_visible(working)
+        self.speech_cancel.set_label("Cancel" if working else "Dismiss")
+        self.speech_details.set_visible(failed and bool(c.speech_error and c.speech_error.details))
+        if working:
+            self.speech_label.remove_css_class("error-text")
+            # (what is being done, how far; then which device does it, when the speech worker says: _w_with_note)
+            step, _, note = (c.speech_text or "Working…").partition("\t")
+            self.speech_label.set_text("{} {:.0%}".format(step, c.speech_progress) + ("\n" + note if note else ""))
+            self.speech_bar.set_fraction(c.speech_progress)
+        elif failed:
+            self.speech_label.add_css_class("error-text")
+            self.speech_label.set_text(str(c.speech_error))
+
+    def _speech_error_details(self):
+        e = self.clip.speech_error
+        if e is not None:
+            message_dialog(self.get_root(), "The speech tools failed", str(e), e.details)
 
     def _pick_subtitles(self):
         pick_files(self.get_root(), "Add Subtitles", "Subtitles (.srt)", ["*.srt", "*.SRT", "*.Srt"],
@@ -7087,9 +10291,19 @@ class ClipEditor(Gtk.Box):
         marks = track_marks(c)
         bar = None
         hint = ""
-        if problem:
+        dl = self.app.opencv
+        if problem and dl is not None and dl['job'] is not None:
+            text = summary = "Downloading OpenCV… {}%".format(int(dl['fraction'] * 100))
+            bar, hint = dl['fraction'], dl['text'] or ""
+        elif problem:
             text, hint = problem.split("\n", 1) if "\n" in problem else (problem, "")
             summary = "Following an object isn't available: see the Stabilize tab."
+            if self.caps.can_download_opencv():
+                hint = "Download OpenCV gets it, once (about 90 MB, kept in {} with the other downloaded tools)." \
+                       "{}".format(short_dir(speech_dir()), " " + hint.replace("To fix this, install it",
+                                                                                 "Or install it yourself", 1) if hint else "")
+                if dl is not None and dl['error'] is not None:
+                    hint = "Downloading it failed: {}\n\n{}".format(dl['error'], hint)
         elif self.marking:
             text = "Drag a box around the object on the picture (Esc: stop marking)."
             summary = text
@@ -7125,6 +10339,9 @@ class ClipEditor(Gtk.Box):
             self.stab_bar.set_fraction(bar)
         self.follow_hint.set_text(hint)
         self.follow_hint.set_visible(bool(hint))
+        downloading = dl is not None and dl['job'] is not None
+        self.opencv_btn.set_visible(bool(problem) and self.caps.can_download_opencv() and not downloading)
+        self.opencv_btn.set_label("Try Again" if dl is not None and dl['error'] is not None else "Download OpenCV")
         self.stab_summary.set_text(summary)
         msg = None
         if self.stab_shown() and c.stab_on and self._stab_moves() is None and not problem:
@@ -7138,6 +10355,11 @@ class ClipEditor(Gtk.Box):
         self.stab_message = msg
 
     def _on_clip_event(self, clip, what):
+        if what is ClipEvent.SPEECH:
+            self._update_speech_status()
+            if clip.speech_state != 'working' and hasattr(self, "subs_list"):
+                self._show_subtitles()
+            return
         if what is ClipEvent.STRIP:
             self.timeline.update(strip=clip.strip)
         elif what is ClipEvent.STAB:
@@ -7153,10 +10375,10 @@ class ClipEditor(Gtk.Box):
             elif self.stab_shown() and clip.proxy_state == 'ready':
                 self.player.release()
                 self.stills.request(force=True)
-        elif (what is ClipEvent.THUMB and self.view.texture is None and self.view.paintable is None
-              and not self.view.shown_any and clip.thumb_fits()):
-            # only while nothing has been shown yet: later, the view is empty only for a moment (playing
-            # stops, say), and a thumbnail made meanwhile (after a trim) would stand in for the frame there
+        elif (what is ClipEvent.THUMB and clip.is_image and self.view.texture is None
+              and self.view.paintable is None and not self.view.shown_any and clip.thumb_fits()):
+            # only a picture's (a video's is of another time than the playhead's), and only while nothing
+            # has been shown yet: later, the view is empty only for a moment
             self.view.set_texture(clip.thumb)
 
     def _changed(self):
@@ -8129,6 +11351,14 @@ class ClipEditor(Gtk.Box):
     def pause(self):
         self.player.pause()
 
+    def picture(self):
+        """ the still in the view, when it is the frame at the playhead: (texture, StillFrames.shown,
+        its time), for a panel that replaces this one to show until it has its own; else None """
+        v, st = self.view, self.stills
+        if v.paintable is not None or v.texture is None or v.blank or st.shown is None or not st.is_current():
+            return None
+        return v.texture, st.shown, st.shown_pos
+
     def dispose(self):
         """ when another clip is shown instead: stop playback and background work for this panel """
         self.clip.edit_position = self.position
@@ -8593,7 +11823,7 @@ class MainWindow(Gtk.ApplicationWindow):
         g.attach(self.fps_entry, 5, 1, 1, 1)
 
         g.attach(label("Codec"), 0, 2, 1, 1)
-        codec = Gtk.Box(spacing=8)
+        codec = Gtk.Box(spacing=6)
         self.codec_btn = Gtk.MenuButton(label=VIDEO_CODECS[DEFAULT_CODEC][0],
                                         tooltip_text="How the video is compressed. Opening this menu tests which "
                                         "hardware encoders (graphics cards) work on this computer.")
@@ -8601,23 +11831,21 @@ class MainWindow(Gtk.ApplicationWindow):
         self.codec_pop.connect("show", lambda *_: self._codec_menu_opened())
         self.codec_btn.set_popover(self.codec_pop)
         codec.append(self.codec_btn)
-        self.codec_note = label("", css="hint", hexpand=True, ellipsize=Pango.EllipsizeMode.END)
-        codec.append(self.codec_note)
-        g.attach(codec, 1, 2, 6, 1)
-
-        g.attach(label("Quality"), 0, 3, 1, 1)
         self.crf_spin = spin(0, 51, 1, value=20, width=4)
         self.crf_spin.set_tooltip_text("Lower is better quality and bigger files (18–23 is typical). It is x264's "
                                        "CRF; the other codecs use their closest setting.")
-        q = Gtk.Box(spacing=6)
-        q.append(self.crf_spin)
-        q.append(label("lower = better, bigger", css="hint"))
-        g.attach(q, 1, 3, 2, 1)
-        g.attach(label("Mute output", xalign=1.0), 4, 3, 1, 1)
+        codec.append(label("Quality", margin_start=12))
+        codec.append(self.crf_spin)
+        codec.append(label("lower = better, bigger", css="hint"))
+        g.attach(codec, 1, 2, 3, 1)
+        g.attach(label("Mute output", xalign=1.0), 4, 2, 1, 1)
         self.mute_switch = Gtk.Switch(halign=Gtk.Align.START, valign=Gtk.Align.CENTER,
                                       tooltip_text="Make a video with no sound track")
         self.mute_switch.connect("notify::active", lambda *_: self._mute_all_changed())
-        g.attach(self.mute_switch, 5, 3, 1, 1)
+        g.attach(self.mute_switch, 5, 2, 1, 1)
+        # (what the codec chosen means here, when there is something to say: below them)
+        self.codec_note = label("", css="hint", hexpand=True, ellipsize=Pango.EllipsizeMode.END, visible=False)
+        g.attach(self.codec_note, 1, 3, 6, 1)
 
         # only shown when there are HDR clips
         self.hdr_label = label("HDR")
@@ -8782,6 +12010,7 @@ class MainWindow(Gtk.ApplicationWindow):
                 note = "HDR is kept, so the video is encoded with {} ({}).".format(ENCODER_NAMES[plan['encoder']],
                                                                                  plan['encoder'])
         self.codec_note.set_text(note)
+        self.codec_note.set_visible(bool(note))
         self.codec_note.set_tooltip_text(note or None)
         if self.render_job is None:
             self.crf_spin.set_sensitive(not (key == COPY_CODEC and ok))
@@ -9042,6 +12271,7 @@ class MainWindow(Gtk.ApplicationWindow):
         c.drop_strip()
         st = self.split_states.pop(c.id, None)
         self.app.cancel_stab(c)
+        self.app.cancel_speech(c)
         self.app.drop_proxy(c)
         if self.panel is not None and self.panel.clip is c:
             self.show_panel(None)
@@ -9343,12 +12573,15 @@ class MainWindow(Gtk.ApplicationWindow):
 
     def show_panel(self, clip):
         """ show the clip's crop / trim / stabilize panel (or a note when there's nothing to edit) """
+        carry = None
         if self.panel is not None:
+            if self.panel.clip is clip:  # (built again: what ffmpeg can do is known now, say)
+                carry = self.panel.picture()
             self.panel.dispose()
             self.panel_box.remove(self.panel)
             self.panel = None
         if clip is not None and clip.state == 'ok':
-            self.panel = ClipEditor(self, clip)
+            self.panel = ClipEditor(self, clip, carry)
             self.panel_box.append(self.panel)
             self.panel_stack.set_visible_child_name("panel")
             return
@@ -11669,6 +14902,7 @@ class App(BaseApp):
         self.caps_known = threading.Event()
         self.light = JobQueue("light", max(2, min(8, (os.cpu_count() or 2))))
         self.heavy = JobQueue("heavy", 2)
+        self.opencv = None  # downloading OpenCV (download_opencv): {'job', 'fraction', 'text', 'error'}
         self.window = None
 
     def do_startup(self):
@@ -11679,6 +14913,11 @@ class App(BaseApp):
         load_css(provider, CSS)
         Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), provider,
                                                   Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        # the file dialogs don't add what is opened or saved to the desktop's list of recent files: nothing
+        # of the videos is left behind once the app closes
+        settings = Gtk.Settings.get_default()
+        if settings is not None and settings.find_property("gtk-recent-files-enabled") is not None:
+            settings.set_property("gtk-recent-files-enabled", False)
         # quit cleanly (stopping ffmpeg, removing temporary files) when asked to by a signal too
         for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, lambda: (self.quit(), False)[1])
@@ -11898,6 +15137,111 @@ class App(BaseApp):
             c.stab_state = 'off'
         if c.proxy_state == 'rendering':
             c.proxy_state = 'none'
+
+    # ----- the speech tools' work (transcribing, translating…), one request at a time for a clip
+
+    def start_speech(self, c, req):
+        """ do a speech request (run_speech_request) for the clip in the background; what it makes is added to
+        its subtitles (or replaces the file it was made from) """
+        if c.speech_job is not None or c.removed:
+            return
+        c.speech_state, c.speech_progress, c.speech_text, c.speech_error = 'working', 0.0, "Waiting…", None
+        caps = self.caps
+        others = tuple(c.subtitles)
+
+        def progress(job, f, text):
+            if c.speech_job is job:
+                c.speech_progress = f
+                if text:
+                    c.speech_text = text
+                c.emit(ClipEvent.SPEECH)
+
+        def work(job):
+            try:
+                made = run_speech_request(job, c, caps, req, lambda f, text: idle(progress, job, f, text), others)
+                idle(done, job, made, None)
+            except UserError as e:
+                idle(done, job, getattr(e, "made", None), e)  # (what was made before it failed is added)
+            except OSError as e:
+                idle(done, job, None, UserError(str(e.strerror or e)))
+
+        def done(job, made, err):
+            if c.speech_job is not job:
+                return
+            c.speech_job = None
+            if err is not None:
+                c.speech_state, c.speech_error = 'error', err
+                log("the speech tools failed for", c.path, err, err.details or "")
+            else:
+                c.speech_state = 'off'
+            if made and not c.removed:
+                subs = list(c.subtitles)
+                for entry, replaces in made:
+                    at = next((i for i, sub in enumerate(subs) if sub[0] == replaces), None) if replaces else None
+                    if at is not None:
+                        subs[at] = entry
+                    else:
+                        path, lang, title, default = entry
+                        subs.append((path, lang, title, default or not subs))  # (else the first a clip gets)
+                # (one default at a time: a new file made the default, such as a translation, is the one)
+                new_default = [e[0] for e, replaces in made if e[3] and replaces is None]
+                if new_default:
+                    subs = [sub[:3] + (sub[0] == new_default[-1],) for sub in subs]
+                c.subtitles = tuple(subs)
+                c.emit(ClipEvent.EDIT)
+            c.emit(ClipEvent.SPEECH)
+        c.speech_job = self.heavy.submit(work, 1, name="speech")
+        c.emit(ClipEvent.SPEECH)
+
+    def download_opencv(self):
+        """ download OpenCV for Python into the tools' environment (setup_speech), to follow an object with
+        when this Python has none; the panel shows how far it is (self.opencv), and is built again once it works """
+        if self.opencv is not None and self.opencv['job'] is not None:
+            return
+        caps = self.caps
+
+        def work(job):
+            try:
+                setup_speech(job, ["opencv"], progress=lambda f, text: idle(changed, job, f, text))
+                caps.check_tracker(job)
+                err = None if caps.tracker else UserError(caps.tracker_problem or "it doesn't work")
+            except UserError as e:
+                err = e
+            except OSError as e:
+                err = UserError(str(e.strerror or e))
+            idle(done, job, err)
+
+        def changed(job, f, text):
+            if self.opencv is not None and self.opencv['job'] is job:
+                self.opencv['fraction'] = max(0.0, min(1.0, f))
+                if text:
+                    self.opencv['text'] = text
+                self._opencv_changed()
+
+        def done(job, err):
+            if self.opencv is None or self.opencv['job'] is not job:
+                return
+            self.opencv = None if err is None else {'job': None, 'fraction': 0.0, 'text': "", 'error': err}
+            if err is not None:
+                log("OpenCV wasn't downloaded:", err, err.details or "")
+                self._opencv_changed()
+            elif self.window is not None:
+                self.window.tracker_ready()  # (the panels are built again, now able to follow)
+        self.opencv = {'job': None, 'fraction': 0.0, 'text': "Getting OpenCV…", 'error': None}
+        self.opencv['job'] = self.heavy.submit(work, 1, name="opencv")
+        self._opencv_changed()
+
+    def _opencv_changed(self):
+        panel = self.window.panel if self.window is not None else None
+        if panel is not None and getattr(panel, "opencv_btn", None) is not None and panel.clip.stab['mode'] == 'follow':
+            panel._update_follow_status()
+
+    def cancel_speech(self, c):
+        if c.speech_job is not None:
+            c.speech_job.cancel()
+            c.speech_job = None
+        c.speech_state = 'off'
+        c.emit(ClipEvent.SPEECH)
 
     def request_proxy(self, c):
         """ make the stabilized preview of the clip (after the analysis, if needed): with vid.stab, how to move

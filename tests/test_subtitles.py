@@ -78,7 +78,11 @@ for name, want in (("Film.en.srt", "eng"), ("Film.eng.srt", "eng"), ("Film_Frenc
                    ("Film - English.srt", "eng"), ("Film (French).srt", "fra"), ("Film [EN].srt", "eng"),
                    ("Film-German.srt", "deu"), ("Film - English SDH.srt", "eng"), ("Film {es}.srt", "spa"),
                    ("Film.srt", "und"), ("Paris in Spring.srt", "und"), ("Is it on.srt", "und"),
-                   ("Film.sdh.srt", "und"), ("My.Holiday.Video.srt", "und"), ("Film.xx.srt", "und")):
+                   ("Film.sdh.srt", "und"), ("My.Holiday.Video.srt", "und"), ("Film.xx.srt", "und"),
+                   ("Film.ru.srt", "rus"), ("Film.uk.srt", "ukr"), ("Film.hy.srt", "hye"), ("Film.Armenian.srt", "hye"),
+                   # (codes that are English words too, likely at the end of a video's name)
+                   ("Trip to the sun.srt", "und"), ("Me in my hat.srt", "und"), ("Cats.so.srt", "und"),
+                   ("Ready as.srt", "und")):
     got = vc.guess_language("/somewhere/" + name)
     assert got == want, (name, got, want)
 # Matroska marks a language with its ISO 639-2/B code
@@ -225,6 +229,27 @@ assert args[args.index("-disposition:s:0") + 1] == "default" and ("-default_mode
 old = vc.Caps()
 old.encoders, old.mkv_default_mode = caps.encoders, False
 assert "-default_mode" not in vc.subtitle_args(old, [("x.srt", "eng", "English", True)])
+
+# a copy's number after the language (as the speech tools number them)
+assert vc.guess_language("talk.en.15.srt") == "eng" and vc.guess_language("Film.fr.2.srt") == "fra"
+assert vc.guess_language("Film 2.srt") == vc.UNKNOWN_LANGUAGE
+
+# a line's markup over the preview: italic, bold and underlined kept, other tags left out, the rest as text
+assert vc.subtitle_markup("<i>Hello</i> & <B>bye</B>") == "<i>Hello</i> &amp; <b>bye</b>"
+assert vc.subtitle_markup('<font color="#ff0000">red</font> {\\an8}top < 3') == "red top &lt; 3"
+assert vc.subtitle_markup("< u >under</u>") == "<u>under</u>"
+
+# side by side: a row for each of the anchor's lines, with the others' lines that overlap it most (several
+# joined), whatever their own times; a line overlapping none of the anchor's has a row of its own
+en = [(1.0, 3.0, "One"), (3.0, 6.0, "Two"), (10.0, 11.0, "Three")]
+fr = [(1.2, 2.9, "Un"), (3.1, 4.0, "Deux a"), (4.0, 5.5, "Deux b"), (7.0, 8.0, "Seul")]
+assert vc.align_cues([en, fr]) == [(1.0, ["One", "Un"]), (3.0, ["Two", "Deux a\nDeux b"]),
+                                   (7.0, [None, "Seul"]), (10.0, ["Three", None])], vc.align_cues([en, fr])
+# (the one it overlaps most: 2.5..4.5 is mostly in Two)
+assert vc.align_cues([en, [(2.5, 4.5, "x")]])[:2] == [(1.0, ["One", None]), (3.0, ["Two", "x"])]
+# anchored on the second file: its lines have the rows
+assert vc.align_cues([en, fr], anchor=1)[1:3] == [(3.1, [None, "Deux a"]), (4.0, ["Two", "Deux b"])]
+assert vc.align_cues([[], []]) == []
 
 shutil.rmtree(WORK)
 print("subtitles: OK")

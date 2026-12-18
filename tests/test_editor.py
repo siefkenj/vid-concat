@@ -2,12 +2,15 @@
 frames with GStreamer's sound, and GStreamer on trial beside them. Only what can be seen is checked (the
 playhead, the play button, the picture, the ffmpeg processes left), so the code behind it can change.
 Run under a display (xvfb-run). """
+import json
 import math
 import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
+import traceback
 
 import vctest
 
@@ -226,6 +229,32 @@ def on_trial():
     yield from wait(lambda: not playing(p), 6, "the end of the clip")
     assert p.position >= p.clip.duration - 0.2, ("stopped before the end", p.position)
     yield from no_frame_play_left(SHORT)
+
+
+def no_flash_when_rebuilt():
+    """ a video's panel shows no stand-in of another time while the frame at the playhead comes (its
+    thumbnail is of a frame a little way in): the checkerboard, then that frame. Built again (once what
+    ffmpeg can do is known, say), the panel goes on showing the frame it had, rather than starting over """
+    p = panel_for(SHORT)
+    fresh(p)
+    yield from stopped_still(p)
+    p.player.release()  # (a paused GStreamer picture isn't one to carry: a still of ffmpeg's is)
+    p.stills.request(force=True)
+    yield from wait(lambda: p.view.paintable is None and p.view.texture is not None and not p.view.blank
+                    and p.stills.is_current(), 5, "a still of the playhead's frame")
+    tex, win = p.view.texture, app.window
+    assert tex is not None and p.clip.thumb is not None and tex is not p.clip.thumb
+    win.show_panel(p.clip)
+    q = win.panel
+    assert q is not p and q.view.texture is tex and q.stills.is_current(), (q.view.texture, tex)
+    yield from sleep(0.5)
+    assert q.view.texture is tex and not q.view.blank  # (the same frame, so it isn't fetched again)
+    win.show_panel(None)  # (shown afresh: nothing to carry)
+    win.show_panel(q.clip)
+    r = win.panel
+    assert r.view.texture is None, "a video's thumbnail stood in for the frame at the playhead"
+    yield from stopped_still(r)
+    assert r.view.texture is not q.clip.thumb
 
 
 def another_clip_while_playing():
@@ -460,14 +489,26 @@ def subtitles_tab():
         assert p.subs_summary.get_text() == "English, French", p.subs_summary.get_text()
         yield from wait(lambda: "subtitles: English, French" in row.badge_list(), 3, "the row's badge")
         p.seek(1.5)
-        yield from sleep(0.1)
+        yield from stopped_still(p)  # (the line is drawn over the picture: there is none until the frame comes)
         (en_info, en_now), (fr_info, fr_now) = p.sub_rows
         assert en_now.get_text() == "Hello there" and fr_now.get_text() == "Bonjour", \
             (en_now.get_text(), fr_now.get_text())
         assert en_info.get_text() == "2 lines", en_info.get_text()
+        # over the picture too, as a player shows the default subtitles: white, outlined, at the bottom
+        assert p._subtitle_now() == "<i>Hello</i> there", p._subtitle_now()
+        if can_render():
+            shown = drawn(p)
+            hook, p.view.subtitle_at = p.view.subtitle_at, None
+            try:
+                bare = drawn(p)
+            finally:
+                p.view.subtitle_at = hook
+            changed = [i for i in range(160 * 120) if abs(shown[i] - bare[i]) > 40]
+            assert len(changed) > 30 and all(i // 160 >= 100 for i in changed), (len(changed), sorted(changed)[:5])
         p.seek(3.0)
         yield from sleep(0.1)
         assert en_now.get_text() == "Nothing at the playhead", en_now.get_text()
+        assert p._subtitle_now() is None  # (nor over the picture)
         p._set_trim(0.5, 3.5)  # (the second line is cut off)
         assert en_info.get_text() == "2 lines, 1 in the kept part", en_info.get_text()
         # the language and the track's name
@@ -475,20 +516,94 @@ def subtitles_tab():
         # English is the list's first item (a quick pick, then a line, then every language)
         assert dd.get_selected() == 0 and dd.get_model().get_string(0) == "English" and dd.get_list_factory()
         assert dd.get_model().get_string(1) == "Unknown language" and p.SUB_LANGS.count("eng") == 2
-        # the Add Subtitles button is below the files
-        add = p.subs_list.get_next_sibling()
-        assert isinstance(add, vc.Gtk.Button) and add.get_label() == "Add Subtitles…", add
+        # the Add Subtitles and Transcribe buttons are below the files (and what the speech tools are doing)
+        assert p.subs_list.get_next_sibling() is p.speech_box and not p.speech_box.get_visible()
+        buttons = p.speech_box.get_next_sibling()  # (one above the other)
+        assert [b.get_label() for b in children(buttons)] == ["Add Subtitles from File…", "Add Subtitles with AI…",
+                                                              "Add Translation…", "View Side by Side…"]
+        assert p.translate_btn.get_visible()  # (once there are subtitles)
+        assert p.side_by_side_btn.get_sensitive()  # (two files)
+        assert buttons.get_orientation() == vc.Gtk.Orientation.VERTICAL
         dd.set_selected(p.SUB_LANGS.index("deu"))
         assert p.clip.subtitles[0] == (en, "deu", "", True), p.clip.subtitles
         entry = find_widget(p.subs_list, lambda w: isinstance(w, vc.Gtk.Entry))
         assert entry.get_placeholder_text() == "German"
         entry.set_text("Commentary")
         assert p.clip.subtitles[0] == (en, "deu", "Commentary", True) and p.subs_summary.get_text() == "Commentary, French"
-        # removed
+        # the timeline marks each file's lines in a lane of its own colour (a swatch of it beside the file's name);
+        # over a lane, its name and line are told
+        tl = p.timeline
+        assert [(n, len(cues)) for n, cues in tl.subs] == [("Commentary (default)", 2), ("French", 1)], tl.subs
+        assert len([w for w in descendants(p.subs_list) if isinstance(w, vc.Gtk.DrawingArea)]) == 2
+        W, H = tl.get_width(), tl.get_height()
+        top = H - 2 - 2 * tl.SUB_LANE
+        assert tl._sub_lane_at(top + 1)[0] == "Commentary (default)" and tl._sub_lane_at(top + tl.SUB_LANE + 1)[0] == \
+            "French" and tl._sub_lane_at(top - 2) is None
+        p.seek(3.3)  # (the scrubber away from what is looked at)
+        yield from sleep(0.1)
+        if can_render():
+            W, H, rgb = timeline_rgb(tl)
+            lanes, tl.subs = tl.subs, []
+            try:
+                W, H, bare = timeline_rgb(tl)
+            finally:
+                tl.subs = lanes
+            at = lambda img, t, y: tuple(img[(y * W + int(tl._x(t))) * 3:(y * W + int(tl._x(t))) * 3 + 3])
+            line, gap, french = at(rgb, 1.5, top + 1), at(rgb, 2.6, top + 1), at(rgb, 1.5, top + tl.SUB_LANE + 1)
+            assert line[2] > line[0] + 60 and line[2] > 150, line  # (blue: the first file's colour)
+            # (nothing said: the lane's dark backing over the filmstrip)
+            assert all(g <= b * 0.25 + 8 for g, b in zip(gap, at(bare, 2.6, top + 1))), (gap, at(bare, 2.6, top + 1))
+            assert french[0] > 120 and french[2] > 150 and french[1] < french[2] - 30, french  # (purple)
+        p.set_tab("edit")
+        assert tl.subs == []  # (only in the Subtitles tab)
+        p.set_tab("subtitles")
+        assert len(tl.subs) == 2
+        # viewed: its text, to read only, at the subtitle at the playhead
+        p.seek(1.5)
+        yield from sleep(0.1)
+        find_widget(p.subs_list, lambda w: isinstance(w, vc.Gtk.Button) and
+                    w.get_icon_name() == "system-search-symbolic").emit("clicked")
+        yield from wait(lambda: window_titled("View Subtitles: a.en.srt"), 3, "the View Subtitles window")
+        win = window_titled("View Subtitles: a.en.srt")
+        tv = find_widget(win, lambda w: isinstance(w, vc.Gtk.TextView))
+        labels = [w.get_label() for w in descendants(win) if isinstance(w, vc.Gtk.Button) and w.get_label()]
+        assert not tv.get_editable() and labels == ["Go to Playhead", "Close"], labels
+        b = tv.get_buffer()
+        yield from wait(lambda: b.get_iter_at_mark(b.get_insert()).get_line() == 1, 2, "the playhead's subtitle")
+        win.close()
+        yield from wait(lambda: window_titled("View Subtitles") is None, 3, "the View Subtitles window closed")
+        # every file side by side, a column each, a row for each of the default's lines with the others' lines
+        # that overlap it; at the playhead's line; Find looks in them all; a double-click moves the playhead
+        p.side_by_side_btn.emit("clicked")
+        yield from wait(lambda: window_titled("Subtitles Side by Side"), 3, "the Side by Side window")
+        win = window_titled("Subtitles Side by Side")
+        cv = find_widget(win, lambda w: isinstance(w, vc.Gtk.ColumnView))
+        cols = cv.get_columns()
+        assert [cols.get_item(i).get_title() for i in range(cols.get_n_items())] == \
+            ["Time", "Commentary (default)", "French"]
+        sel = cv.get_model()
+        assert sel.get_n_items() == 2
+        yield from wait(lambda: sel.get_selected() == 0, 2, "the playhead's line selected")
+        texts = [w.get_label() for w in descendants(cv) if isinstance(w, vc.Gtk.Label) and w.get_label()]
+        assert "<i>Hello</i> there" in texts and "Bonjour" in texts and "0:01.00" in texts, texts
+        search = find_widget(win, lambda w: isinstance(w, vc.Gtk.SearchEntry))
+        search.set_text("bye")
+        search.emit("activate")
+        assert sel.get_selected() == 1
+        search.set_text("nowhere")
+        search.emit("activate")
+        assert sel.get_selected() == 1 and "isn't in them" in find_widget(
+            win, lambda w: isinstance(w, vc.Gtk.Label) and "isn't in them" in w.get_label()).get_label()
+        cv.emit("activate", 0)
+        assert abs(p.position - 1.0) < 1e-6, p.position
+        win.close()
+        yield from wait(lambda: window_titled("Subtitles Side by Side") is None, 3, "the window closed")
+        # removed (its × button)
         remove = find_widget(p.subs_list, lambda w: isinstance(w, vc.Gtk.Button) and
-                             w.get_icon_name() == "list-remove-symbolic")
+                             w.get_icon_name() == "window-close-symbolic")
         remove.emit("clicked")
         assert p.clip.subtitles == ((fr, "fra", "", False),) and len(p.sub_rows) == 1, p.clip.subtitles
+        assert not p.side_by_side_btn.get_sensitive()  # (one file: nothing to put beside it)
         p.set_tab("edit")
         assert p.trim_box.get_parent() is p.trim_home and p.subs_summary.get_text() == "French"
     finally:
@@ -497,6 +612,225 @@ def subtitles_tab():
         p.set_tab("edit")
         p.clear_trim()
         shutil.rmtree(work, ignore_errors=True)
+
+
+def window_titled(prefix):
+    tops = vc.Gtk.Window.get_toplevels()
+    for i in range(tops.get_n_items()):
+        w = tops.get_item(i)
+        if w.get_visible() and (w.get_title() or "").startswith(prefix):
+            return w
+    return None
+
+
+def button_labelled(widget, text):
+    return find_widget(widget, lambda w: isinstance(w, vc.Gtk.Button) and w.get_label() == text)
+
+
+def speech_tools():
+    """ the Subtitles tab's speech tools (the tools themselves stand in: test_speech.py tests them): Transcribe
+    opens its window (what will be downloaded first, speakers detected, the languages there are translations
+    into), then what they are doing shows below the files, with Cancel; what they make is added (a transcript and
+    its translation, the translation the default). A
+    file's ⋯ menu: Edit Text (find and replace, saved, marked edited), Lay Out Lines, Translate, Time to the
+    Speech, Save As… (made here, it is only in RAM); each opens its window. When they fail, why shows, with Details and Dismiss (and what
+    was made before is added); cancelled, it is as before. """
+    p = panel_for(SHORT)
+    fresh(p)
+    registry = {"baseUrl": "http://127.0.0.1:9/", "models": {
+        "en-fr": [{"releaseStatus": "Release", "files": {"model": {"path": "m", "uncompressedSize": 17 * 2**20}}}],
+        "en-de": [{"releaseStatus": "Release Desktop", "files": {"model": {"path": "m"}}}],
+        "fr-en": [{"releaseStatus": "Release", "files": {"model": {"path": "m"}}}]}}
+    os.makedirs(vc.speech_dir("models", "translate"), exist_ok=True)
+    vc.save_speech_settings(speakers=0, mode="verbatim")  # (as an earlier version kept them: speakers not told apart)
+    with open(vc.speech_dir("models", "translate", "models.json"), "w") as f:
+        json.dump(registry, f)  # (kept and fresh: not read from the network)
+    gate, outcome, asked = threading.Event(), {}, []
+    meta = {"version": 1, "kind": "speech", "lang": "en", "speakers": False,
+            "words": [["Hello", 0.5, 0.9], ["there.", 0.9, 1.3], ["Bye.", 3.0, 3.5]]}
+
+    def stand_in(job, clip, caps, req, progress, others=()):
+        asked.append(req)
+        progress(0.25, "Transcribing…")
+        gate.wait(20)
+        job.check()
+        if outcome.get("error"):  # (a translation failing: the transcript made before it is added)
+            e = vc.UserError("No speech was heard.", "what the worker said")
+            kept = vc.new_subtitle_path(clip.path, "en")
+            vc.make_speech_subtitles(kept, meta)
+            e.made = [((kept, "eng", "", False), None)]
+            outcome["kept"] = kept
+            raise e
+        path = vc.new_subtitle_path(clip.path, "en")
+        vc.make_speech_subtitles(path, meta)
+        out = [((path, "eng", "", False), None)]
+        if req.get("translate"):
+            tpath = vc.new_subtitle_path(clip.path, "fr")
+            vc.make_speech_subtitles(tpath, dict(meta, lang="fr"))
+            out.append(((tpath, "fra", "", True), None))
+        progress(1.0, "Done")
+        return out
+    real = vc.run_speech_request
+    vc.run_speech_request = stand_in
+    made = translated = kept = None
+    try:
+        p.set_tab("subtitles")
+        assert p.transcribe_btn.get_sensitive() and not p.speech_box.get_visible()
+        p.transcribe_btn.emit("clicked")
+        yield from wait(lambda: window_titled("Add Subtitles with AI"), 3, "the Add Subtitles with AI window")
+        win = window_titled("Add Subtitles with AI")
+        go = button_labelled(win, "Download and Transcribe")  # (nothing is downloaded yet)
+        assert go is not None, [w.get_label() for w in descendants(win) if isinstance(w, vc.Gtk.Button)]
+        assert find_widget(win, lambda w: isinstance(w, vc.Gtk.Label) and "First downloads" in w.get_text() and
+                           w.get_visible())
+        dds = [w for w in descendants(win) if isinstance(w, vc.Gtk.DropDown)]
+        # (the speakers: detected, whatever was chosen before; how many speak is the video's)
+        assert dds[-2].get_model().get_string(dds[-2].get_selected()) == "Auto-detect speakers"
+        tr = dds[-1]
+        names = [tr.get_model().get_string(i) for i in range(tr.get_model().get_n_items())]
+        # (into English too: the language spoken is detected)
+        assert names == ["Don't translate", "English", "French", "German"], names
+        # a language Transcribe 2 doesn't hear picks Whisper; Transcribe 2 picked anyway, Whisper is used
+        strings = lambda dd: [dd.get_model().get_string(i) for i in range(dd.get_model().get_n_items())]
+        model_dd, lang_dd, mode_dd = dds[0], dds[1], dds[2]
+        langs = strings(lang_dd)
+        assert langs[0] == "Detect it" and "Russian" in langs and len(langs) == len(set(langs)), langs
+        assert strings(model_dd)[2].startswith("Whisper large-v3 turbo: many more languages"), strings(model_dd)
+        # (Transcribe 2 first, the default; then Nano)
+        assert strings(model_dd)[0].startswith("Transcribe 2: most accurate") and \
+            strings(model_dd)[1].startswith("Transcribe 2 Nano: faster"), strings(model_dd)
+        assert model_dd.get_selected() == 0 and mode_dd.get_sensitive()
+        lang_dd.set_selected(langs.index("Russian"))
+        assert model_dd.get_selected() == 2 and not mode_dd.get_sensitive()
+        note = lambda: " ".join(w.get_text() for w in descendants(win)
+                                if isinstance(w, vc.Gtk.Label) and w.get_visible() and "First downloads" in w.get_text())
+        assert "Whisper large-v3 turbo speech model" in note() and "doesn't hear" not in note(), note()
+        model_dd.set_selected(0)
+        assert "Transcribe 2 doesn't hear Russian: Whisper large-v3 turbo is used." in note(), note()
+        assert not mode_dd.get_sensitive()
+        lang_dd.set_selected(0)
+        assert model_dd.get_selected() == 0 and mode_dd.get_sensitive() and "Whisper" not in note(), note()
+        tr.set_selected(2)
+        go.emit("clicked")
+        yield from wait(lambda: p.speech_box.get_visible() and "25%" in p.speech_label.get_text(), 5,
+                        "the speech tools at work")
+        assert window_titled("Add Subtitles with AI") is None and asked[-1]["kind"] == "transcribe" and asked[-1]["translate"] == "fr"
+        assert p.speech_label.get_text() == "Transcribing… 25%" and p.speech_cancel.get_label() == "Cancel"
+        # (which device does it, when the worker says: on a line of its own, under how far it is)
+        text = p.clip.speech_text
+        p.clip.speech_text = "Transcribing…\tUsing CPU (for GPU 2.4 GB is needed but only 2.1 GB is available)"
+        p._update_speech_status()
+        assert p.speech_label.get_text() == \
+            "Transcribing… 25%\nUsing CPU (for GPU 2.4 GB is needed but only 2.1 GB is available)", p.speech_label.get_text()
+        p.clip.speech_text = text
+        p._update_speech_status()
+        assert not p.transcribe_btn.get_sensitive() and abs(p.speech_bar.get_fraction() - 0.25) < 1e-6
+        assert vc.speech_settings()["translate"] == "fr"  # (the window's choices are kept for the next time)
+        gate.set()
+        yield from wait(lambda: p.clip.subtitles, 5, "the transcript added")
+        made, translated = p.clip.subtitles[0][0], p.clip.subtitles[1][0]
+        # (both: the translation is the default)
+        assert p.clip.subtitles == ((made, "eng", "", False), (translated, "fra", "", True)), p.clip.subtitles
+        assert not p.speech_box.get_visible()
+        assert p.transcribe_btn.get_sensitive() and p.sub_rows[0][0].get_text() == "2 lines", p.sub_rows[0][0].get_text()
+        # its ⋯ menu
+        more = find_widget(p.subs_list, lambda w: isinstance(w, vc.Gtk.MenuButton))
+        items = [b.get_label() for b in descendants(more.get_popover()) if isinstance(b, vc.Gtk.Button)]
+        assert items == ["Edit Text…", "Lay Out Lines…", "Translate…", "Time to the Speech…", "Save As…"], items
+        # (made here, it is only in RAM: Save As… keeps a copy where you like)
+        dest, asked_name = os.path.join(vctest.WORK, "kept.srt"), []
+        real_pick, vc.pick_save_path = vc.pick_save_path, lambda parent, title, name, start, cb: (
+            asked_name.append((title, name, start)), cb(dest))
+        try:
+            button_labelled(more.get_popover(), "Save As…").emit("clicked")
+        finally:
+            vc.pick_save_path = real_pick
+        assert asked_name == [("Save Subtitles As", "a.en.srt", os.path.dirname(p.clip.path))], asked_name
+        assert open(dest, "rb").read() == open(made, "rb").read()
+        os.remove(dest)
+        button_labelled(more.get_popover(), "Edit Text…").emit("clicked")
+        yield from wait(lambda: window_titled("Edit Text"), 3, "the Edit Text window")
+        win = window_titled("Edit Text")
+        find = find_widget(win, lambda w: isinstance(w, vc.Gtk.SearchEntry))
+        find.set_text("hello")
+        find_widget(win, lambda w: isinstance(w, vc.Gtk.Entry) and w.get_placeholder_text() == "Replace with") \
+            .set_text("Hi")
+        button_labelled(win, "Replace All").emit("clicked")
+        button_labelled(win, "Save").emit("clicked")
+        yield from wait(lambda: window_titled("Edit Text") is None, 3, "the Edit Text window closed")
+        assert [c[2] for c in vc.read_srt(made)] == ["Hi there.", "Bye."] and vc.subtitle_meta(made)["edited"]
+        for item, title, go_label in (("Lay Out Lines…", "Lay Out Lines", "Lay Out"),
+                                      ("Translate…", "Translate", "Download and Translate"),
+                                      ("Time to the Speech…", "Time to the Speech", "Download and Time Them")):
+            more = find_widget(p.subs_list, lambda w: isinstance(w, vc.Gtk.MenuButton))
+            button_labelled(more.get_popover(), item).emit("clicked")
+            yield from wait(lambda: window_titled(title), 3, "the {} window".format(title))
+            win = window_titled(title)
+            assert button_labelled(win, go_label), (title, [w.get_label() for w in descendants(win)
+                                                            if isinstance(w, vc.Gtk.Button)])
+            if title == "Lay Out Lines":  # (it was edited: those changes would be lost)
+                assert find_widget(win, lambda w: isinstance(w, vc.Gtk.Label) and "will be lost" in w.get_text())
+            win.close()
+            yield from wait(lambda: window_titled(title) is None, 3, "the {} window closed".format(title))
+        # Add Translation: from any of the files (the default first), into English unless they are in English
+        assert p.translate_btn.get_visible() and p.translate_btn.get_sensitive()
+        p.translate_btn.emit("clicked")
+        yield from wait(lambda: window_titled("Translate"), 3, "the Translate window")
+        win = window_titled("Translate")
+        from_dd, to_dd = [w for w in descendants(win) if isinstance(w, vc.Gtk.DropDown)]
+        strings = lambda dd: [dd.get_model().get_string(i) for i in range(dd.get_model().get_n_items())]
+        assert strings(from_dd) == ["English", "French (default)"] and from_dd.get_selected() == 1, strings(from_dd)
+        yield from wait(lambda: strings(to_dd) != ["…"], 3, "the languages to translate into")
+        assert strings(to_dd) == ["English", "German"] and to_dd.get_selected() == 0, strings(to_dd)
+        from_dd.set_selected(0)  # (from English: the language picked last time)
+        assert strings(to_dd) == ["French", "German"] and to_dd.get_selected() == 0, strings(to_dd)
+        from_dd.set_selected(1)
+        started, real_start = [], app.start_speech
+        app.start_speech = lambda clip, req: started.append(req)
+        try:
+            button_labelled(win, "Download and Translate").emit("clicked")
+        finally:
+            app.start_speech = real_start
+        assert started == [{"kind": "translate", "source": translated, "lang": "fra", "to": "en"}], started
+        yield from wait(lambda: window_titled("Translate") is None, 3, "the Translate window closed")
+        # failed: why, Details, Dismiss
+        gate.clear()
+        outcome["error"] = True
+        app.start_speech(p.clip, {"kind": "transcribe"})
+        yield from wait(lambda: p.speech_box.get_visible(), 3, "the speech tools at work")
+        gate.set()
+        yield from wait(lambda: p.clip.speech_state == "error", 5, "the speech tools failing")
+        assert p.speech_label.get_text() == "No speech was heard." and p.speech_details.get_visible()
+        assert p.speech_cancel.get_label() == "Dismiss" and not p.speech_bar.get_visible()
+        p.speech_cancel.emit("clicked")
+        assert not p.speech_box.get_visible() and len(p.clip.subtitles) == 3 and \
+            p.clip.subtitles[2] == (outcome["kept"], "eng", "", False), p.clip.subtitles
+        kept = outcome["kept"]
+        # cancelled: nothing added
+        gate.clear()
+        outcome.clear()
+        app.start_speech(p.clip, {"kind": "transcribe"})
+        yield from wait(lambda: "25%" in p.speech_label.get_text() and p.speech_box.get_visible(), 3,
+                        "the speech tools at work")
+        p.speech_cancel.emit("clicked")
+        assert not p.speech_box.get_visible() and p.clip.speech_job is None and p.transcribe_btn.get_sensitive()
+        gate.set()
+        yield from sleep(0.3)
+        assert len(p.clip.subtitles) == 3 and p.clip.speech_state == "off", p.clip.subtitles
+    finally:
+        gate.set()
+        vc.run_speech_request = real
+        for title in ("Add Subtitles with AI", "Edit Text", "Lay Out Lines", "Translate", "Time to the Speech"):
+            w = window_titled(title)
+            if w is not None:
+                w.destroy()
+        p.clip.subtitles = ()
+        p.clip.emit(vc.ClipEvent.EDIT)
+        p.set_tab("edit")
+        for path in (made, translated, kept):
+            for f in ((path, vc.subtitle_meta_path(path)) if path else ()):
+                if os.path.exists(f):
+                    os.remove(f)
 
 
 def start_cancelled():
@@ -553,6 +887,31 @@ def gray(png):
                          input=png, capture_output=True, check=True).stdout
     assert len(out) == 160 * 120, len(out)
     return out
+
+
+def can_render():
+    """ whether PyGObject can hand what a widget draws (a render node) back to GTK, to read its pixels:
+    not before it knew GTK's render nodes (PyGObject 3.42, Ubuntu 22.04's). Without, what is drawn isn't
+    checked (only what decides it) """
+    ok = any(c.__name__ == "Fundamental" for c in vc.Gsk.RenderNode.__mro__)
+    if not ok and not getattr(can_render, "told", False):
+        can_render.told = True
+        print("     (PyGObject {} can't render a widget's drawing to read it: what is drawn isn't checked)".format(
+            __import__("gi").__version__))
+    return ok
+
+
+def timeline_rgb(tl):
+    """ the timeline as it draws itself: (width, height, rgb24 bytes) """
+    snap = vc.Gtk.Snapshot()
+    tl.do_snapshot(snap)
+    W, H = tl.get_width(), tl.get_height()
+    tex = tl.get_native().get_renderer().render_texture(snap.to_node(), vc.Graphene.Rect().init(0, 0, W, H))
+    out = subprocess.run([vc.shutil.which("ffmpeg"), "-v", "error", "-f", "png_pipe", "-i", "-", "-f", "rawvideo",
+                          "-pix_fmt", "rgb24", "-"], input=tex.save_to_png_bytes().get_data(), capture_output=True,
+                         check=True).stdout
+    assert len(out) == W * H * 3, (len(out), W, H)
+    return W, H, out
 
 
 def drawn(p, left=False):
@@ -612,6 +971,8 @@ def stabilized_view():
             want = subprocess.run([vc.shutil.which("ffmpeg"), "-v", "error", "-i", SHAKY, "-vf",
                                    vf + ",scale=160:120,format=gray", "-frames:v", "1", "-f", "rawvideo", "-"],
                                   capture_output=True, check=True).stdout
+            if not can_render():
+                continue
             got = drawn(p)
             p.preview_btns["original"].set_active(True)
             yield from sleep(0.2)
@@ -652,6 +1013,65 @@ def bright_middle(picture):
                 xs, ys, n = xs + x + 0.5, ys + y + 0.5, n + 1
     assert n > 5, "nothing bright in the picture"
     return xs / n / 160, ys / n / 120
+
+
+def opencv_download():
+    """ without OpenCV, following an object says so, with Download OpenCV: it gets it into the tools'
+    environment (a stand-in here), showing how far it is. Failing, it says why, with Try Again; once it works,
+    the panel is built again, able to follow """
+    caps, win = app.caps, app.window
+    saved, stab = (caps.tracker, caps.tracker_problem), None
+    real_setup = vc.setup_speech
+    gate, asked, outcome = threading.Event(), [], {}
+
+    def setup(job, parts, model=None, translations=(), progress=None):
+        asked.append(parts)
+        progress(0.5, "Installing numpy, opencv-contrib-python-headless…")
+        gate.wait(5)
+        if outcome.get("fail"):
+            raise vc.UserError("no network")
+
+    def check(job):
+        caps.tracker, caps.tracker_problem = saved
+    vc.setup_speech, caps.check_tracker = setup, check
+    caps.tracker, caps.tracker_problem = None, "no OpenCV for Python: No module named 'cv2'"
+    p = panel_for(SHORT)
+    fresh(p)
+    stab = dict(p.clip.stab)
+    try:
+        p.set_tab("stabilize")
+        p.purpose_btns["follow"].set_active(True)
+        p.set_marking(False)
+        p._update_follow_status()
+        assert p.opencv_btn.get_visible() and p.opencv_btn.get_label() == "Download OpenCV"
+        assert p.stab_status.get_text().startswith("Following an object needs OpenCV"), p.stab_status.get_text()
+        assert "Download OpenCV gets it" in p.follow_hint.get_text(), p.follow_hint.get_text()
+        outcome["fail"] = True
+        p.opencv_btn.emit("clicked")
+        yield from wait(lambda: p.stab_status.get_text() == "Downloading OpenCV… 50%", 3, "the download under way")
+        assert not p.opencv_btn.get_visible() and p.stab_bar.get_visible()
+        gate.set()
+        yield from wait(lambda: app.opencv is not None and app.opencv['job'] is None, 5, "the download to fail")
+        assert p.opencv_btn.get_visible() and p.opencv_btn.get_label() == "Try Again"
+        assert "no network" in p.follow_hint.get_text(), p.follow_hint.get_text()
+        gate.clear()
+        outcome["fail"] = False
+        p.opencv_btn.emit("clicked")
+        gate.set()
+        yield from wait(lambda: app.opencv is None and win.panel is not p, 5, "the panel built again")
+        q = win.panel
+        assert asked == [["opencv"], ["opencv"]] and caps.tracker == saved[0] and not q.opencv_btn.get_visible()
+    finally:
+        vc.setup_speech = real_setup
+        del caps.check_tracker  # (the class's again)
+        caps.tracker, caps.tracker_problem = saved
+        app.opencv = None
+        gate.set()
+        q = panel_for(SHORT)
+        if stab is not None:
+            q.clip.stab = stab
+        q.set_tab("edit")
+        win.show_panel(q.clip)
 
 
 def follow_object():
@@ -713,6 +1133,8 @@ def follow_object():
             sx, sy = square_at(t)
             assert box and box[4] == "tracked", box
             assert math.hypot((box[0] + box[2]) / 2 - sx, (box[1] + box[3]) / 2 - sy) < 6, (t, box, (sx, sy))
+            if not can_render():
+                continue
             mx, my = bright_middle(drawn(p))
             assert abs(mx - 0.5) < 0.03 and abs(my - 0.5) < 0.03, ("not in the middle", t, mx, my)
             p.preview_btns["original"].set_active(True)
@@ -1126,7 +1548,7 @@ def trim_zoom():
 
 
 SCENARIOS = [latest_only, picture_panel, tab_buttons_no_preview, hover_preview, trim_zoom, split_tab, split_list_keys, gstreamer_alone, frames_alone, frames_end_moved, frames_paused_for_saving, frames_with_sound,
-             on_trial, another_clip_while_playing, scrubbing, stepping, stepping_uneven, trimmed_end, tabs_and_time, subtitles_tab, start_cancelled,
+             on_trial, no_flash_when_rebuilt, opencv_download, another_clip_while_playing, scrubbing, stepping, stepping_uneven, trimmed_end, tabs_and_time, subtitles_tab, speech_tools, start_cancelled,
              stabilized, stabilized_view, follow_object]
 
 
@@ -1141,7 +1563,8 @@ def driver():
             print("ok   " + scenario.__name__)
         except AssertionError as e:
             failures.append(scenario.__name__)
-            print("FAIL {}: {}".format(scenario.__name__, e))
+            where = traceback.extract_tb(e.__traceback__)[-1]
+            print("FAIL {}: {} (line {}: {})".format(scenario.__name__, e, where.lineno, where.line))
             p = win.panel
             if p is not None and playing(p):
                 p.toggle_play()
