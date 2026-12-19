@@ -76,7 +76,7 @@ from fractions import Fraction
 
 APP_NAME = "Vid Combine"
 APP_ID = "io.github.vidcombine.CombineVideos"
-VERSION = "2.74"  # a minor bump for every change
+VERSION = "2.76"  # a minor bump for every change
 TITLE = "{} ({})".format(APP_NAME, VERSION)  # the main window's title
 # the output sizes offered after the clips' own (in the Auto menu): a few landscape, a few portrait
 COMMON_SIZES = [(3840, 2160, "4K"), (1920, 1080, "1080p"), (1280, 720, "720p"),
@@ -8739,6 +8739,7 @@ class Player:
     PLAY_CHECK_SECS = 2.0  # and given up on if it hasn't by this long
     MIN_PLAY_FPS = 12      # fewer pictures a second than this (or than 40 % of the clip's) is not keeping up
     PLAY_TRIES = 3         # GStreamer too slow or failing this often: it isn't tried again for the clip
+    START_SECS = 5.0       # GStreamer not ready this long after it was asked to play: ffmpeg's frames play
     PLAY_SIDE = 960        # frames played from ffmpeg are at most this big: decoding is what takes the time;
                            # this keeps piping and drawing each one cheap
 
@@ -8756,6 +8757,7 @@ class Player:
         self.frames = None       # ffmpeg's frames playing: see _start_frames
         self.check = None        # in TRIAL: how GStreamer keeps up, {"t0", "frames"}
         self.banner = None       # the text of the banner about playing from ffmpeg's frames, while it shows
+        self.start_timer = None  # while GStreamer gets ready to play: gives up on it after START_SECS
 
     @property
     def busy(self):
@@ -8876,6 +8878,42 @@ class Player:
             m.play()
         else:
             self.pending = t
+            self._stop_start_timer()
+            self.start_timer = GLib.timeout_add(int(self.START_SECS * 1000), self._start_overdue, m)
+
+    def _stop_start_timer(self):
+        if self.start_timer is not None:
+            GLib.source_remove(self.start_timer)
+            self.start_timer = None
+
+    def _start_overdue(self, m):
+        """ GStreamer still isn't ready START_SECS after it was asked to play: on some systems it gets stuck
+        without saying why. ffmpeg's frames play instead (or go on alone), as when it fails """
+        self.start_timer = None
+        if m is not self.media or self.pending is None or m.is_prepared():
+            return False
+        why = "it wasn't ready after {:g} seconds".format(self.START_SECS)
+        log("GStreamer {}: playing ffmpeg's frames instead for".format(why), self.clip.path)
+        if self.state == self.TRIAL:  # beside the frames: they go on alone
+            self._gst_failed("error", why)
+        elif self.state == self.SOUND:  # it was to play only the sound: the frames go on without it
+            self._drop_media(keep_frames=True)
+        elif self.state == self.STARTING:
+            c = self.clip
+            frames = not self.ed.preview_video() and self.ed.caps.ffmpeg
+            self._drop_media()
+            if frames:  # not known to play it after all: it is on trial again next time
+                c.play_ok = False
+                c.play_failures += 1
+                if c.play_failures >= self.PLAY_TRIES:
+                    c.play_fallback = "error"
+                self._start_frames()
+                self.show_status("error", why)
+            else:
+                self.ed.stills.request(force=True)
+                self.ed.show_problem("Playback isn't available: GStreamer {}. You can still scrub through the "
+                                     "clip with the bar below.".format(why))
+        return False
 
     def _media_us(self, t):
         """ clip time -> position in the playing file, in microseconds """
@@ -8922,6 +8960,7 @@ class Player:
     def _drop_media(self, keep_frames=False):
         """ let GStreamer's player go; with keep_frames, ffmpeg's frames go on playing """
         m = self.media
+        self._stop_start_timer()
         if m is not None:
             m.pause()
             view = self.ed.view
@@ -8939,6 +8978,7 @@ class Player:
     def _on_media_prepared(self, m, _pspec):
         if m is not self.media or not m.is_prepared():
             return
+        self._stop_start_timer()
         c = self.clip
         if not m.has_video():
             if self.media_path == c.path and not self.ed.preview_video() and not c.play_ok and self.ed.caps.ffmpeg:
@@ -9612,7 +9652,7 @@ class ClipEditor(Gtk.Box):
                                    "languages as you like")
             open_subs.connect("clicked", lambda *_: self.set_tab("subtitles"))
             self._section(box, "Subtitles", end=[open_subs])
-            self.subs_summary = label("", css="hint", wrap=True)
+            self.subs_summary = label("", css="hint", wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR)
             box.append(self.subs_summary)
 
         # audio
@@ -9873,12 +9913,23 @@ class ClipEditor(Gtk.Box):
                                     "or turns them off. Only one track can be the default.")
             check.connect("toggled", lambda b, i=i: self._subtitle_default(i, b.get_active()))
             g.attach(check, 1, 2, 1, 1)
-            info = label("", css="hint", wrap=True, max_width_chars=20)
-            now = label("", wrap=True, max_width_chars=20)
+            info = label("", css="hint", wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR, max_width_chars=20)
             self.subs_list.append(info)
-            self.subs_list.append(now)
+            now = label("", wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR, max_width_chars=20, width_chars=1,
+                        valign=Gtk.Align.START, margin_start=6, margin_end=6, margin_top=4, margin_bottom=4)
+            self.subs_list.append(self._preview_box(now))
             self.sub_rows.append((info, now))
         self._refresh_subtitles()
+
+    PREVIEW_HEIGHT = 68  # the box of a line at the playhead (about 3 lines): a longer one scrolls in it
+
+    def _preview_box(self, child):
+        """ a box of its own for a line of subtitles: it wraps even with nothing to break at (a long word, or
+        Chinese) and scrolls when it is long, so it never makes the side bar wider or jump in height """
+        box = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, has_frame=True,
+                                 min_content_height=self.PREVIEW_HEIGHT, max_content_height=self.PREVIEW_HEIGHT)
+        box.set_child(child)
+        return box
 
     def _subtitle_now(self):
         """ the line of the clip's default subtitles at the playhead (as a player shows them), or None """
@@ -9922,14 +9973,14 @@ class ClipEditor(Gtk.Box):
             except UserError as e:
                 info.set_text(str(e))
                 info.add_css_class("error-text")
-                now.set_visible(False)
+                now.get_ancestor(Gtk.ScrolledWindow).set_visible(False)
                 continue
             info.remove_css_class("error-text")
             kept = clip_cues(c, cues)
             info.set_text("{} line{}{}".format(len(cues), "" if len(cues) == 1 else "s", "" if len(kept) == len(cues)
                                                else ", {} in the kept part".format(len(kept))))
             line = next((text for s, e, text in kept if s <= t < e), None)
-            now.set_visible(True)
+            now.get_ancestor(Gtk.ScrolledWindow).set_visible(True)
             if line is None:
                 now.set_markup("<i>{}</i>".format("Nothing at the playhead"))
                 now.add_css_class("hint")

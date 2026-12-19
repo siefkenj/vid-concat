@@ -231,6 +231,51 @@ def on_trial():
     yield from no_frame_play_left(SHORT)
 
 
+def gstreamer_stuck():
+    """ GStreamer never gets ready (seen on Ubuntu 22.04, saying nothing): after START_SECS, ffmpeg's frames
+    play instead, both when it was known to play the clip and when it was on trial beside them """
+    class Stuck(vc.Gtk.MediaStream):  # never prepared, no error
+        pass
+
+    made = vc.Gtk.MediaFile.new_for_filename
+    vc.Gtk.MediaFile.new_for_filename = staticmethod(lambda path: Stuck())
+    p = panel_for(SHORT)
+    p.player.START_SECS = 1.0
+    try:
+        p.player.release()  # (the player it had from before)
+        fresh(p, play_ok=True)
+        p.toggle_play()
+        assert p.player.state == p.player.STARTING
+        yield from sleep(0.5)
+        assert not ffmpeg_on(SHORT, "-re") and playing(p)  # (it waits for GStreamer a while)
+        yield from wait(lambda: ffmpeg_on(SHORT, "-re"), 3, "ffmpeg to play the frames instead")
+        yield from wait(lambda: playing(p) and p.position > 0.2, 5, "the frames to play")
+        yield from advancing(p)
+        c = p.clip
+        assert not c.play_ok and c.play_failures == 1 and c.play_fallback is None, \
+            (c.play_ok, c.play_failures, c.play_fallback)
+        assert "wasn't ready after 1 seconds" in (p.player.banner or ""), p.player.banner
+        assert p.player.media is None and p.player.start_timer is None
+        p.toggle_play()
+        yield from stopped_still(p)
+        yield from no_frame_play_left(SHORT)
+        # on trial: the frames go on alone, and it counts as a failure
+        p.seek(0.0)
+        p.toggle_play()
+        assert p.player.state == p.player.TRIAL
+        yield from wait(lambda: c.play_failures == 2, 3, "the trial to be decided")
+        assert playing(p) and p.player.state == p.player.FRAMES and p.player.media is None, p.player.state
+        yield from advancing(p)
+        p.toggle_play()
+        yield from stopped_still(p)
+        yield from no_frame_play_left(SHORT)
+    finally:
+        vc.Gtk.MediaFile.new_for_filename = made
+        p.player.release()
+        del p.player.START_SECS  # (the class's again)
+        fresh(p)
+
+
 def no_flash_when_rebuilt():
     """ a video's panel shows no stand-in of another time while the frame at the playhead comes (its
     thumbnail is of a frame a little way in): the checkerboard, then that frame. Built again (once what
@@ -494,6 +539,16 @@ def subtitles_tab():
         assert en_now.get_text() == "Hello there" and fr_now.get_text() == "Bonjour", \
             (en_now.get_text(), fr_now.get_text())
         assert en_info.get_text() == "2 lines", en_info.get_text()
+        # a line with nothing to break at wraps in its own box, which scrolls: the side bar stays as it is
+        box = en_now.get_ancestor(vc.Gtk.ScrolledWindow)
+        side = box.get_parent().get_ancestor(vc.Gtk.ScrolledWindow)
+        size = (side.get_width(), box.get_width(), box.get_height())
+        en_now.set_text("W" * 400)
+        yield from sleep(0.3)
+        assert (side.get_width(), box.get_width(), box.get_height()) == size, \
+            (size, side.get_width(), box.get_width(), box.get_height())
+        assert box.get_vadjustment().get_upper() > box.get_height() + 100  # (it scrolls)
+        p._refresh_subtitles()
         # over the picture too, as a player shows the default subtitles: white, outlined, at the bottom
         assert p._subtitle_now() == "<i>Hello</i> there", p._subtitle_now()
         if can_render():
@@ -1548,7 +1603,7 @@ def trim_zoom():
 
 
 SCENARIOS = [latest_only, picture_panel, tab_buttons_no_preview, hover_preview, trim_zoom, split_tab, split_list_keys, gstreamer_alone, frames_alone, frames_end_moved, frames_paused_for_saving, frames_with_sound,
-             on_trial, no_flash_when_rebuilt, opencv_download, another_clip_while_playing, scrubbing, stepping, stepping_uneven, trimmed_end, tabs_and_time, subtitles_tab, speech_tools, start_cancelled,
+             on_trial, gstreamer_stuck, no_flash_when_rebuilt, opencv_download, another_clip_while_playing, scrubbing, stepping, stepping_uneven, trimmed_end, tabs_and_time, subtitles_tab, speech_tools, start_cancelled,
              stabilized, stabilized_view, follow_object]
 
 

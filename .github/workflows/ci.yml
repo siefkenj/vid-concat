@@ -64,6 +64,9 @@ jobs:
       - name: Run the tests
         env:
           GSK_RENDERER: cairo
+          # GStreamer's warnings and errors: here GTK's player has been seen never to get ready, saying nothing
+          GST_DEBUG: "2"
+          GST_DEBUG_NO_COLOR: "1"
         run: tests/run.sh
 
   python:

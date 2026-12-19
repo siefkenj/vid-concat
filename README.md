@@ -32,7 +32,8 @@ over ffmpeg. It runs from a terminal or from the Files (Nautilus) **Scripts** me
     file's name (`Film.en.srt`, `Film_French.srt`, `Film - English.srt`, `Film (fr).srt`) and can
     be changed, as can the track's name (to tell "English" from "English SDH"). Trimming the clip
     trims its subtitles; a clip with none in a language shows nothing in that track. The tab
-    shows each file's line at the playhead, and the clip's picture shows the default subtitles'
+    shows each file's line at the playhead, in a box of its own that scrolls when the line is
+    long, and the clip's picture shows the default subtitles'
     line over it as mpv shows them (white, outlined in black, at the bottom of the kept part, in
     step with its height). In this tab the timeline marks where each file's lines are: a thin lane
     each along its bottom, in the colour of the swatch beside the file's name (the first four files),
@@ -226,7 +227,8 @@ The tests make their own media with ffmpeg the first time (`tests/make_media.sh`
   window: the Codec menu testing the hardware as it opens, choosing, exporting, and a copy
   leaving the clips' encoded parts for the next export.
 - `test_editor.py`: drives the clip editor in the real window: playing with GStreamer, with ffmpeg's
-  frames (alone, with GStreamer's sound, and with GStreamer on trial), pausing, seeking, a trim
+  frames (alone, with GStreamer's sound, with GStreamer on trial, and instead of a GStreamer that
+  never gets ready), pausing, seeking, a trim
   changed while playing, the stabilized view (drawn as vid.stab makes it), following an object
   (marking it, the picture keeping it in the middle, splitting the clip), the hover preview and
   the Split and Subtitles tabs (with the speech tools' windows and progress, the tools themselves standing

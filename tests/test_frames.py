@@ -23,7 +23,13 @@ if not os.path.exists(late):
 
 def check(name, path, index=0):
     table = vc.read_frame_table(caps, path, index, vc.Job())
-    assert table is not None and len(table) > 10, (name, "no frame times")
+    if table is None or len(table) <= 10:  # (what ffprobe said, to tell why)
+        out = subprocess.run([caps.ffprobe, "-v", "error", "-select_streams", str(index), "-show_entries",
+                              "format=start_time:stream=time_base:packet=pts,flags", "-of", "compact", path],
+                             capture_output=True, text=True)
+        lines = out.stdout.splitlines()
+        raise AssertionError((name, "no frame times", len(table or ()), out.returncode, out.stderr[-300:],
+                              [l for l in lines if not l.startswith("packet")][:8], lines[:6], lines[-4:]))
     # every frame, in order, decoded from the start without seeking
     frames = []
     vc.extract_run(caps, path, index, 0.0, 100000, W, H, vc.Job(), lambda t, d: frames.append((t, d)))

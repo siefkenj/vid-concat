@@ -189,11 +189,15 @@ def tracks_in(path):
 
 
 def track_cues(path, k):
-    """ a subtitle track's cues, timed as in the file (-copyts: not moved by the sound's start, which is a little
-    before 0 with AAC) """
+    """ a subtitle track's cues, timed from the start of the picture: as in the file (-copyts: not moved by the
+    sound's start, which is a little before the picture's with AAC), less the picture's start. (ffmpeg 5 and
+    newer start the sound before 0; 4.4 moves every stream on by as much, so the sound starts at 0) """
     srt = subprocess.check_output([caps.ffmpeg, "-v", "error", "-i", path, "-map", "0:s:{}".format(k), "-copyts",
                                    "-f", "srt", "-"]).decode("utf-8")
-    return vc.parse_srt(srt)
+    v0 = subprocess.check_output([caps.ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries",
+                                  "stream=start_time", "-of", "csv=p=0", path]).decode().strip()
+    v0 = float(v0) if v0 not in ("", "N/A") else 0.0
+    return [(s - v0, e - v0, t) for s, e, t in vc.parse_srt(srt)]
 
 
 out, offsets = render(clips)

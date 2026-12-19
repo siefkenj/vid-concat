@@ -7,6 +7,7 @@ import os
 import random
 import shutil
 import subprocess
+import sys
 import time
 from fractions import Fraction
 
@@ -14,6 +15,7 @@ import vctest
 
 vc = vctest.load()
 MESSAGES = []
+sys.excepthook = sys.__excepthook__  # a failure's traceback on the console (the app reports them with log)
 vc.log = lambda *parts: MESSAGES.append(" ".join(str(x) for x in parts))  # the app's console messages
 caps = vc.Caps()
 caps.check(vc.Job())
